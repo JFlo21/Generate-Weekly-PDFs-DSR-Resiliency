@@ -10068,3 +10068,24 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   filter in both cleanup loops, so the subset purge now also passes `exclude_wrs=held` whenever a
   WR is held (the no-held subset call is unchanged); global and subset resets keep such names
   alike. 1 new test RED then GREEN.
+
+## [2026-11-30 00:30] Production outage: open sentry-sdk range let 3.x in; capped `<3`.
+
+- Symptom (run on `2feb120`, 2026-11-29 16:09 CT): every weekly-excel-generation run ended in
+  0.85s with `Session failed ... module 'sentry_sdk' has no attribute 'start_transaction'`, after
+  `Sentry initialization failed: ThreadingIntegration.__init__() got an unexpected keyword
+  argument 'propagate_hub'`. No discovery, no Excel, no uploads.
+- Root cause: `requirements.txt` carried `sentry-sdk>=2.54.0` with no ceiling. sentry-sdk 3.0.0 /
+  3.0.1 reached PyPI and `pip install -r requirements.txt` resolved to it. 3.x removed `sentry_sdk.start_transaction` (root transaction at
+  `pipeline/orchestrate.py`, "Start root Sentry transaction") and the `propagate_hub` keyword
+  (`pipeline/observability.py` init). No repo commit caused it.
+- Fix: `sentry-sdk>=2.54.0,<3`. `tests/test_sentry_sdk_pin.py` fails if the ceiling is removed
+  or if the installed SDK lacks the two APIs. No pipeline code changed.
+- Rule (extends 260608-gwm and the 2026-07-21 exact-pin rule): every dependency imported on the
+  production run path carries at least a major-version ceiling. Moving to sentry-sdk 3.x is a
+  deliberate migration PR (the ~40 `start_span` call sites, `push_scope` / `configure_scope` in
+  `pipeline_memory/writer.py`, `billing_audit/writer.py`, `audit_billing_changes.py`, and the
+  root transaction all need review against the 3.x migration guide), never a range drift.
+- Follow-up worth its own PR: an observability-only failure (the Sentry root transaction)
+  aborted billing. Guarding that call site so tracing failures degrade instead of abort is a
+  behavior change and was left out of this hotfix.
