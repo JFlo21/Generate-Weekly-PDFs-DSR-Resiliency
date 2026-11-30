@@ -13,7 +13,10 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 REQUIREMENTS = Path(__file__).resolve().parent.parent / "requirements.txt"
+_FLOOR = (2, 54)
 
 
 def _sentry_requirement() -> str:
@@ -24,11 +27,37 @@ def _sentry_requirement() -> str:
     raise AssertionError("sentry-sdk is missing from requirements.txt")
 
 
+def _version(text: str) -> tuple[int, ...]:
+    parts = [int(part) for part in re.findall(r"\d+", text)]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def _blocks_3x(spec: str) -> bool:
+    """True when ``spec`` cannot resolve to sentry-sdk 3.x or later."""
+    exact = re.search(r"==([\d.]+)", spec)
+    if exact:
+        return _version(exact.group(1)) < (3,)
+    ceiling = re.search(r"<(=?)([\d.]+)", spec)
+    if not ceiling:
+        return False
+    bound = _version(ceiling.group(2))
+    return bound < (3,) if ceiling.group(1) else bound <= (3,)
+
+
+def _meets_floor(spec: str) -> bool:
+    """True when ``spec`` cannot resolve below 2.54.0."""
+    exact = re.search(r"==([\d.]+)", spec)
+    if exact:
+        return _version(exact.group(1)) >= _FLOOR
+    floor = re.search(r">=([\d.]+)", spec)
+    return bool(floor) and _version(floor.group(1)) >= _FLOOR
+
+
 def test_sentry_sdk_is_capped_below_3() -> None:
     spec = _sentry_requirement()
-    exact = re.search(r"==(\d+)\.", spec)
-    capped = re.search(r"<3(\.0)*(,|$)", spec)
-    assert capped or (exact and int(exact.group(1)) < 3), (
+    assert _blocks_3x(spec), (
         f"{spec!r} lets sentry-sdk 3.x install; the pipeline uses the "
         "2.x API (start_transaction, propagate_hub)"
     )
@@ -36,7 +65,30 @@ def test_sentry_sdk_is_capped_below_3() -> None:
 
 def test_sentry_sdk_keeps_structured_log_floor() -> None:
     spec = _sentry_requirement()
-    assert ">=2.54.0" in spec or "==2." in spec, spec
+    assert _meets_floor(spec), (
+        f"{spec!r} allows sentry-sdk below 2.54.0, which has no "
+        "sentry_sdk.logger for structured logs"
+    )
+
+
+@pytest.mark.parametrize(
+    ("spec", "blocks_3x", "meets_floor"),
+    [
+        ("sentry-sdk>=2.54.0,<3", True, True),
+        ("sentry-sdk>=2.54.0,<3.0.0", True, True),
+        ("sentry-sdk==2.77.0", True, True),
+        ("sentry-sdk>=2.54.0", False, True),
+        ("sentry-sdk>=2.54.0,<4", False, True),
+        ("sentry-sdk>=2.54.0,<=3.0.0", False, True),
+        ("sentry-sdk==3.0.1", False, True),
+        ("sentry-sdk==2.53.0", True, False),
+        ("sentry-sdk>=2.0.0,<3", True, False),
+        ("sentry-sdk<3", True, False),
+    ],
+)
+def test_spec_guards(spec: str, blocks_3x: bool, meets_floor: bool) -> None:
+    assert _blocks_3x(spec) is blocks_3x
+    assert _meets_floor(spec) is meets_floor
 
 
 def test_installed_sentry_sdk_has_the_apis_the_pipeline_calls() -> None:
