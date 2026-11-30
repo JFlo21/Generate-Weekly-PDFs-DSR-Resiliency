@@ -57,7 +57,7 @@ Source-of-truth order: `.claude/context-map.md` § Source-of-truth order.
 | `smartsheet-python-sdk` | `==4.3.0` (exact pin — D-01 "no unreviewed SDK auto-enters production") | Smartsheet API client |
 | `openpyxl` | `==3.1.5` | Excel generation engine (production pipeline only; new scripts should prefer `xlsxwriter` per `.claude/rules/smartsheet-python-optimization.md`) |
 | `pandas` / `pandera` | `==2.2.2` / `==0.32.1` | Data shaping/validation |
-| `sentry-sdk` | `>=2.54.0` | Telemetry (Python side; Node/React have their own) |
+| `sentry-sdk` | `>=2.54.0,<3` | Telemetry (Python side; Node/React have their own) |
 | `supabase` | `==2.31.0` | Client for both `pipeline_memory` and `billing_audit` (two independent instances) |
 | `pytest` / `pytest-cov` | `==9.0.3` / `==6.0.0` | Test suite |
 | `notion-client` | `==2.2.1` | `scripts/notion_sync.py` |
