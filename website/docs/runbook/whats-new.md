@@ -5,7 +5,7 @@ title: What's New
 
 # What's New
 
-_Last updated: November 30, 2026 (updated automatically)_
+_Last updated: December 1, 2026 (updated automatically)_
 
 This page explains what each of our tools does and its recent updates, in everyday language.
 
@@ -14,16 +14,16 @@ This page explains what each of our tools does and its recent updates, in everyd
 
 > ℹ️ **What this system does:** Generates inspector-facing manifest Excel workbooks of ProMax claimed units for the AEP Texas Resiliency / LineTec program — one Work Request (WR) at a time — plus the review-loop variants (GF Review, priced GF, billers/DIF) that grew out of it.
 
-### 📋 Changelog — November 30, 2026
+### 📋 Changelog — December 1, 2026
 
 - • integrate: M004 — merge gsd-path/M004 into master
+- ✅ Problem fixed: six review findings from PR on the M004 GF return rules (BUG-255 to BUG-260)
 - 📄 Help guides updated: move ledger entries so the M004 pull request () merges without conflict
 - ✅ Problem fixed: the inspector workbook download is Cache-Control: no-store (BUG-252)
 - ✅ Problem fixed: Versions table fits 375px with a "File unavailable" row; a missing priced file says so (BUG-250 follow-ups)
 - ⚡ The system now runs faster (mount the hCaptcha widget one frame after the form (Auth / Login))
 - ✅ Problem fixed: every /api response is Cache-Control: no-store unless the route set its own (BUG-251)
 - ✅ Problem fixed: list priced versions in the Versions sheet for managers (BUG-250)
-- ✅ Problem fixed: stop the ambient background measuring the page while it mounts
 
 <!-- /runbook-repo -->
 
@@ -32,30 +32,16 @@ This page explains what each of our tools does and its recent updates, in everyd
 
 > ℹ️ **What this system does:** Professional PDF/Excel Material Extractor for Linetec Services with web-based interface and desktop GUI.
 
-### 📋 Changelog — November 30, 2026
+### 📋 Changelog — December 1, 2026
 
+- 🔧 Behind-the-scenes maintenance to keep things running smoothly
 - ✨ New capability: a push the cron will retry counts as waiting for regular users
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
 - ✅ Problem fixed: entrance animations end, so cards stop trapping their dropdowns
 - ✨ New capability: Jobs and Uploads tabs refresh by themselves, with a pause switch
 - ✅ Problem fixed: Secure cookies by default; opt-in client IP behind the proxy
 - ✨ New capability: four guards before a regular user can hold the page
-- • Merge pull request from JFlo21/feat/manual-push-followup
-- 📄 Help guides updated: drop the wording-approval caveat Juan already settled
-
-<!-- /runbook-repo -->
-
-<!-- runbook-repo: JFlo21/Generate-Weekly-PDFs-DSR-Resiliency -->
-## Weekly Billing Reports (DSR Resiliency)
-
-> ℹ️ **What this system does:** Production billing engine that turns Smartsheet field data into polished, audit-ready weekly Excel reports — automatically.
-
-### 📋 Changelog — November 30, 2026
-
-- ✅ Problem fixed: cap sentry-sdk below 3 to restore weekly runs
-- 📄 Help guides updated: log 8c539b5 &#91;skip ci&#93;
-- 📄 Help guides updated: automated plain-language update from Notion Worker
-- ✅ Problem fixed: cap sentry-sdk below 3 to restore weekly runs ()
+- 🔧 Behind-the-scenes maintenance to keep things running smoothly
 
 <!-- /runbook-repo -->
 
@@ -68,14 +54,28 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 <!-- /runbook-repo -->
 
+<!-- runbook-repo: JFlo21/Generate-Weekly-PDFs-DSR-Resiliency -->
+## Weekly Billing Reports (DSR Resiliency)
+
+> ℹ️ **What this system does:** Production billing engine that turns Smartsheet field data into polished, audit-ready weekly Excel reports — automatically.
+
+### 📋 Changelog — December 1, 2026
+
+- ✅ Problem fixed: cap sentry-sdk below 3 to restore weekly runs
+- 📄 Help guides updated: automated plain-language update from Notion Worker
+- 📄 Help guides updated: log 8c539b5 &#91;skip ci&#93;
+- ✅ Problem fixed: cap sentry-sdk below 3 to restore weekly runs ()
+
+<!-- /runbook-repo -->
+
 <!-- runbook-repo: JFlo21/smartsheet-auditor -->
 ## AI powered repository that will look back and check on my smartsheet to analyze for duplications of work requests line items
 
 > ℹ️ **What this system does:** Automated read-only auditor for Smartsheet data that detects duplicate rows, learns patterns over time using machine learning, and publishes a professional audit dashboard to GitHub Pages every week.
 
-### 📋 Changelog — November 30, 2026
+### 📋 Changelog — December 1, 2026
 
-- • 📊 Audit: 2026-11-23T06:54:38Z
+- • 📊 Audit: 2026-11-30T06:55:10Z
 
 <!-- /runbook-repo -->
 
@@ -480,7 +480,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Internal Docusaurus 3.x runbook + changelog for the Linetec Resiliency platform.
 
-### 📋 Changelog — November 30, 2026
+### 📋 Changelog — December 1, 2026
 
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
 
