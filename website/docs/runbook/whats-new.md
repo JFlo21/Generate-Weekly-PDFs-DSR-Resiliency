@@ -9,6 +9,15 @@ _Last updated: December 2, 2026 (updated automatically)_
 
 This page explains what each of our tools does and its recent updates, in everyday language.
 
+<!-- runbook-repo: JFlo21/JFlo21 -->
+## JFlo21
+
+> ℹ️ **What this system does:** &gt; 💡 The snake animation above is generated automatically by a GitHub Action — it eats your contribution tiles&#33;
+
+_Running steadily — no meaningful changes were detected in this period._ ✅
+
+<!-- /runbook-repo -->
+
 <!-- runbook-repo: JFlo21/Generate-Weekly-PDFs-DSR-Resiliency -->
 ## Weekly Billing Reports (DSR Resiliency)
 
@@ -56,15 +65,6 @@ This page explains what each of our tools does and its recent updates, in everyd
 - ✨ New capability: Jobs and Uploads tabs refresh by themselves, with a pause switch
 - ✅ Problem fixed: Secure cookies by default; opt-in client IP behind the proxy
 - ✨ New capability: Manage side panel on the Users page, with shared overlay blocks (4a) ()
-
-<!-- /runbook-repo -->
-
-<!-- runbook-repo: JFlo21/JFlo21 -->
-## JFlo21
-
-> ℹ️ **What this system does:** &gt; 💡 The snake animation above is generated automatically by a GitHub Action — it eats your contribution tiles&#33;
-
-_Running steadily — no meaningful changes were detected in this period._ ✅
 
 <!-- /runbook-repo -->
 
