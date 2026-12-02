@@ -1,0 +1,187 @@
+# Daily Code Review & Code Quality Check — 2026-12-02
+
+**Repo:** `generate-weekly-pdfs-dsr-resiliency` · **Branch:** `claude/zealous-ramanujan-aufu7v` (even with `master`)
+**Reviewer:** automated senior-engineer pass
+**Scope:** changed code since the last review (only `#458`), then a focused re-read of the `portal-v2/` authentication flow per the task's special-focus areas.
+
+---
+
+## 1. Executive Summary
+
+**No application code shipped in the daily window.** The only substantive commit since the
+2026-11-26 review is `8c539b5` (`fix(deps): cap sentry-sdk below 3`, **#458**, 2026-11-29); every
+other commit is an automated `docs(runbook)` update from the Notion Worker. `#458` is a clean,
+well-scoped hotfix — it caps `sentry-sdk>=2.54.0,<3`, adds `tests/test_sentry_sdk_pin.py` (which
+fails if the ceiling is dropped *or* if the installed SDK loses `start_transaction` /
+`ThreadingIntegration(propagate_hub=...)`), documents the outage root cause in the ledger, and
+touches **no** pipeline code. Nothing to change there.
+
+With no new feature code, this run re-read the portal auth flow in depth. **One high-value new
+finding surfaced that prior reviews did not articulate:** the `setSessionStorage()` "Remember me"
+implementation **recreates the entire Supabase client on every login**, which orphans the
+`onAuthStateChange` subscription the auth provider registered at mount. This is the most likely
+**root cause** of the "Remember me"-off refresh-logout and related auth-state bugs the last two
+reviews have carried forward as unexplained "needs verification" items. It is an architectural
+defect, not a cosmetic one, and it is fully untested.
+
+The confirmed **last-admin `DELETE` lockout** (Medium) and **weak password floor** (Medium) from
+the 2026-11-26 review remain open (both are Supabase-side, outside this branch). The daily-review
+PR backlog has grown again — see §6.
+
+**Overall health: good.** Billing pipeline unchanged and sound; `#458` is solid. The portal auth
+finding is a real bug to fix but does not threaten the billing cron.
+
+---
+
+## 2. Top Findings
+
+### [High · Needs verification] `setSessionStorage()` recreates the Supabase client and orphans the auth-state listener
+- **Where:** `portal-v2/src/lib/supabase.ts:36-38`, `portal-v2/src/hooks/useAuth.ts:47-78, 88`.
+- **Problem:** `setSessionStorage()` does `supabase = createSupabaseClient(...)` — a brand-new
+  `createClient` instance — and `login()` calls it *before every* `signInWithPassword` (line 88).
+  But the auth provider subscribed `supabase.auth.onAuthStateChange(...)` **once at mount**
+  (`useAuth.ts:65`, `useEffect` deps `[]`) on the *original* client. After the swap, sign-in runs
+  on the **new** client and its `SIGNED_IN` event fires on the new client's emitter — which the
+  mount-time listener (bound to the now-discarded client) never receives. Each `createClient` gets
+  its own `GoTrueClient` with its own `stateChangeEmitters`; they are not shared in-tab.
+- **Why it matters:** The React context's `user`/`session`/`profile` are driven by that listener
+  (plus a one-time `getSession()` at mount). Once the client is swapped, context auth state can go
+  stale relative to the live session held by the new client. This is the plausible unifying cause of
+  the **already-reported** "Remember me"-off same-tab-refresh logout and swallowed auth-state
+  symptoms the 2026-10-20 and 2026-11-26 reviews flagged but never root-caused: remember-me-off
+  swaps to `sessionStorage`, which the original `localStorage`-backed listener/`getSession` never
+  reads. **Needs verification** on *how far* it degrades the happy path — the portal is in active
+  use, so login clearly succeeds at least within a session (likely because GoTrue re-reads storage
+  on focus/visibility), but the state path is fragile and depends on undocumented timing.
+- **Recommended fix:** Stop recreating the client. Create it **once** with a thin storage adapter
+  that delegates to a swappable backend, and flip the backend on the "Remember me" choice. The
+  single client instance — and its `onAuthStateChange` subscription — then survives:
+  ```ts
+  // supabase.ts
+  let backend: Storage = localStorage;
+  const storageAdapter: Storage = {
+    get length() { return backend.length; },
+    key: (i) => backend.key(i),
+    getItem: (k) => backend.getItem(k),
+    setItem: (k, v) => backend.setItem(k, v),
+    removeItem: (k) => backend.removeItem(k),
+    clear: () => backend.clear(),
+  } as Storage;
+
+  export const supabase = createClient(url, anon, {
+    auth: { storage: storageAdapter, persistSession: true, autoRefreshToken: true },
+  });
+
+  // Flip backend BEFORE signInWithPassword; no new client, listener stays valid.
+  export function setSessionStorage(useSession: boolean) {
+    backend = useSession ? sessionStorage : localStorage;
+  }
+  ```
+  If recreating the client must stay, the provider must re-subscribe after each swap (expose a
+  "client changed" signal and re-run the `onAuthStateChange` effect) — but the adapter is cleaner.
+
+### [Medium] A failed profile fetch strands the user on an infinite loading skeleton
+- **Where:** `portal-v2/src/hooks/useAuth.ts:29-45` (`fetchProfile`), `AuthGuard.tsx:22`.
+- **Problem:** `fetchProfile` logs and `return`s on error, leaving `profile = null`. `AuthGuard`
+  computes `resolving = loading || (Boolean(user) && !profile)` (line 22) on the assumption that a
+  logged-in user *always* has a profile row, so `user && !profile` means "fetch in flight." But if
+  the `profiles` select fails transiently (network blip, RLS edge, PostgREST hiccup), `profile`
+  stays `null` **permanently** — `resolving` never clears, and the user is stuck on the skeleton
+  with no retry and no error surface.
+- **Why it matters:** Availability. A recoverable backend blip becomes a hard, silent hang on the
+  single gate every authenticated page passes through.
+- **Recommended fix:** Track profile-load outcome explicitly, e.g. a `profileState:
+  'loading' | 'loaded' | 'error'`, and have `AuthGuard` stop resolving on `'error'` — show a retry
+  affordance or route to a lightweight error page rather than an eternal skeleton. At minimum, add a
+  bounded timeout/retry in `fetchProfile`.
+
+### [Low · carry-over, still open] Supabase-side auth gaps from the 2026-11-26 review
+- **Where:** Supabase project `poeyztlmsawfoqlanucc` (not this branch).
+- **Problem:** (a) **Last-admin `DELETE` lockout** — a sole admin can delete their own `profiles`
+  row and lock everyone out; there is a `BEFORE UPDATE` demotion guard but no `DELETE` guard.
+  (b) **Weak password floor** — policy sits at Supabase's default minimum of 6 with no
+  leaked-password protection. (c) Stray `EXECUTE` grants on `SECURITY DEFINER` trigger functions.
+- **Why it matters:** (a) is a genuine self-inflicted-lockout risk; (b) is weak for a billing/admin
+  portal. Both were confirmed/examined last run and remain unaddressed.
+- **Recommended fix:** Add a `BEFORE DELETE` trigger (or DELETE-deny RLS) mirroring
+  `prevent_last_admin_demotion`; raise the Supabase minimum password length to ≥8 and enable
+  leaked-password protection; `REVOKE EXECUTE ... FROM PUBLIC, anon, authenticated` on the trigger
+  functions. (Full SQL in the 2026-11-26 review.)
+
+---
+
+## 3. Code Quality Improvements
+
+- **Leftover scaffold tag.** `useAuth.ts:41` logs `'[v0] Profile fetch returned an error:'` — the
+  `[v0]` prefix is a v0.dev scaffolding artifact. Harmless but it is the only such tag left in the
+  auth path; drop it or replace with a real logger namespace.
+- **Make the "UX-only" nature of the guards explicit.** `AuthGuard`/`RoleGuard` are client-side and
+  bypassable by anyone with the anon key; they are UX, and the real authorization is Supabase RLS
+  (verified default-deny + self-read last run). A one-line comment on each guard pointing at the RLS
+  policy would stop a future contributor from mistaking them for a security boundary.
+- **`setSessionStorage` comment is now misleading.** The comment at `useAuth.ts:86-87` ("Storage is
+  captured at createClient time — swap BEFORE signInWithPassword") documents the *reason* the client
+  is recreated but not the *cost* (orphaned listener). If the adapter fix lands, delete the comment;
+  if not, note the listener caveat there.
+
+---
+
+## 4. Security Review
+
+- **No regressions in the reviewed auth code.** Positives worth recording: the forgot-password flow
+  (`ForgotPasswordPage.tsx:23-34`) is **not** vulnerable to email enumeration — it shows the same
+  in-place success state regardless of whether the address exists and only surfaces a generic error
+  on transport failure. hCaptcha is wired into login, signup, and reset. `ResetPasswordPage`
+  correctly handles the PKCE `token_hash` recovery flow with an explicit `verifyOtp` and gates submit
+  on `readyToReset`.
+- **Token storage (inherent).** Sessions live in `localStorage`/`sessionStorage` (supabase-js
+  browser default), so tokens are exfiltratable via any XSS. This is accepted for the SDK but makes a
+  strict Content-Security-Policy the primary mitigation — **verify a CSP is actually set on the
+  Vercel deployment** (not confirmed this pass).
+- **Anon key in bundle is by design** — it is public; RLS is the guard, and RLS was verified
+  default-deny last run. No action.
+- **Error-message leakage:** `ResetPasswordPage.tsx:66-72` passes raw Supabase error text through to
+  the UI for non-expiry errors. Low risk (Supabase messages are generic), but prefer a mapped set of
+  user-facing strings over echoing `err.message`.
+
+---
+
+## 5. Testing Gaps
+
+- **The login hook is untested — highest-value gap.** `src/hooks/__tests__/` has no `useAuth` test,
+  and `src/lib/__tests__/` has no `supabase.ts` test. The `login`/`signup`/`logout`/`resetPassword`
+  flow and the `setSessionStorage` remember-me swap — the single most critical client path — have
+  **zero** coverage. A test that mocks `createClient` and asserts the mount-time `onAuthStateChange`
+  handler still receives `SIGNED_IN` after a remember-me swap would have caught §2's Finding 1.
+  (`ResetPasswordPage`, `AuthGuard`, `RoleGuard`, `PendingApprovalPage` *do* have component tests.)
+- **AuthGuard "profile fetch failed" branch** (Finding 2) is uncovered — add a case where
+  `fetchProfile` rejects and assert the guard does not hang.
+
+---
+
+## 6. Suggested Next Actions
+
+1. **Fix the client-recreation / orphaned-listener bug** (§2 Finding 1) with the storage-adapter
+   approach, and add the remember-me-swap regression test from §5. This likely closes the
+   long-standing carry-over auth bugs for free.
+2. **Harden the profile-fetch failure path** (§2 Finding 2) so a transient error can't strand users
+   on the skeleton.
+3. **Add the last-admin `DELETE` guard and raise the password policy** in Supabase (§2 Finding 3) —
+   small, high-value, and already specified.
+4. **Verify a CSP is set** on the portal's Vercel deployment (token-storage mitigation).
+5. **Drain the daily-review PR backlog.** Open `docs(review)` PRs are accumulating (`#457`, `#446`,
+   `#441`, `#432`, `#431`, `#430`, `#429`, `#428`, `#426`, `#422`, plus this one). They never merge
+   on their own — close or merge the stale ones so the signal isn't lost in the noise.
+6. **Triage the stale security-relevant Dependabot PRs** (e.g. `#427` pillow 13, `#324` pandas 3,
+   `#425`/`#424` react 19 for the website) — decide merge-or-close rather than leaving them open.
+
+---
+
+## Daily Verdict
+
+**Safe to merge.** Nothing in the daily window is broken: the only code change (`#458`) is a clean,
+well-tested, well-documented hotfix, and the billing pipeline is untouched. The portal auth finding
+(§2 Finding 1) is a real High-value bug, but it is pre-existing, confined to the `portal-v2` client,
+and does not affect the billing cron — it belongs in the portal backlog as the top follow-up, not as
+a blocker on today's (nonexistent) pipeline changes. Fix the auth client-recreation bug and the
+carry-over Supabase gaps as prioritized follow-ups.
