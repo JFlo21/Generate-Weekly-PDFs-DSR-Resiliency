@@ -9,6 +9,24 @@ _Last updated: December 2, 2026 (updated automatically)_
 
 This page explains what each of our tools does and its recent updates, in everyday language.
 
+<!-- runbook-repo: JFlo21/linetec-inspector-manifest-generator -->
+## linetec-inspector-manifest-generator
+
+> ℹ️ **What this system does:** Generates inspector-facing manifest Excel workbooks of ProMax claimed units for the AEP Texas Resiliency / LineTec program — one Work Request (WR) at a time — plus the review-loop variants (GF Review, priced GF, billers/DIF) that grew out of it.
+
+### 📋 Changelog — December 2, 2026
+
+- ✅ Problem fixed: as-built Regenerate refuses instead of replacing a GF-edited manifest (BUG-275)
+- 📄 Help guides updated: write down the bug lane, add PR-lane and docs rules, scope the changelog rule
+- 🔧 Behind-the-scenes maintenance to keep things running smoothly
+- ✅ Problem fixed: stop before the job limit and read each sheet once a run (BUG-272)
+- • integrate: M004 — merge gsd-path/M004 into master
+- ✅ Problem fixed: six review findings from PR on the M004 GF return rules (BUG-255 to BUG-260)
+- 📄 Help guides updated: move ledger entries so the M004 pull request () merges without conflict
+- ✅ Problem fixed: the inspector workbook download is Cache-Control: no-store (BUG-252)
+
+<!-- /runbook-repo -->
+
 <!-- runbook-repo: JFlo21/Generate-Weekly-PDFs-DSR-Resiliency -->
 ## Weekly Billing Reports (DSR Resiliency)
 
@@ -29,24 +47,6 @@ This page explains what each of our tools does and its recent updates, in everyd
 > ℹ️ **What this system does:** &gt; 💡 The snake animation above is generated automatically by a GitHub Action — it eats your contribution tiles&#33;
 
 _Running steadily — no meaningful changes were detected in this period._ ✅
-
-<!-- /runbook-repo -->
-
-<!-- runbook-repo: JFlo21/linetec-inspector-manifest-generator -->
-## linetec-inspector-manifest-generator
-
-> ℹ️ **What this system does:** Generates inspector-facing manifest Excel workbooks of ProMax claimed units for the AEP Texas Resiliency / LineTec program — one Work Request (WR) at a time — plus the review-loop variants (GF Review, priced GF, billers/DIF) that grew out of it.
-
-### 📋 Changelog — December 2, 2026
-
-- 📄 Help guides updated: write down the bug lane, add PR-lane and docs rules, scope the changelog rule
-- 🔧 Behind-the-scenes maintenance to keep things running smoothly
-- ✅ Problem fixed: stop before the job limit and read each sheet once a run (BUG-272)
-- • integrate: M004 — merge gsd-path/M004 into master
-- ✅ Problem fixed: six review findings from PR on the M004 GF return rules (BUG-255 to BUG-260)
-- 📄 Help guides updated: move ledger entries so the M004 pull request () merges without conflict
-- ✅ Problem fixed: the inspector workbook download is Cache-Control: no-store (BUG-252)
-- ✅ Problem fixed: Versions table fits 375px with a "File unavailable" row; a missing priced file says so (BUG-250 follow-ups)
 
 <!-- /runbook-repo -->
 
