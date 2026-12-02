@@ -172,8 +172,11 @@ finding is a real bug to fix but does not threaten the billing cron.
   Remember-me OFF, re-initialize the module, and assert the session is still read from
   `sessionStorage` (catches the storage-choice-not-restored half).
   (`ResetPasswordPage`, `AuthGuard`, `RoleGuard`, `PendingApprovalPage` *do* have component tests.)
-- **AuthGuard "profile fetch failed" branch** (Finding 2) is uncovered — add a case where
-  `fetchProfile` rejects and assert the guard does not hang.
+- **AuthGuard "profile fetch failed" branch** (Finding 2) is uncovered. Note `fetchProfile` does
+  **not** reject on a query failure — it inspects the `{ data, error }` tuple and `return`s on
+  `error` (`useAuth.ts:38-42`), so the test must mock `maybeSingle()` **resolving** with
+  `{ data: null, error }` (not a rejected promise) and assert the guard stops resolving / surfaces an
+  error rather than hanging on the skeleton forever.
 
 ---
 
