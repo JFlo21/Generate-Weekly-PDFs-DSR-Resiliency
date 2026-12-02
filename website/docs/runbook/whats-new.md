@@ -9,6 +9,20 @@ _Last updated: December 2, 2026 (updated automatically)_
 
 This page explains what each of our tools does and its recent updates, in everyday language.
 
+<!-- runbook-repo: JFlo21/Generate-Weekly-PDFs-DSR-Resiliency -->
+## Weekly Billing Reports (DSR Resiliency)
+
+> ℹ️ **What this system does:** Production billing engine that turns Smartsheet field data into polished, audit-ready weekly Excel reports — automatically.
+
+### 📋 Changelog — December 2, 2026
+
+- ✅ Problem fixed: cap sentry-sdk below 3 to restore weekly runs
+- 📄 Help guides updated: automated plain-language update from Notion Worker
+- 📄 Help guides updated: log 8c539b5 &#91;skip ci&#93;
+- ✅ Problem fixed: cap sentry-sdk below 3 to restore weekly runs ()
+
+<!-- /runbook-repo -->
+
 <!-- runbook-repo: JFlo21/linetec-inspector-manifest-generator -->
 ## linetec-inspector-manifest-generator
 
@@ -69,20 +83,6 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 - • merge: remote perf branch (retargeted onto main after PR merged)
 - 📄 Help guides updated: record the extension check migration as applied
 - ⚡ The system now runs faster (extension check uses joins instead of a per-row rescan)
-
-<!-- /runbook-repo -->
-
-<!-- runbook-repo: JFlo21/Generate-Weekly-PDFs-DSR-Resiliency -->
-## Weekly Billing Reports (DSR Resiliency)
-
-> ℹ️ **What this system does:** Production billing engine that turns Smartsheet field data into polished, audit-ready weekly Excel reports — automatically.
-
-### 📋 Changelog — December 2, 2026
-
-- ✅ Problem fixed: cap sentry-sdk below 3 to restore weekly runs
-- 📄 Help guides updated: automated plain-language update from Notion Worker
-- 📄 Help guides updated: log 8c539b5 &#91;skip ci&#93;
-- ✅ Problem fixed: cap sentry-sdk below 3 to restore weekly runs ()
 
 <!-- /runbook-repo -->
 
