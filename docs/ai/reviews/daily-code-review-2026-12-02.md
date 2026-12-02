@@ -58,7 +58,14 @@ finding is a real bug to fix but does not threaten the billing cron.
   single client instance — and its `onAuthStateChange` subscription — then survives:
   ```ts
   // supabase.ts
-  let backend: Storage = localStorage;
+  const AUTH_KEY = `sb-${SUPABASE_REF}-auth-token`; // the key GoTrue persists under
+  // Restore the storage CHOICE on every reload: if a tab-scoped session exists in
+  // sessionStorage (Remember-me OFF), keep reading it; otherwise use localStorage.
+  // Without this probe, a reload always defaults to localStorage and drops a
+  // Remember-me-OFF session that still lives in sessionStorage — the exact
+  // same-tab refresh-logout bug this finding is about.
+  let backend: Storage =
+    sessionStorage.getItem(AUTH_KEY) !== null ? sessionStorage : localStorage;
   const storageAdapter: Storage = {
     get length() { return backend.length; },
     key: (i) => backend.key(i),
@@ -77,7 +84,15 @@ finding is a real bug to fix but does not threaten the billing cron.
     backend = useSession ? sessionStorage : localStorage;
   }
   ```
-  If recreating the client must stay, the provider must re-subscribe after each swap (expose a
+  **Two things this fix must get right together** (per PR review feedback): (1) keeping one client
+  preserves the `onAuthStateChange` listener — the primary defect — and (2) the module-init `backend`
+  must be *derived from where a session actually lives*, not hard-defaulted to `localStorage`, or a
+  Remember-me-OFF session (in `sessionStorage`) is still lost on same-tab reload. The probe above does
+  (2); flipping `backend` on the Remember-me choice does the login-time half. The desired semantics
+  fall out naturally: `sessionStorage` survives reload-within-a-tab but not a browser restart (correct
+  for Remember-me OFF); `localStorage` survives restart (correct for ON).
+
+  If recreating the client must stay instead, the provider must re-subscribe after each swap (expose a
   "client changed" signal and re-run the `onAuthStateChange` effect) — but the adapter is cleaner.
 
 ### [Medium] A failed profile fetch strands the user on an infinite loading skeleton
@@ -151,8 +166,11 @@ finding is a real bug to fix but does not threaten the billing cron.
 - **The login hook is untested — highest-value gap.** `src/hooks/__tests__/` has no `useAuth` test,
   and `src/lib/__tests__/` has no `supabase.ts` test. The `login`/`signup`/`logout`/`resetPassword`
   flow and the `setSessionStorage` remember-me swap — the single most critical client path — have
-  **zero** coverage. A test that mocks `createClient` and asserts the mount-time `onAuthStateChange`
-  handler still receives `SIGNED_IN` after a remember-me swap would have caught §2's Finding 1.
+  **zero** coverage. Two tests are needed: (a) one that mocks `createClient` and asserts the
+  mount-time `onAuthStateChange` handler still receives `SIGNED_IN` after a remember-me swap (catches
+  the orphaned-listener half of §2 Finding 1), and (b) a **same-tab reload** test — sign in with
+  Remember-me OFF, re-initialize the module, and assert the session is still read from
+  `sessionStorage` (catches the storage-choice-not-restored half).
   (`ResetPasswordPage`, `AuthGuard`, `RoleGuard`, `PendingApprovalPage` *do* have component tests.)
 - **AuthGuard "profile fetch failed" branch** (Finding 2) is uncovered — add a case where
   `fetchProfile` rejects and assert the guard does not hang.
