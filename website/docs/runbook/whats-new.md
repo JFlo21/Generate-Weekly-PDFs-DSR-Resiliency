@@ -9,6 +9,24 @@ _Last updated: December 2, 2026 (updated automatically)_
 
 This page explains what each of our tools does and its recent updates, in everyday language.
 
+<!-- runbook-repo: JFlo21/Cognos-pdf-parser -->
+## Parser that will offload grid format information from work request completed packets
+
+> ℹ️ **What this system does:** Professional PDF/Excel Material Extractor for Linetec Services with web-based interface and desktop GUI.
+
+### 📋 Changelog — December 2, 2026
+
+- ✨ New capability: Manage side panel on the Users page, with shared overlay blocks (4a)
+- 🔧 Behind-the-scenes maintenance to keep things running smoothly
+- ✨ New capability: a push the cron will retry counts as waiting for regular users
+- 🔧 Behind-the-scenes maintenance to keep things running smoothly
+- ✅ Problem fixed: entrance animations end, so cards stop trapping their dropdowns
+- ✨ New capability: Jobs and Uploads tabs refresh by themselves, with a pause switch
+- ✅ Problem fixed: Secure cookies by default; opt-in client IP behind the proxy
+- ✨ New capability: Manage side panel on the Users page, with shared overlay blocks (4a) ()
+
+<!-- /runbook-repo -->
+
 <!-- runbook-repo: JFlo21/Generate-Weekly-PDFs-DSR-Resiliency -->
 ## Weekly Billing Reports (DSR Resiliency)
 
@@ -47,24 +65,6 @@ This page explains what each of our tools does and its recent updates, in everyd
 > ℹ️ **What this system does:** &gt; 💡 The snake animation above is generated automatically by a GitHub Action — it eats your contribution tiles&#33;
 
 _Running steadily — no meaningful changes were detected in this period._ ✅
-
-<!-- /runbook-repo -->
-
-<!-- runbook-repo: JFlo21/Cognos-pdf-parser -->
-## Parser that will offload grid format information from work request completed packets
-
-> ℹ️ **What this system does:** Professional PDF/Excel Material Extractor for Linetec Services with web-based interface and desktop GUI.
-
-### 📋 Changelog — December 2, 2026
-
-- ✨ New capability: Manage side panel on the Users page, with shared overlay blocks (4a)
-- 🔧 Behind-the-scenes maintenance to keep things running smoothly
-- ✨ New capability: a push the cron will retry counts as waiting for regular users
-- 🔧 Behind-the-scenes maintenance to keep things running smoothly
-- ✅ Problem fixed: entrance animations end, so cards stop trapping their dropdowns
-- ✨ New capability: Jobs and Uploads tabs refresh by themselves, with a pause switch
-- ✅ Problem fixed: Secure cookies by default; opt-in client IP behind the proxy
-- ✨ New capability: Manage side panel on the Users page, with shared overlay blocks (4a) ()
 
 <!-- /runbook-repo -->
 
