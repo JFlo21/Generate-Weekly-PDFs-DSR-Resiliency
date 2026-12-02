@@ -16,13 +16,18 @@ fails if the ceiling is dropped *or* if the installed SDK loses `start_transacti
 `ThreadingIntegration(propagate_hub=...)`), documents the outage root cause in the ledger, and
 touches **no** pipeline code. Nothing to change there.
 
-With no new feature code, this run re-read the portal auth flow in depth. **One high-value new
-finding surfaced that prior reviews did not articulate:** the `setSessionStorage()` "Remember me"
-implementation **recreates the entire Supabase client on every login**, which orphans the
-`onAuthStateChange` subscription the auth provider registered at mount. This is the most likely
-**root cause** of the "Remember me"-off refresh-logout and related auth-state bugs the last two
-reviews have carried forward as unexplained "needs verification" items. It is an architectural
-defect, not a cosmetic one, and it is fully untested.
+With no new feature code, this run re-read the portal auth flow in depth and surfaced two distinct,
+previously-conflated auth issues (§2). The `setSessionStorage()` "Remember me" implementation
+**recreates the entire Supabase client on every login**, orphaning the `onAuthStateChange`
+subscription registered at mount — but, verified against the pinned `@supabase/auth-js@2.98.0`
+source, this is **masked in practice** by GoTrue's `BroadcastChannel` (keyed on the shared
+`storageKey`), which still delivers `SIGNED_IN` to the discarded client's listener in any browser
+with BroadcastChannel. So within-session login works; the client-recreation is a **fragility** (it
+relies on that crutch and breaks only where BroadcastChannel is absent/disabled), not the headline
+break I first took it for — it is downgraded accordingly. The genuinely user-visible carry-over bug
+is **separate**: on a same-tab reload with "Remember me" OFF, the token lives in `sessionStorage`
+but the module re-initializes against `localStorage`, so the session is dropped — a storage-choice
+bug independent of the listener. Both are fixed by the single-client + storage-probe adapter in §2.
 
 The confirmed **last-admin `DELETE` lockout** (Medium) and **weak password floor** (Medium) from
 the 2026-11-26 review remain open (both are Supabase-side, outside this branch). The daily-review
@@ -35,27 +40,32 @@ finding is a real bug to fix but does not threaten the billing cron.
 
 ## 2. Top Findings
 
-### [High · Needs verification] `setSessionStorage()` recreates the Supabase client and orphans the auth-state listener
+### [Low] `setSessionStorage()` recreates the Supabase client and orphans the auth-state listener (masked by BroadcastChannel)
 - **Where:** `portal-v2/src/lib/supabase.ts:36-38`, `portal-v2/src/hooks/useAuth.ts:47-78, 88`.
 - **Problem:** `setSessionStorage()` does `supabase = createSupabaseClient(...)` — a brand-new
   `createClient` instance — and `login()` calls it *before every* `signInWithPassword` (line 88).
-  But the auth provider subscribed `supabase.auth.onAuthStateChange(...)` **once at mount**
-  (`useAuth.ts:65`, `useEffect` deps `[]`) on the *original* client. After the swap, sign-in runs
-  on the **new** client and its `SIGNED_IN` event fires on the new client's emitter — which the
-  mount-time listener (bound to the now-discarded client) never receives. Each `createClient` gets
-  its own `GoTrueClient` with its own `stateChangeEmitters`; they are not shared in-tab.
-- **Why it matters:** The React context's `user`/`session`/`profile` are driven by that listener
-  (plus a one-time `getSession()` at mount). Once the client is swapped, context auth state can go
-  stale relative to the live session held by the new client. This is the plausible unifying cause of
-  the **already-reported** "Remember me"-off same-tab-refresh logout and swallowed auth-state
-  symptoms the 2026-10-20 and 2026-11-26 reviews flagged but never root-caused: remember-me-off
-  swaps to `sessionStorage`, which the original `localStorage`-backed listener/`getSession` never
-  reads. **Needs verification** on *how far* it degrades the happy path — the portal is in active
-  use, so login clearly succeeds at least within a session (likely because GoTrue re-reads storage
-  on focus/visibility), but the state path is fragile and depends on undocumented timing.
-- **Recommended fix:** Stop recreating the client. Create it **once** with a thin storage adapter
-  that delegates to a swappable backend, and flip the backend on the "Remember me" choice. The
-  single client instance — and its `onAuthStateChange` subscription — then survives:
+  The auth provider subscribed `supabase.auth.onAuthStateChange(...)` **once at mount**
+  (`useAuth.ts:65`, `useEffect` deps `[]`) on the *original* client, so after the swap the new
+  client's `SIGNED_IN` fires on a different `GoTrueClient`'s `stateChangeEmitters` than the one the
+  listener is bound to.
+- **Why it is Low, not High (verified):** I checked the pinned `@supabase/auth-js@2.98.0` source.
+  The `GoTrueClient` constructor creates `new BroadcastChannel(this.storageKey)` whenever
+  `isBrowser() && globalThis.BroadcastChannel && persistSession && storageKey` — and the channel name
+  is the `storageKey` **string**, which is identical whether the client is backed by `localStorage`
+  or `sessionStorage`. `_notifyAllSubscribers('SIGNED_IN', session)` defaults `broadcast=true` and
+  `postMessage`s on that channel; the receiving client's handler calls
+  `_notifyAllSubscribers(..., false)`, invoking **its own** `onAuthStateChange` subscribers. So the
+  mount-time listener on the discarded client *does* get `SIGNED_IN`, and within-session login works
+  in every browser with BroadcastChannel (Chrome/Edge/Firefox, Safari ≥15.4). The orphaning only
+  bites where BroadcastChannel is unavailable or threw in the constructor's try/catch, or if
+  `persistSession` were false. It is therefore a **fragility** — the code works only because of an
+  undocumented cross-client crutch — not the user-visible break. (The genuinely user-visible
+  "Remember me"-off refresh logout the last two reviews flagged is a *separate* bug — the next
+  finding — because a reload is a fresh module init where BroadcastChannel plays no part.)
+- **Recommended fix:** Still worth doing — remove the fragility and fix the reload bug in one move.
+  Create the client **once** with a thin storage adapter that delegates to a swappable backend, flip
+  the backend on the "Remember me" choice, and derive the initial backend from where a session
+  actually lives so a reload restores the storage choice:
   ```ts
   // supabase.ts
   const AUTH_KEY = `sb-${SUPABASE_REF}-auth-token`; // the key GoTrue persists under
@@ -95,6 +105,22 @@ finding is a real bug to fix but does not threaten the billing cron.
   If recreating the client must stay instead, the provider must re-subscribe after each swap (expose a
   "client changed" signal and re-run the `onAuthStateChange` effect) — but the adapter is cleaner.
 
+### [Medium] Same-tab reload with "Remember me" OFF drops the session (the real carry-over refresh-logout)
+- **Where:** `portal-v2/src/lib/supabase.ts:29-31` (module init), `useAuth.ts:55` (`getSession` at mount).
+- **Problem:** With "Remember me" OFF, login swaps the client to `sessionStorage`, so the token is
+  persisted there. On a same-tab **reload**, the module re-initializes `supabase` against the default
+  `localStorage` (`supabase.ts:29-31`) and the provider's one-time `getSession()` reads `localStorage`
+  — which has no token — so the user is logged out even though a valid session still sits in
+  `sessionStorage` for that tab. This is the "Remember me"-off refresh-logout the 2026-10-20 and
+  2026-11-26 reviews reported but did not root-cause. Unlike Finding 1 it is **not** masked by
+  BroadcastChannel: a reload is a fresh page load with no other client to broadcast from.
+- **Why it matters:** Availability/UX on the auth flow — a deliberate "don't remember me" choice
+  turns an ordinary refresh into an unexpected logout.
+- **Recommended fix:** The same single-client + storage-probe adapter in Finding 1: derive the initial
+  `backend` from where a session actually lives (`sessionStorage.getItem(AUTH_KEY) !== null ?
+  sessionStorage : localStorage`) so the reload restores the storage choice. Covered by the same
+  same-tab reload test called for in §5.
+
 ### [Medium] A failed profile fetch strands the user on an infinite loading skeleton
 - **Where:** `portal-v2/src/hooks/useAuth.ts:29-45` (`fetchProfile`), `AuthGuard.tsx:22`.
 - **Problem:** `fetchProfile` logs and `return`s on error, leaving `profile = null`. `AuthGuard`
@@ -107,8 +133,11 @@ finding is a real bug to fix but does not threaten the billing cron.
   single gate every authenticated page passes through.
 - **Recommended fix:** Track profile-load outcome explicitly, e.g. a `profileState:
   'loading' | 'loaded' | 'error'`, and have `AuthGuard` stop resolving on `'error'` — show a retry
-  affordance or route to a lightweight error page rather than an eternal skeleton. At minimum, add a
-  bounded timeout/retry in `fetchProfile`.
+  affordance or route to a lightweight error page rather than an eternal skeleton. A bounded
+  timeout/retry is only a complement, not a substitute: it must **terminate into the `'error'`
+  state** when the retries are exhausted, or a failure that outlasts them leaves `profile = null`
+  and the skeleton hangs exactly as before (per PR review feedback). The terminal state is the fix;
+  the retry only shrinks how often it's reached.
 
 ### [Low · carry-over, still open] Supabase-side auth gaps from the 2026-11-26 review
 - **Where:** Supabase project `poeyztlmsawfoqlanucc` (not this branch).
@@ -121,7 +150,12 @@ finding is a real bug to fix but does not threaten the billing cron.
 - **Recommended fix:** Add a `BEFORE DELETE` trigger (or DELETE-deny RLS) mirroring
   `prevent_last_admin_demotion`; raise the Supabase minimum password length to ≥8 and enable
   leaked-password protection; `REVOKE EXECUTE ... FROM PUBLIC, anon, authenticated` on the trigger
-  functions. (Full SQL in the 2026-11-26 review.)
+  functions. (Full SQL in the 2026-11-26 review.) **Raise the client validators in lockstep** (per
+  PR review feedback): if only the server floor moves to 8, the sign-up and reset forms still accept
+  `minLength={6}` (`LoginPage.tsx:137`, `ResetPasswordPage.tsx:118,148`) and users submit 6–7-char
+  passwords only to hit an avoidable backend rejection. Bump those `minLength`s to match the new
+  floor — but leave **sign-in** able to accept shorter legacy passwords (or migrate those accounts
+  explicitly) so existing users aren't locked out.
 
 ---
 
@@ -182,13 +216,14 @@ finding is a real bug to fix but does not threaten the billing cron.
 
 ## 6. Suggested Next Actions
 
-1. **Fix the client-recreation / orphaned-listener bug** (§2 Finding 1) with the storage-adapter
-   approach, and add the remember-me-swap regression test from §5. This likely closes the
-   long-standing carry-over auth bugs for free.
-2. **Harden the profile-fetch failure path** (§2 Finding 2) so a transient error can't strand users
-   on the skeleton.
-3. **Add the last-admin `DELETE` guard and raise the password policy** in Supabase (§2 Finding 3) —
-   small, high-value, and already specified.
+1. **Fix the "Remember me"-off refresh logout** (§2 Finding 2) with the single-client +
+   storage-probe adapter, which also removes the client-recreation fragility (§2 Finding 1) and
+   adds the same-tab reload + listener-swap regression tests from §5. One change closes the
+   user-visible carry-over bug and the fragility together.
+2. **Harden the profile-fetch failure path** (§2 Finding 3) so a transient error terminates into an
+   error state instead of hanging the skeleton.
+3. **Add the last-admin `DELETE` guard and raise the password policy** in Supabase (§2 Finding 4),
+   bumping the sign-up/reset client validators in lockstep — small, high-value, already specified.
 4. **Verify a CSP is set** on the portal's Vercel deployment (token-storage mitigation).
 5. **Drain the daily-review PR backlog.** Open `docs(review)` PRs are accumulating (`#457`, `#446`,
    `#441`, `#432`, `#431`, `#430`, `#429`, `#428`, `#426`, `#422`, plus this one). They never merge
@@ -201,8 +236,9 @@ finding is a real bug to fix but does not threaten the billing cron.
 ## Daily Verdict
 
 **Safe to merge.** Nothing in the daily window is broken: the only code change (`#458`) is a clean,
-well-tested, well-documented hotfix, and the billing pipeline is untouched. The portal auth finding
-(§2 Finding 1) is a real High-value bug, but it is pre-existing, confined to the `portal-v2` client,
-and does not affect the billing cron — it belongs in the portal backlog as the top follow-up, not as
-a blocker on today's (nonexistent) pipeline changes. Fix the auth client-recreation bug and the
-carry-over Supabase gaps as prioritized follow-ups.
+well-tested, well-documented hotfix, and the billing pipeline is untouched. The portal auth findings
+are all **pre-existing** and confined to the `portal-v2` client — the worst is a Medium "Remember
+me"-off refresh logout; the client-recreation issue is only a Low fragility (verified masked by
+auth-js's BroadcastChannel), not the break it first appeared to be. None affects the billing cron,
+so they belong in the portal backlog as prioritized follow-ups, not as blockers on today's
+(nonexistent) pipeline changes.
