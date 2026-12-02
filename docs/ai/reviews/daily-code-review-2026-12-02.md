@@ -68,39 +68,51 @@ finding is a real bug to fix but does not threaten the billing cron.
   actually lives so a reload restores the storage choice:
   ```ts
   // supabase.ts
-  const AUTH_KEY = `sb-${SUPABASE_REF}-auth-token`; // the key GoTrue persists under
-  // Restore the storage CHOICE on every reload: if a tab-scoped session exists in
-  // sessionStorage (Remember-me OFF), keep reading it; otherwise use localStorage.
-  // Without this probe, a reload always defaults to localStorage and drops a
-  // Remember-me-OFF session that still lives in sessionStorage — the exact
-  // same-tab refresh-logout bug this finding is about.
+  const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL as string;
+  // GoTrue persists under `sb-<project-ref>-auth-token`; derive the ref from the URL
+  // host (first label) so the key matches the SDK's default — no hardcoded constant.
+  const PROJECT_REF = new URL(SUPABASE_URL).hostname.split('.')[0];
+  const AUTH_KEY = `sb-${PROJECT_REF}-auth-token`;
+
+  // Restore the storage CHOICE on every reload: prefer a tab-scoped session if one
+  // exists (Remember-me OFF); otherwise use localStorage. Without this, a reload
+  // defaults to localStorage and drops a sessionStorage session — the §2 refresh bug.
   let backend: Storage =
     sessionStorage.getItem(AUTH_KEY) !== null ? sessionStorage : localStorage;
+  const other = (): Storage => (backend === sessionStorage ? localStorage : sessionStorage);
+
   const storageAdapter: Storage = {
     get length() { return backend.length; },
     key: (i) => backend.key(i),
     getItem: (k) => backend.getItem(k),
-    setItem: (k, v) => backend.setItem(k, v),
-    removeItem: (k) => backend.removeItem(k),
-    clear: () => backend.clear(),
+    // Writing the session clears any copy in the OTHER store, and remove/clear wipe
+    // BOTH stores, so sign-out (and a mode switch) can never leave a stale token the
+    // next reload's probe would silently resume. (Per PR review feedback.)
+    setItem: (k, v) => { other().removeItem(k); backend.setItem(k, v); },
+    removeItem: (k) => { localStorage.removeItem(k); sessionStorage.removeItem(k); },
+    clear: () => { localStorage.clear(); sessionStorage.clear(); },
   } as Storage;
 
-  export const supabase = createClient(url, anon, {
+  export const supabase = createClient(SUPABASE_URL, anon, {
     auth: { storage: storageAdapter, persistSession: true, autoRefreshToken: true },
   });
 
-  // Flip backend BEFORE signInWithPassword; no new client, listener stays valid.
+  // Flip backend BEFORE signInWithPassword; drop the token from the store we're
+  // leaving so only one copy ever exists. No new client, listener stays valid.
   export function setSessionStorage(useSession: boolean) {
-    backend = useSession ? sessionStorage : localStorage;
+    const next = useSession ? sessionStorage : localStorage;
+    if (next !== backend) backend.removeItem(AUTH_KEY);
+    backend = next;
   }
   ```
-  **Two things this fix must get right together** (per PR review feedback): (1) keeping one client
-  preserves the `onAuthStateChange` listener — the primary defect — and (2) the module-init `backend`
-  must be *derived from where a session actually lives*, not hard-defaulted to `localStorage`, or a
-  Remember-me-OFF session (in `sessionStorage`) is still lost on same-tab reload. The probe above does
-  (2); flipping `backend` on the Remember-me choice does the login-time half. The desired semantics
-  fall out naturally: `sessionStorage` survives reload-within-a-tab but not a browser restart (correct
-  for Remember-me OFF); `localStorage` survives restart (correct for ON).
+  **Three things this fix must get right together** (per PR review feedback): (1) keeping one client
+  preserves the `onAuthStateChange` listener; (2) the module-init `backend` is *derived from where a
+  session actually lives*, not hard-defaulted to `localStorage`, so a Remember-me-OFF session in
+  `sessionStorage` survives same-tab reload; and (3) `removeItem`/`clear` wipe **both** stores and a
+  mode switch drops the old store's token, so `signOut()` can't leave a stale token behind that a
+  later reload silently resumes. The desired semantics fall out naturally: `sessionStorage` survives
+  reload-within-a-tab but not a browser restart (correct for Remember-me OFF); `localStorage`
+  survives restart (correct for ON); and exactly one copy of the token exists at any time.
 
   If recreating the client must stay instead, the provider must re-subscribe after each swap (expose a
   "client changed" signal and re-run the `onAuthStateChange` effect) — but the adapter is cleaner.
