@@ -9,6 +9,24 @@ _Last updated: December 3, 2026 (updated automatically)_
 
 This page explains what each of our tools does and its recent updates, in everyday language.
 
+<!-- runbook-repo: JFlo21/linetec-inspector-manifest-generator -->
+## linetec-inspector-manifest-generator
+
+> ℹ️ **What this system does:** Generates inspector-facing manifest Excel workbooks of ProMax claimed units for the AEP Texas Resiliency / LineTec program — one Work Request (WR) at a time — plus the review-loop variants (GF Review, priced GF, billers/DIF) that grew out of it.
+
+### 📋 Changelog — December 3, 2026
+
+- ✅ Problem fixed: heal a Gen B that was minted but never delivered (BUG-271)
+- ✅ Problem fixed: stop before the job limit and read each sheet once a run (BUG-272)
+- 🔧 Behind-the-scenes maintenance to keep things running smoothly
+- 📄 Help guides updated: prompt audit — WORKFLOW.md out of the always-loaded set, bug triage map, debugging rule, frontend craft gate, ledger rotation
+- ✅ Problem fixed: as-built Regenerate refuses instead of replacing a GF-edited manifest (BUG-275)
+- 📄 Help guides updated: write down the bug lane, add PR-lane and docs rules, scope the changelog rule
+- 🔧 Behind-the-scenes maintenance to keep things running smoothly
+- • integrate: M004 — merge gsd-path/M004 into master
+
+<!-- /runbook-repo -->
+
 <!-- runbook-repo: JFlo21/Generate-Weekly-PDFs-DSR-Resiliency -->
 ## Weekly Billing Reports (DSR Resiliency)
 
@@ -20,24 +38,6 @@ This page explains what each of our tools does and its recent updates, in everyd
 - 📄 Help guides updated: automated plain-language update from Notion Worker
 - 📄 Help guides updated: log 8c539b5 &#91;skip ci&#93;
 - ✅ Problem fixed: cap sentry-sdk below 3 to restore weekly runs ()
-
-<!-- /runbook-repo -->
-
-<!-- runbook-repo: JFlo21/linetec-inspector-manifest-generator -->
-## linetec-inspector-manifest-generator
-
-> ℹ️ **What this system does:** Generates inspector-facing manifest Excel workbooks of ProMax claimed units for the AEP Texas Resiliency / LineTec program — one Work Request (WR) at a time — plus the review-loop variants (GF Review, priced GF, billers/DIF) that grew out of it.
-
-### 📋 Changelog — December 3, 2026
-
-- ✅ Problem fixed: stop before the job limit and read each sheet once a run (BUG-272)
-- 🔧 Behind-the-scenes maintenance to keep things running smoothly
-- 📄 Help guides updated: prompt audit — WORKFLOW.md out of the always-loaded set, bug triage map, debugging rule, frontend craft gate, ledger rotation
-- ✅ Problem fixed: as-built Regenerate refuses instead of replacing a GF-edited manifest (BUG-275)
-- 📄 Help guides updated: write down the bug lane, add PR-lane and docs rules, scope the changelog rule
-- 🔧 Behind-the-scenes maintenance to keep things running smoothly
-- • integrate: M004 — merge gsd-path/M004 into master
-- ✅ Problem fixed: six review findings from PR on the M004 GF return rules (BUG-255 to BUG-260)
 
 <!-- /runbook-repo -->
 
