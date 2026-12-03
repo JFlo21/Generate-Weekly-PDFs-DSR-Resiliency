@@ -16,12 +16,12 @@ This page explains what each of our tools does and its recent updates, in everyd
 
 ### 📋 Changelog — December 3, 2026
 
+- ✅ Problem fixed: stop before the job limit and read each sheet once a run (BUG-272)
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
 - 📄 Help guides updated: prompt audit — WORKFLOW.md out of the always-loaded set, bug triage map, debugging rule, frontend craft gate, ledger rotation
 - ✅ Problem fixed: as-built Regenerate refuses instead of replacing a GF-edited manifest (BUG-275)
 - 📄 Help guides updated: write down the bug lane, add PR-lane and docs rules, scope the changelog rule
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
-- ✅ Problem fixed: stop before the job limit and read each sheet once a run (BUG-272)
 - • integrate: M004 — merge gsd-path/M004 into master
 - ✅ Problem fixed: six review findings from PR on the M004 GF return rules (BUG-255 to BUG-260)
 
