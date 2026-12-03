@@ -62,9 +62,9 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 - ✨ New capability: a push the cron will retry counts as waiting for regular users
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
 - ✨ New capability: Jobs and Uploads tabs refresh by themselves, with a pause switch
-- ✅ Problem fixed: Secure cookies by default; opt-in client IP behind the proxy
 - ✨ New capability: Manage side panel on the Users page, with shared overlay blocks (4a) ()
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
+- • Merge pull request from JFlo21/feat/manual-push-followup
 
 <!-- /runbook-repo -->
 
