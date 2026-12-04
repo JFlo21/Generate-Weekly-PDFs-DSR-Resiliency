@@ -5,7 +5,7 @@ title: What's New
 
 # What's New
 
-_Last updated: December 3, 2026 (updated automatically)_
+_Last updated: December 4, 2026 (updated automatically)_
 
 This page explains what each of our tools does and its recent updates, in everyday language.
 
@@ -14,7 +14,7 @@ This page explains what each of our tools does and its recent updates, in everyd
 
 > ℹ️ **What this system does:** Production billing engine that turns Smartsheet field data into polished, audit-ready weekly Excel reports — automatically.
 
-### 📋 Changelog — December 3, 2026
+### 📋 Changelog — December 4, 2026
 
 - ✅ Problem fixed: cap sentry-sdk below 3 to restore weekly runs
 - 📄 Help guides updated: automated plain-language update from Notion Worker
@@ -28,7 +28,7 @@ This page explains what each of our tools does and its recent updates, in everyd
 
 > ℹ️ **What this system does:** Generates inspector-facing manifest Excel workbooks of ProMax claimed units for the AEP Texas Resiliency / LineTec program — one Work Request (WR) at a time — plus the review-loop variants (GF Review, priced GF, billers/DIF) that grew out of it.
 
-### 📋 Changelog — December 3, 2026
+### 📋 Changelog — December 4, 2026
 
 - ✅ Problem fixed: regenerated manifest follows ProMax hours and quantity on rows the GF left unchanged
 - ✅ Problem fixed: heal a Gen B that was minted but never delivered (BUG-271)
@@ -55,7 +55,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Professional PDF/Excel Material Extractor for Linetec Services with web-based interface and desktop GUI.
 
-### 📋 Changelog — December 3, 2026
+### 📋 Changelog — December 4, 2026
 
 - ✨ New capability: Manage side panel on the Users page, with shared overlay blocks (4a)
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
@@ -73,7 +73,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Daily sync from Supabase pricing.vwrpricingrollup → Smartsheet sheet 1444139672489860 ("Master storms data").
 
-### 📋 Changelog — December 3, 2026
+### 📋 Changelog — December 4, 2026
 
 - ⚡ The system now runs faster (extension check uses joins instead of a per-row rescan)
 - ✅ Problem fixed: exclude and flag unresolved units instead of withholding the WR (actual + planned)
@@ -91,7 +91,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Automated read-only auditor for Smartsheet data that detects duplicate rows, learns patterns over time using machine learning, and publishes a professional audit dashboard to GitHub Pages every week.
 
-### 📋 Changelog — December 3, 2026
+### 📋 Changelog — December 4, 2026
 
 - • 📊 Audit: 2026-11-30T06:55:10Z
 
@@ -489,7 +489,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Internal Docusaurus 3.x runbook + changelog for the Linetec Resiliency platform.
 
-### 📋 Changelog — December 3, 2026
+### 📋 Changelog — December 4, 2026
 
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
 
