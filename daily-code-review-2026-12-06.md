@@ -11,40 +11,54 @@ authentication flow.
 
 The Python billing engine and the Supabase RLS layer are in good shape — RBAC is
 correctly enforced server-side (self role-promotion is blocked by RLS; last-admin
-demotion is blocked by a DB trigger as well as the UI). No secrets are committed.
+demotion is blocked by a DB trigger, though that trigger is **not** race-safe under
+concurrent demotions — see §4). No secrets are committed.
 
-The one real problem is in the **front-end session wiring** (`portal-v2`): the login
-path *recreates* the Supabase client but leaves the auth-state subscription attached to
-the old client, so the React auth context is unlikely to ever observe the new session in
-the same tab. If confirmed, sign-in silently bounces back to `/login`. A second, related
-defect can hang a legitimately-signed-in user on an infinite loading skeleton. Neither
-is covered by a test.
+The area to scrutinize is the **front-end session wiring** (`portal-v2`): the login path
+*recreates* the Supabase client while the auth-state subscription stays attached to the
+old client. This is fragile and warrants a runtime check — but note the symptom is **not**
+a dead listener: `@supabase/auth-js@2.103.3` (resolved) uses a `BroadcastChannel` keyed by
+the storage key, so the new client's `SIGNED_IN` can still reach the old client's
+subscribers. The residual risk is a **navigation-timing race** (the code calls
+`navigate('/dashboard')` synchronously after sign-in, before the async broadcast lands,
+which can bounce the user back to `/login`) plus environments without `BroadcastChannel`.
+A second defect can hang a legitimately-signed-in user on an infinite loading skeleton.
+Neither path is covered by a test.
 
 ## 2. Top Findings
 
-### [HIGH — Needs verification] Login swaps the Supabase client but not the auth listener
+### [MEDIUM — Needs verification] Login swaps the Supabase client out from under the auth subscription
 **File:** `portal-v2/src/lib/supabase.ts:36-38`, `portal-v2/src/hooks/useAuth.ts:47-78,88`
+
+> **Severity corrected (was HIGH).** The original write-up claimed client A's listener
+> "never fires." That is wrong for the resolved `@supabase/auth-js@2.103.3`, which uses a
+> same-key `BroadcastChannel` to forward auth events across clients — so the swap is
+> fragile, not categorically broken. Re-scoped to the real residual risks below.
 
 **Problem.** `useAuthState` subscribes to `supabase.auth.onAuthStateChange(...)` once on
 mount (useEffect `[]`) against client **A** (created at module load with `localStorage`).
 `login()` then calls `setSessionStorage(!rememberMe)`, which **constructs a brand-new
-client B** (`createSupabaseClient(sessionStorage|localStorage)`) and reassigns the
-exported singleton. `signInWithPassword` runs on B, so B emits `SIGNED_IN` to *B's*
-listeners — but nothing is subscribed to B. Client A's listener never fires, so
-`setSession`/`setUser` never update. `LoginPage` then `navigate('/dashboard')`; `AuthGuard`
-reads `user === null` and redirects back to `/login`. Net effect: valid credentials appear
-to do nothing.
+client B** and reassigns the exported singleton; `signInWithPassword` runs on B. A and B
+share the same storage key (derived from the project URL), so auth-js's `BroadcastChannel`
+forwards B's `SIGNED_IN` to A's subscribers and A's React `onAuthStateChange` *does* fire.
+The residual risks are:
 
-Compounding it: with "Remember me" unchecked (the default), the session is written to
-`sessionStorage`, but on any page reload the singleton is re-created with the
-`localStorage` default (`supabase.ts:29-30`), so `getSession()` can't recover it either.
+1. **Navigation-timing race.** `LoginPage` calls `navigate('/dashboard')` synchronously
+   right after `login()` resolves, but the cross-client broadcast to A is delivered on a
+   later task. If `AuthGuard` evaluates before A's state updates, it reads `user === null`
+   and bounces to `/login`; the session then lands but the user is already on the login
+   page (which has no "redirect once authenticated" effect). Whether this reproduces
+   depends on task ordering — hence *Needs verification* (I could not run the app).
+2. **No `BroadcastChannel`.** Older Safari and some in-app webviews lack it; there the
+   swap genuinely orphans A's listener and sign-in would not propagate until a reload.
+3. **Reload storage mismatch.** With "Remember me" unchecked the session is written to
+   `sessionStorage`, but on reload the singleton defaults to `localStorage`
+   (`supabase.ts:29-30`), so `getSession()` can't recover it. (Fix below addresses this.)
 
-**Why it matters.** This is the primary login path for the whole portal. If it behaves as
-the code reads, interactive sign-in is broken in-tab; it's exactly the kind of defect a
-unit-test-only suite misses (all tests mock `supabase`). Flagged *Needs verification*
-because I could not run the app in this session — but there is no compensating
-re-subscription anywhere in the tree (`AuthProvider` sits above `Routes` and never
-remounts).
+**Why it matters.** This is the primary login path for the whole portal, and all three
+risks are invisible to the current unit tests (which mock `supabase` entirely). The clean
+fix removes the client swap altogether, eliminating the race and the cross-browser
+dependency in one move.
 
 **Recommended fix.** Don't recreate the client. Keep one client and give it a storage
 adapter that routes based on a flag set before `signInWithPassword`:
@@ -96,7 +110,11 @@ loading" state for an authenticated user.
 `profileLoaded: boolean` set to `true` in both the success *and* error branches of
 `fetchProfile`, and base `resolving` on it:
 `const resolving = loading || (Boolean(user) && !profileLoaded);`
-On error, render a retry/error surface rather than the skeleton.
+On error, render a retry/error surface rather than the skeleton. **Reset `profileLoaded`
+to `false` whenever the user changes** (at the start of each `fetchProfile`, and on
+`SIGNED_OUT`) — otherwise a logout→login under the still-mounted `AuthProvider` would leave
+it `true` with `profile` null, letting the dashboard render before the *new* user's role
+resolves and reintroducing the pending-user flash (SEC-04) this guard prevents.
 
 ### [LOW] Leftover `[v0]` log prefix and internal addresses in a tracked env file
 - `portal-v2/src/hooks/useAuth.ts:41` — `console.warn('[v0] Profile fetch…')` is scaffold
@@ -132,7 +150,14 @@ On error, render a retry/error surface rather than the skeleton.
   themselves — role writes require `current_user_role() = 'admin'` (`WITH CHECK` enforced).
   Privilege escalation via the anon key is blocked at the DB.
 - **Last-admin demotion** is defended in depth: UI guard (`canDemote`) *and* a
-  `BEFORE UPDATE` trigger (`prevent_last_admin_demotion`).
+  `BEFORE UPDATE` trigger (`prevent_last_admin_demotion`) — **but the trigger is not
+  race-safe.** It does an unlocked `COUNT(*)` of admins before updating, so under READ
+  COMMITTED two concurrent transactions each demoting a *different* admin can both see two
+  admins, both pass the `<= 1` check, and both commit → zero admins (the UI `adminCount`
+  has the same stale-read race). This is a `[MEDIUM]` gap, not a complete guarantee:
+  serialize competing demotions, e.g. `SELECT … FOR UPDATE` on the admin rows or a
+  `pg_advisory_xact_lock` before the count. Day-to-day risk is low (two simultaneous admin
+  demotions are rare), but it is an administrative-lockout path and should be noted.
 - **Recursion-safe** `current_user_role()` (`SECURITY DEFINER`) avoids the classic
   self-referential-policy infinite recursion.
 - **Password-reset enumeration** is handled correctly — `ForgotPasswordPage` shows a
@@ -151,7 +176,7 @@ On error, render a retry/error surface rather than the skeleton.
 ## 5. Testing Gaps
 
 - **No test for the login/storage-swap path** (`useAuthState.login` + `setSessionStorage`).
-  This is the exact area of the HIGH finding. Add a test that asserts the auth context's
+  This is the exact area of the top finding. Add a test that asserts the auth context's
   `user` becomes non-null after a mocked successful `signInWithPassword`, *including* the
   storage-swap, so a future regression here fails CI.
 - **No test for the profile-fetch-error path** → would catch the MEDIUM infinite-skeleton
@@ -164,8 +189,9 @@ On error, render a retry/error surface rather than the skeleton.
 
 ## 6. Suggested Next Actions
 
-1. **Verify then fix the client-swap login bug** — run the app locally (or add the login
-   integration test) and apply the single-client routed-storage fix. Highest priority.
+1. **Verify then fix the client-swap login wiring** — run the app locally (or add the login
+   integration test) and apply the single-client routed-storage fix, which removes the
+   navigation race and the `BroadcastChannel`-availability dependency in one move.
 2. **Fix the infinite-skeleton hang** by tracking a terminal `profileLoaded` state and
    rendering an error/retry surface on profile-fetch failure.
 3. **Add the two missing auth tests** (successful-login state propagation;
@@ -179,8 +205,11 @@ On error, render a retry/error surface rather than the skeleton.
 
 **Needs review before merge.**
 
-There is no new diff to merge today, so nothing is blocked right now — but the current
-portal-v2 auth code carries a HIGH-severity, test-uncovered defect (client-swap orphans
-the auth listener) that, if confirmed, breaks interactive login, plus a MEDIUM defect that
-can hang authenticated users. Both must be verified and fixed — and locked with tests —
-before the next portal release ships. The Python/Supabase/RLS layers themselves are safe.
+There is no new diff to merge today, so nothing is blocked right now. The portal-v2 auth
+code carries a MEDIUM, test-uncovered fragility (the login client-swap creates a
+navigation-timing race and a `BroadcastChannel`-availability dependency — downgraded from
+HIGH after confirming `auth-js@2.103.3` propagates auth events across clients), plus a
+MEDIUM defect that can hang authenticated users, and a MEDIUM concurrency gap in the
+last-admin trigger. None is a confirmed production break, but all should be runtime-verified
+and fixed — and locked with tests — before the next portal release. The Python billing
+engine and the Supabase RLS authorization model are sound.
