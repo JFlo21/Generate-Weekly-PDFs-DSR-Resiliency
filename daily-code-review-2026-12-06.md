@@ -51,8 +51,16 @@ adapter that routes based on a flag set before `signInWithPassword`:
 
 ```ts
 // supabase.ts
-let useSessionStore = false;
-export function setSessionStorage(v: boolean) { useSessionStore = v; }
+const SESSION_MODE_KEY = 'sb-use-session';
+// Initialize FROM storage so a reload restores the choice. sessionStorage
+// survives same-tab reloads but is cleared on browser restart — exactly the
+// "Remember me unchecked" semantic — so probing it is the source of truth.
+let useSessionStore = sessionStorage.getItem(SESSION_MODE_KEY) === '1';
+export function setSessionStorage(v: boolean) {
+  useSessionStore = v;
+  if (v) sessionStorage.setItem(SESSION_MODE_KEY, '1');
+  else sessionStorage.removeItem(SESSION_MODE_KEY);
+}
 const routedStorage: Pick<Storage, 'getItem'|'setItem'|'removeItem'> = {
   getItem:    (k) => (useSessionStore ? sessionStorage : localStorage).getItem(k),
   setItem:    (k, v) => (useSessionStore ? sessionStorage : localStorage).setItem(k, v),
@@ -63,10 +71,13 @@ export const supabase = createClient(url, anon, {
 });
 ```
 Set the flag before sign-in and keep it stable for the tab's lifetime so get/set stay on
-the same backend. The single client — and its one `onAuthStateChange` subscription — never
-changes identity, so the context updates correctly. (If recreating the client is kept for
-some reason, you must tear down and re-register the subscription + re-run `getSession()`
-inside `setSessionStorage`.)
+the same backend. Because the flag is **persisted in and re-read from `sessionStorage`**,
+a reload restores the correct backend — a "Remember me" unchecked session (held in
+`sessionStorage`) survives in-tab reloads and is dropped only on tab/browser close, which
+is the intended semantic. The single client — and its one `onAuthStateChange` subscription
+— never changes identity, so the context updates correctly. (If recreating the client is
+kept for some reason, you must tear down and re-register the subscription + re-run
+`getSession()` inside `setSessionStorage`.)
 
 ### [MEDIUM] A failed profile fetch hangs the user on the loading skeleton forever
 **File:** `portal-v2/src/hooks/useAuth.ts:29-45`, `portal-v2/src/components/auth/AuthGuard.tsx:22`
@@ -101,8 +112,10 @@ On error, render a retry/error surface rather than the skeleton.
   consumer re-renders on any auth state change. Wrap the handlers in `useCallback` and the
   returned object in `useMemo`.
 - **`fetchProfile`** ignores the returned promise in `useEffect`/`onAuthStateChange`
-  (fire-and-forget). Acceptable, but the swallowed rejection is what enables the MEDIUM
-  hang above — make the terminal-state handling explicit.
+  (fire-and-forget). Acceptable, but note the failure is **not** a promise rejection:
+  `maybeSingle()` resolves with `{ data: null, error }`, and the early `return` on `error`
+  leaves `profile` unset without recording that the fetch finished — that is what enables
+  the MEDIUM hang above. Make the terminal-state handling explicit.
 - **`UsersPage.tsx:158`** — `u.email[0].toUpperCase()` will throw on an empty-string email.
   `email` is `NOT NULL` in schema but not guaranteed non-empty; guard with `u.email?.[0] ?? '?'`.
 - **`UsersPage.tsx:49-57`** — the `loadUsers` `.then()` has no `.catch()`; a thrown
@@ -142,7 +155,9 @@ On error, render a retry/error surface rather than the skeleton.
   `user` becomes non-null after a mocked successful `signInWithPassword`, *including* the
   storage-swap, so a future regression here fails CI.
 - **No test for the profile-fetch-error path** → would catch the MEDIUM infinite-skeleton
-  hang. Mock `fetchProfile` to reject and assert `AuthGuard` eventually leaves `resolving`.
+  hang. Mock the `profiles` query so `maybeSingle()` **resolves with `{ data: null, error }`**
+  (the real failure mode — it does not reject the promise) and assert `AuthGuard` eventually
+  leaves `resolving`. A rejection-only test would miss the documented failure.
 - `AuthGuard.test.tsx` exists but (per the pattern) exercises the happy path / pending
   redirect; add the error and "user set, profile errored" cases.
 - No coverage of the rememberMe=false → reload persistence behavior.
