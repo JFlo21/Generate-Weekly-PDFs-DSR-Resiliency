@@ -31,7 +31,9 @@ Neither path is covered by a test.
 **File:** `portal-v2/src/lib/supabase.ts:36-38`, `portal-v2/src/hooks/useAuth.ts:47-78,88`
 
 > **Severity corrected (was HIGH).** The original write-up claimed client A's listener
-> "never fires." That is wrong for the resolved `@supabase/auth-js@2.103.3`, which uses a
+> "never fires." That is wrong for the resolved `@supabase/auth-js` (**2.98.0** per
+> `package-lock.json` / **2.103.3** per `pnpm-lock.yaml` — the two lockfiles have drifted;
+> I inspected the pnpm one, but both versions ship the behavior below), which uses a
 > same-key `BroadcastChannel` to forward auth events across clients — so the swap is
 > fragile, not categorically broken. Re-scoped to the real residual risks below.
 
@@ -71,6 +73,12 @@ const SESSION_MODE_KEY = 'sb-use-session';
 // "Remember me unchecked" semantic — so probing it is the source of truth.
 let useSessionStore = sessionStorage.getItem(SESSION_MODE_KEY) === '1';
 export function setSessionStorage(v: boolean) {
+  if (v === useSessionStore) return;
+  // Switching backends: clear the auth token from the one we are leaving, or a
+  // stale session there can resurrect later (e.g. persistent sign-in, then a
+  // session-only sign-in, then tab close → startup falls back to localStorage
+  // and restores the OLD account). AUTH_TOKEN_KEY is `sb-<project-ref>-auth-token`.
+  (v ? localStorage : sessionStorage).removeItem(AUTH_TOKEN_KEY);
   useSessionStore = v;
   if (v) sessionStorage.setItem(SESSION_MODE_KEY, '1');
   else sessionStorage.removeItem(SESSION_MODE_KEY);
@@ -88,8 +96,12 @@ Set the flag before sign-in and keep it stable for the tab's lifetime so get/set
 the same backend. Because the flag is **persisted in and re-read from `sessionStorage`**,
 a reload restores the correct backend — a "Remember me" unchecked session (held in
 `sessionStorage`) survives in-tab reloads and is dropped only on tab/browser close, which
-is the intended semantic. The single client — and its one `onAuthStateChange` subscription
-— never changes identity, so the context updates correctly. (If recreating the client is
+is the intended semantic. **Clearing the inactive backend's token on every switch (above)
+is required** — otherwise a persistent sign-in left in `localStorage` can resurrect the
+old account after a later session-only login and a tab close/reopen. `logout()` must
+likewise clear both backends. Test the sequence persistent sign-in → session sign-in → tab
+close/reopen. The single client — and its one `onAuthStateChange` subscription — never
+changes identity, so the context updates correctly. (If recreating the client is
 kept for some reason, you must tear down and re-register the subscription + re-run
 `getSession()` inside `setSessionStorage`.)
 
