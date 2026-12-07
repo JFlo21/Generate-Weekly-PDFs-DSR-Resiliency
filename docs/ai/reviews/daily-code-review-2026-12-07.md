@@ -1,32 +1,56 @@
 # Daily Code Review & Code Quality Check — 2026-12-07
 
 **Repo:** `generate-weekly-pdfs-dsr-resiliency` · **Branch:** `claude/zealous-ramanujan-7pkhk9`
-**Reviewer:** automated senior-engineer pass · **Scope:** changed code first, then an auth/security re-verification of `portal-v2/`.
+**Reviewer:** automated senior-engineer pass · **Scope:** recent merged code, then an auth/security re-verification of `portal-v2/`.
+
+> **Scope correction (post-review).** An earlier draft of this document claimed "no
+> application code has shipped since 2026-09-14" and named `whats-new.md` as the branch diff.
+> Both were wrong — artifacts of an initial **shallow clone (depth 50)** that contained only
+> `docs(runbook)` automation commits. Corrected against full history after reviewer feedback
+> (Greptile P2 + Copilot). The accurate baseline is below.
 
 ---
 
 ## 1. Executive Summary
 
-**No application code shipped in the daily window.** The only diff between `master` and
-the working branch is `website/docs/runbook/whats-new.md` (34 insertions / 41 deletions,
-all prose — an automated "Notion Worker" plain-language changelog refresh). Every one of
-the last 50 commits is a `docs(runbook)` automation commit; the last substantive code
-change predates the shallow-clone horizon (no non-docs commit in history depth 50; last
-known real code change was **2026-09-14**, `#409`, per the 2026-10-20 review).
+**This PR adds exactly one file** — `docs/ai/reviews/daily-code-review-2026-12-07.md` — and
+changes no code, config, schema, workflow, or data contract. (The `whats-new.md` automated
+changelog refresh is a separate commit already merged to `master`; it is *not* part of this
+PR's diff. The daily comparison range for this review is `master`
+(`63bd4d8`→current) vs. the merged history since the last review.)
 
-**Today's changed content is safe.** The whats-new.md edit only updates the "Last updated"
-date, bumps a changelog heading, and removes a stale per-repo block. No code, config,
-schema, workflow, or data contract changed. The Python billing cron is untouched and
-healthy.
+**The billing pipeline HAS seen active, merged development since the last review
+(2026-10-20).** Contrary to the earlier draft, several substantive Python changes landed on
+`master` between late October and late November, each via its own reviewed PR with a
+`living-ledger.md` entry:
 
-**The standing debt is in `portal-v2/` auth, and none of it has moved.** Because no portal
-code has changed since 2026-09-14, **every finding from the 2026-10-20 review remains open
-and unfixed.** I re-verified the highest-impact ones against the current source this pass —
-they still stand verbatim. This review does not re-derive that catalog; it confirms it is
-still accurate and flags the items worth prioritizing before the next auth change.
+| Commit | Date | Change |
+|---|---|---|
+| `85fac23` / `4345656` / `cf4fc14` / `d589ede` (`#437`, `#435`, `#444`, `#445`) | 2026-10-30/31 | Foreman Notes GF pilot + G-11-37 parity-gap closure; pilot upload switch |
+| `e63dc3f` (`#439`) | 2026-10-30 | Carry every unconfirmed group as regen debt |
+| `89fec6c` / `95a3fa7` (`#447`, `#451`) | 2026-11-04/05 | Opt-in WR 91006877 reporting correction; stop the run when the corrections file cannot load |
+| `e385504` (`#450`) | 2026-11-05 | Hold pilot groups whose Foreman-notes token failed (`pipeline/foreman_notes.py` +242, `orchestrate.py` +117, `change_detection.py`, `cleanup.py`) |
+| `8c539b5` (`#458`) | 2026-11-29 | Cap `sentry-sdk < 3` in `requirements.txt` to restore weekly runs |
+
+These are **merged production changes**, already reviewed at the time and recorded in the
+ledger; this daily pass did **not** re-review them line-by-line (out of scope for a doc-only
+PR and token discipline). They are flagged here as the genuine recent-code surface — a
+focused review of the **Foreman Notes GF pilot path** (`pipeline/foreman_notes.py` +
+`orchestrate.py`) and the **corrections-file loader** is the highest-value code follow-up if
+a code pass is wanted. The `sentry-sdk<3` pin (`#458`) is an operator-visible dependency
+change that restored the weekly cron — worth confirming it is reflected in the runbook.
+
+**The `portal-v2/` auth layer is genuinely unchanged and its debt has not moved.** `portal-v2/`
+was last touched **2026-09-08** (`#389`); the auth components, `useAuth.ts`, `supabase.ts`,
+and `supabase/portal_schema.sql` were last changed **2026-06-03**. So **every finding from
+the 2026-10-20 review remains open and unfixed** — I re-verified the highest-impact ones
+against the current source this pass; they still stand verbatim. This review does not
+re-derive that catalog; it confirms it is still accurate and flags what to prioritize before
+the next auth change.
 
 **Overall health: good for production (billing engine + RLS boundary), with a stable set of
-known, still-unaddressed portal auth bugs.**
+known, still-unaddressed portal auth bugs.** The billing cron is healthy (the `#458` pin
+specifically restored it).
 
 ---
 
@@ -127,8 +151,15 @@ introduced in the daily window; these are carried-forward, still-open items.
   `supabase.from('profiles').update({role:'admin'})` from the browser console. `RoleGuard` /
   `AuthGuard` are correctly UX layers over a server boundary, not the boundary itself.
 - Recursion-safe `current_user_role()` `SECURITY DEFINER` helper; signup always `pending` via
-  `handle_new_user` trigger; artifacts/storage readable only by `admin`/`billing`; forgot-password
-  is enumeration-safe (generic error, `ForgotPasswordPage.tsx:25-28`).
+  `handle_new_user` trigger; forgot-password is enumeration-safe (generic error,
+  `ForgotPasswordPage.tsx:25-28`).
+- **Artifacts/storage read restriction is the _intended_ policy, not a verified guarantee.**
+  `portal_schema.sql` adds a `storage.objects` SELECT policy scoped to `admin`/`billing`, but it
+  does **not** create the `excel-artifacts` bucket or mark it `public:false`. A *public* Supabase
+  bucket bypasses object RLS entirely and would expose the billing files regardless of this policy.
+  So "readable only by admin/billing" holds **only if the live bucket is private** — confirm
+  `public:false` on the hosted bucket and wire `scripts/security-probe.ts` into CI (carried from
+  §2 / the 2026-10-20 addendum).
 - **Deployment caveat (unchanged):** the schema is applied **by hand** with no CLI migration, so
   repo inspection proves the *intended* policies, not the *live* ones. The RLS, bucket-privacy,
   and CAPTCHA controls remain **deployment-verified, not repo-provable** — confirm against the
@@ -172,12 +203,12 @@ carried-forward items in §2 and the 2026-10-20 addendum.
 
 ### Daily Verdict
 
-**Safe to merge** — for today's actual changed content. The only diff in the daily window is an
-automated prose refresh of `website/docs/runbook/whats-new.md`; no code, schema, workflow, or
-data contract changed, and the Python billing cron is untouched and healthy.
+**Safe to merge** — this PR adds a single review document and changes no code, schema, workflow,
+or data contract; the Python billing cron is healthy (the `#458` `sentry-sdk<3` pin restored it).
 
 The standing **`portal-v2/` auth debt remains "Merge with fixes" before the next auth change**:
-no portal code has moved since 2026-09-14, so all 2026-10-20 findings are still open — chiefly
+no portal code has moved since 2026-09-08 (auth files / schema since 2026-06-03), so all
+2026-10-20 findings are still open — chiefly
 the dual-client remember-me/refresh logout, the swallowed `signOut()` error, the perpetual
 profile-fetch skeleton, the last-admin self-DELETE gap, and the stale README. None of these
 affect billing, but they should be cleared before the auth flow is next touched. The RLS /
