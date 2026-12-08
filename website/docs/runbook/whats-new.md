@@ -5,22 +5,25 @@ title: What's New
 
 # What's New
 
-_Last updated: December 7, 2026 (updated automatically)_
+_Last updated: December 8, 2026 (updated automatically)_
 
 This page explains what each of our tools does and its recent updates, in everyday language.
 
-<!-- runbook-repo: JFlo21/claudeos -->
-## ClaudeOS portable global config (skills, agents, hooks, launchers, bootstrap)
+<!-- runbook-repo: JFlo21/linetec-inspector-manifest-generator -->
+## linetec-inspector-manifest-generator
 
-> ℹ️ **What this system does:** ClaudeOS portable global config (skills, agents, hooks, launchers, bootstrap)
+> ℹ️ **What this system does:** Generates inspector-facing manifest Excel workbooks of ProMax claimed units for the AEP Texas Resiliency / LineTec program — one Work Request (WR) at a time — plus the review-loop variants (GF Review, priced GF, billers/DIF) that grew out of it.
 
-### 📋 Changelog — December 7, 2026
+### 📋 Changelog — December 8, 2026
 
-- • Hook: track the claude-mem resume-context hook, its test and its registration
-- • Merge pull request from JFlo21/chore/resume-hook-tracked
+- ✅ Problem fixed: refuse an added unit with no Work Type, and show why
+- ✅ Problem fixed: M005 follow-up for PR review findings 1, 2, 4 and 5 (BUG-280 to BUG-283)
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
-- ✅ Problem fixed: resume hook never runs a claude-mem.exe from the session folder
-- • Hook: track the claude-mem resume-context hook, its test and its registration
+- • integrate: M005 — merge gsd-path/M005 into master
+- ✅ Problem fixed: a relabelled point (33 / Point 33) is one unit in the ProMax refresh (BUG-278)
+- 🔧 Behind-the-scenes maintenance to keep things running smoothly
+- 🔧 Behind-the-scenes maintenance to keep things running smoothly
+- 🔧 Behind-the-scenes maintenance to keep things running smoothly
 
 <!-- /runbook-repo -->
 
@@ -33,32 +36,42 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 <!-- /runbook-repo -->
 
+<!-- runbook-repo: JFlo21/claudeos -->
+## ClaudeOS portable global config (skills, agents, hooks, launchers, bootstrap)
+
+> ℹ️ **What this system does:** ClaudeOS portable global config (skills, agents, hooks, launchers, bootstrap)
+
+### 📋 Changelog — December 8, 2026
+
+- 🔧 Behind-the-scenes maintenance to keep things running smoothly
+- 🔧 Behind-the-scenes maintenance to keep things running smoothly
+- • Hook: track the claude-mem resume-context hook, its test and its registration
+- 🔧 Behind-the-scenes maintenance to keep things running smoothly
+- • Merge pull request from JFlo21/chore/resume-hook-tracked
+- ✅ Problem fixed: resume hook never runs a claude-mem.exe from the session folder
+- • Hook: track the claude-mem resume-context hook, its test and its registration
+
+<!-- /runbook-repo -->
+
 <!-- runbook-repo: JFlo21/Generate-Weekly-PDFs-DSR-Resiliency -->
 ## Weekly Billing Reports (DSR Resiliency)
 
 > ℹ️ **What this system does:** Production billing engine that turns Smartsheet field data into polished, audit-ready weekly Excel reports — automatically.
 
-### 📋 Changelog — December 7, 2026
+### 📋 Changelog — December 8, 2026
 
 - 📄 Help guides updated: automated plain-language update from Notion Worker
 
 <!-- /runbook-repo -->
 
-<!-- runbook-repo: JFlo21/linetec-inspector-manifest-generator -->
-## linetec-inspector-manifest-generator
+<!-- runbook-repo: JFlo21/smartsheet-auditor -->
+## AI powered repository that will look back and check on my smartsheet to analyze for duplications of work requests line items
 
-> ℹ️ **What this system does:** Generates inspector-facing manifest Excel workbooks of ProMax claimed units for the AEP Texas Resiliency / LineTec program — one Work Request (WR) at a time — plus the review-loop variants (GF Review, priced GF, billers/DIF) that grew out of it.
+> ℹ️ **What this system does:** Automated read-only auditor for Smartsheet data that detects duplicate rows, learns patterns over time using machine learning, and publishes a professional audit dashboard to GitHub Pages every week.
 
-### 📋 Changelog — December 7, 2026
+### 📋 Changelog — December 8, 2026
 
-- ✅ Problem fixed: a relabelled point (33 / Point 33) is one unit in the ProMax refresh (BUG-278)
-- 🔧 Behind-the-scenes maintenance to keep things running smoothly
-- 🔧 Behind-the-scenes maintenance to keep things running smoothly
-- 🔧 Behind-the-scenes maintenance to keep things running smoothly
-- 📄 Help guides updated: record the production history repair and migration 0037 (GF row-outcome store)
-- ✅ Problem fixed: gf-genb-regen --promax-refresh membership keeps the GF's edits and adds new ProMax rows
-- ✅ Problem fixed: a GF quantity swap inside an Install-flip group reads back on a regenerated workbook (BUG-277)
-- ✅ Problem fixed: regenerated manifest follows ProMax hours and quantity on rows the GF left unchanged
+- • 📊 Audit: 2026-12-07T06:58:31Z
 
 <!-- /runbook-repo -->
 
@@ -67,12 +80,10 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Professional PDF/Excel Material Extractor for Linetec Services with web-based interface and desktop GUI.
 
-### 📋 Changelog — December 7, 2026
+### 📋 Changelog — December 8, 2026
 
 - ✨ New capability: Manage side panel on the Users page, with shared overlay blocks (4a)
-- 🔧 Behind-the-scenes maintenance to keep things running smoothly
 - ✨ New capability: Manage side panel on the Users page, with shared overlay blocks (4a) ()
-- 🔧 Behind-the-scenes maintenance to keep things running smoothly
 
 <!-- /runbook-repo -->
 
@@ -81,7 +92,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Daily sync from Supabase pricing.vwrpricingrollup → Smartsheet sheet 1444139672489860 ("Master storms data").
 
-### 📋 Changelog — December 7, 2026
+### 📋 Changelog — December 8, 2026
 
 - ⚡ The system now runs faster (extension check uses joins instead of a per-row rescan)
 - ✅ Problem fixed: exclude and flag unresolved units instead of withholding the WR (actual + planned)
@@ -91,17 +102,6 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 - • merge: remote perf branch (retargeted onto main after PR merged)
 - 📄 Help guides updated: record the extension check migration as applied
 - ⚡ The system now runs faster (extension check uses joins instead of a per-row rescan)
-
-<!-- /runbook-repo -->
-
-<!-- runbook-repo: JFlo21/smartsheet-auditor -->
-## AI powered repository that will look back and check on my smartsheet to analyze for duplications of work requests line items
-
-> ℹ️ **What this system does:** Automated read-only auditor for Smartsheet data that detects duplicate rows, learns patterns over time using machine learning, and publishes a professional audit dashboard to GitHub Pages every week.
-
-### 📋 Changelog — December 7, 2026
-
-- • 📊 Audit: 2026-11-30T06:55:10Z
 
 <!-- /runbook-repo -->
 
@@ -483,23 +483,23 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 <!-- /runbook-repo -->
 
+<!-- runbook-repo: Linetec-Services-LLC/runlog-linetec -->
+## Workflow runlog that explains the workflows &amp; coding workflows and changes at a lower level for users to understand
+
+> ℹ️ **What this system does:** Internal Docusaurus 3.x runbook + changelog for the Linetec Resiliency platform.
+
+### 📋 Changelog — December 8, 2026
+
+- 🔧 Behind-the-scenes maintenance to keep things running smoothly
+
+<!-- /runbook-repo -->
+
 <!-- runbook-repo: Linetec-Services-LLC/Todoist-gtd-ci-automations -->
 ## Todoist-gtd-ci-automations
 
 > ℹ️ **What this system does:** Private, version-controlled execution infrastructure for Juan's guarded Todoist GTD system.
 
 _Running steadily — no meaningful changes were detected in this period._ ✅
-
-<!-- /runbook-repo -->
-
-<!-- runbook-repo: Linetec-Services-LLC/runlog-linetec -->
-## Workflow runlog that explains the workflows &amp; coding workflows and changes at a lower level for users to understand
-
-> ℹ️ **What this system does:** Internal Docusaurus 3.x runbook + changelog for the Linetec Resiliency platform.
-
-### 📋 Changelog — December 7, 2026
-
-- 🔧 Behind-the-scenes maintenance to keep things running smoothly
 
 <!-- /runbook-repo -->
 
