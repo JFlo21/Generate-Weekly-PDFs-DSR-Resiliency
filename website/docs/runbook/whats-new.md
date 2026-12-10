@@ -5,43 +5,52 @@ title: What's New
 
 # What's New
 
-_Last updated: December 9, 2026 (updated automatically)_
+_Last updated: December 10, 2026 (updated automatically)_
 
 This page explains what each of our tools does and its recent updates, in everyday language.
-
-<!-- runbook-repo: JFlo21/linetec-inspector-manifest-generator -->
-## linetec-inspector-manifest-generator
-
-> ℹ️ **What this system does:** Generates inspector-facing manifest Excel workbooks of ProMax claimed units for the AEP Texas Resiliency / LineTec program — one Work Request (WR) at a time — plus the review-loop variants (GF Review, priced GF, billers/DIF) that grew out of it.
-
-### 📋 Changelog — December 9, 2026
-
-- • integrate: M005 — merge gsd-path/M005 into master
-- 📄 Help guides updated: prompt-audit corrections to vendored skills and two rule files
-- ✅ Problem fixed: a Manifest ID with no identity names no lineage (BUG-286)
-- 📄 Help guides updated: record the owner's ruling that M005 stays as landed
-- ✅ Problem fixed: a GF-derived Gen B delivery names its version on the Requests row
-- ✅ Problem fixed: refuse an added unit with no Work Type, and show why
-- ✅ Problem fixed: M005 follow-up for PR review findings 1, 2, 4 and 5 (BUG-280 to BUG-283)
-- 🔧 Behind-the-scenes maintenance to keep things running smoothly
-
-<!-- /runbook-repo -->
 
 <!-- runbook-repo: JFlo21/claudeos -->
 ## ClaudeOS portable global config (skills, agents, hooks, launchers, bootstrap)
 
 > ℹ️ **What this system does:** ClaudeOS portable global config (skills, agents, hooks, launchers, bootstrap)
 
-### 📋 Changelog — December 9, 2026
+### 📋 Changelog — December 10, 2026
 
+- 📄 Help guides updated: two Motion wording corrections in the animation skills
+- 🔧 Behind-the-scenes maintenance to keep things running smoothly
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
 - • Hook: track the claude-mem resume-context hook, its test and its registration
+- 📄 Help guides updated: two Motion wording corrections in the animation skills ()
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
-- • Merge pull request from JFlo21/chore/resume-hook-tracked
-- ✅ Problem fixed: resume hook never runs a claude-mem.exe from the session folder
-- • Hook: track the claude-mem resume-context hook, its test and its registration
+
+<!-- /runbook-repo -->
+
+<!-- runbook-repo: JFlo21/linetec-inspector-manifest-generator -->
+## linetec-inspector-manifest-generator
+
+> ℹ️ **What this system does:** Generates inspector-facing manifest Excel workbooks of ProMax claimed units for the AEP Texas Resiliency / LineTec program — one Work Request (WR) at a time — plus the review-loop variants (GF Review, priced GF, billers/DIF) that grew out of it.
+
+### 📋 Changelog — December 10, 2026
+
+- • integrate: M006 — merge gsd-path/M006 into master
+- ✅ Problem fixed: BUG-287 a GF return without the rule (a) marker keeps the rows the GF revised
+- 📄 Help guides updated: the arming checklist no longer says the GF row-outcome gate is unmapped
+- 🔧 Behind-the-scenes maintenance to keep things running smoothly
+- 📄 Help guides updated: bug-lane status-check exception while M005's landing is unrecorded
+- • integrate: M005 — merge gsd-path/M005 into master
+- ✅ Problem fixed: refuse an added unit with no Work Type, and show why
+- 🔧 Behind-the-scenes maintenance to keep things running smoothly
+
+<!-- /runbook-repo -->
+
+<!-- runbook-repo: JFlo21/supabase-smartsheet-promax-offload -->
+## supabase-smartsheet-promax-offload
+
+> ℹ️ **What this system does:** A Python script that automatically syncs data from multiple Smartsheet sheets to a Supabase database table. The script runs continuously and synchronizes data every 2 days (configurable).
+
+_Running steadily — no meaningful changes were detected in this period._ ✅
 
 <!-- /runbook-repo -->
 
@@ -59,7 +68,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Production billing engine that turns Smartsheet field data into polished, audit-ready weekly Excel reports — automatically.
 
-### 📋 Changelog — December 9, 2026
+### 📋 Changelog — December 10, 2026
 
 - 📄 Help guides updated: automated plain-language update from Notion Worker
 
@@ -70,7 +79,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Automated read-only auditor for Smartsheet data that detects duplicate rows, learns patterns over time using machine learning, and publishes a professional audit dashboard to GitHub Pages every week.
 
-### 📋 Changelog — December 9, 2026
+### 📋 Changelog — December 10, 2026
 
 - • 📊 Audit: 2026-12-07T06:58:31Z
 
@@ -125,15 +134,6 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 ## docs
 
 > ℹ️ **What this system does:** Use the starter kit to get your docs deployed and ready to customize.
-
-_Running steadily — no meaningful changes were detected in this period._ ✅
-
-<!-- /runbook-repo -->
-
-<!-- runbook-repo: JFlo21/supabase-smartsheet-promax-offload -->
-## supabase-smartsheet-promax-offload
-
-> ℹ️ **What this system does:** A Python script that automatically syncs data from multiple Smartsheet sheets to a Supabase database table. The script runs continuously and synchronizes data every 2 days (configurable).
 
 _Running steadily — no meaningful changes were detected in this period._ ✅
 
@@ -477,7 +477,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Internal Docusaurus 3.x runbook + changelog for the Linetec Resiliency platform.
 
-### 📋 Changelog — December 9, 2026
+### 📋 Changelog — December 10, 2026
 
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
 
