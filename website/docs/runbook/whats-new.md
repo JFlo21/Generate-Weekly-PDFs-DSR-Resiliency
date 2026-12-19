@@ -5,7 +5,7 @@ title: What's New
 
 # What's New
 
-_Last updated: December 18, 2026 (updated automatically)_
+_Last updated: December 19, 2026 (updated automatically)_
 
 This page explains what each of our tools does and its recent updates, in everyday language.
 
@@ -14,16 +14,16 @@ This page explains what each of our tools does and its recent updates, in everyd
 
 > ℹ️ **What this system does:** Generates inspector-facing manifest Excel workbooks of ProMax claimed units for the AEP Texas Resiliency / LineTec program — one Work Request (WR) at a time — plus the review-loop variants (GF Review, priced GF, billers/DIF) that grew out of it.
 
-### 📋 Changelog — December 18, 2026
+### 📋 Changelog — December 19, 2026
 
+- • Isolate Codex Cloud instructions and check for concurrent LineTec work
+- ✅ Problem fixed: WR picker list height counts the incomplete-list notice; Pillow joins the test extra (BUG-305, BUG-306)
+- • Keep inspector pole pairs together through ProMax additions (RES-555)
+- • integrate: M009 — merge gsd-path/M009 into master
 - ✅ Problem fixed: read a ProMax partition over the 500,000-cell limit in pages (BUG-302)
 - • Separate pole groups on the inspector Excel Manifest ()
 - 📄 Help guides updated: record the 2026-12-16 Requests-sheet hand corrections and BUG-300, BUG-301
 - ✅ Problem fixed: a refused Requests attach is no longer reported as delivered (PR F2)
-- 📄 Help guides updated: record the BUG-299 lesson and the owner's rulings after PR
-- ✅ Problem fixed: reconcile skips the ledger write for an unchanged standing finding (BUG-299)
-- 📄 Help guides updated: apply the eight prompt-audit edits to the rule files and context map
-- ✅ Problem fixed: the Master Schedule watcher plans each run from one read and runs first in the hourly job (BUG-298)
 
 <!-- /runbook-repo -->
 
@@ -41,7 +41,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Production billing engine that turns Smartsheet field data into polished, audit-ready weekly Excel reports — automatically.
 
-### 📋 Changelog — December 18, 2026
+### 📋 Changelog — December 19, 2026
 
 - 📄 Help guides updated: automated plain-language update from Notion Worker
 
@@ -52,7 +52,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Automated read-only auditor for Smartsheet data that detects duplicate rows, learns patterns over time using machine learning, and publishes a professional audit dashboard to GitHub Pages every week.
 
-### 📋 Changelog — December 18, 2026
+### 📋 Changelog — December 19, 2026
 
 - • 📊 Audit: 2026-12-14T06:57:33Z
 
@@ -63,7 +63,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** ClaudeOS portable global config (skills, agents, hooks, launchers, bootstrap)
 
-### 📋 Changelog — December 18, 2026
+### 📋 Changelog — December 19, 2026
 
 - ✅ Problem fixed: Fix Windows recursive copy checks across short and long directory names
 - ✅ Problem fixed: protected-path guard judges both readings of .. after a link on Windows
@@ -473,7 +473,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Internal Docusaurus 3.x runbook + changelog for the Linetec Resiliency platform.
 
-### 📋 Changelog — December 18, 2026
+### 📋 Changelog — December 19, 2026
 
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
 
