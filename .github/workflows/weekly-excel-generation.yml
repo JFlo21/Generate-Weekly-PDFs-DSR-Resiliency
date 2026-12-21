@@ -142,6 +142,12 @@ jobs:
       # job-level `env`, so the boolean is computed here instead.
       NOTION_CONFIGURED: ${{ secrets.NOTION_TOKEN != '' }}
     steps:
+      - name: Record job start
+        id: job_start
+        # Epoch seconds at the start of the job. "Compute publish time
+        # limit" below turns it into the time the job has left. Keep this
+        # the FIRST step so the reading covers every later step.
+        run: echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
       - name: Checkout
         uses: actions/checkout@v4
       - name: Compute Sentry release
@@ -618,10 +624,35 @@ jobs:
             echo "total_files=0" >> $GITHUB_OUTPUT
           fi
       
-      - name: Publish artifacts to Supabase
-        id: publish_supabase
+      # Time limit for the publish step (2026-12-21). The step takes about
+      # 0.44 s per generated workbook and runs after Python has exited
+      # (Smartsheet uploads done, hashes saved). Without a limit, a very
+      # large run could push the job past timeout-minutes and get it
+      # killed, skipping the artifact, summary and Notion steps. The limit
+      # is what the job has left: JOB_TIMEOUT_MINUTES minus minutes used
+      # minus POST_PUBLISH_RESERVE_MINUTES for the steps after publish.
+      # When less than a minute is left after that reserve, publish is
+      # skipped (skip=true) so the later steps keep their time.
+      # A publish stopped by the limit, or skipped, does not fail the run
+      # (continue-on-error) and touches nothing on Smartsheet.
+      - name: Compute publish time limit
+        id: publish_limit
         if: always() && steps.exec.outputs.should_run == 'true'
         continue-on-error: true
+        env:
+          JOB_START_EPOCH: ${{ steps.job_start.outputs.epoch }}
+          # Must equal this job's timeout-minutes above. Change both
+          # together (tests/test_publish_time_limit.py pins the pair).
+          JOB_TIMEOUT_MINUTES: '180'
+          POST_PUBLISH_RESERVE_MINUTES: '5'
+        run: python scripts/publish_time_limit.py >> "$GITHUB_OUTPUT"
+
+      - name: Publish artifacts to Supabase
+        id: publish_supabase
+        if: always() && steps.exec.outputs.should_run == 'true' && steps.publish_limit.outputs.skip != 'true'
+        continue-on-error: true
+        # Falls back to 30 minutes if the step above produced no value.
+        timeout-minutes: ${{ fromJSON(steps.publish_limit.outputs.minutes || '30') }}
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
@@ -630,6 +661,21 @@ jobs:
           SENTRY_RELEASE: ${{ env.SENTRY_RELEASE }}
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: python scripts/publish_artifacts_to_supabase.py generated_docs
+
+      # The publish script exits 0 on every handled error, so a failed
+      # outcome here means it was stopped by the time limit above or
+      # crashed outright. Say so where an operator will see it, and also
+      # when publish was skipped because the job had no time left.
+      - name: Note incomplete Supabase publish
+        if: always() && (steps.publish_supabase.outcome == 'failure' || steps.publish_limit.outputs.skip == 'true')
+        env:
+          PUBLISH_LIMIT_MINUTES: ${{ steps.publish_limit.outputs.minutes || '30' }}
+        run: |
+          msg="Publish artifacts to Supabase did not finish or was skipped (time limit ${PUBLISH_LIMIT_MINUTES} min, no job time left, or an unexpected error). Some workbooks from this run may be missing from Supabase Storage and the artifacts table. Smartsheet attachments and change-detection hashes are not affected."
+          echo "::warning title=Supabase publish incomplete::${msg}"
+          echo "## ⚠️ Supabase publish incomplete" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "${msg}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Organize artifacts by Work Request
         id: organize

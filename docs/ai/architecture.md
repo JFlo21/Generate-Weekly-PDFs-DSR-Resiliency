@@ -41,7 +41,9 @@ Source-of-truth order: `.claude/context-map.md` § Source-of-truth order.
   cannot mislabel it and manual dispatches stay `manual`. Timeouts: `timeout-minutes: 180` hard
   ceiling; `TIME_BUDGET_MINUTES: '165'` Python graceful stop (raise history: ledger
   `[2026-04-22 17:10]`, 2026-05-26); the 15-minute gap is for post-job cache-save / artifact steps —
-  never raise the budget without raising `timeout-minutes` by at least as much. "Organize artifacts by
+  never raise the budget without raising `timeout-minutes` by at least as much. "Publish artifacts to
+  Supabase" gets a step time limit equal to what the job has left ("Compute publish time limit" →
+  `scripts/publish_time_limit.py`; its `JOB_TIMEOUT_MINUTES` must equal `timeout-minutes`). "Organize artifacts by
   Work Request" finds `WR_*.xlsx` under `generated_docs`; the upload step globs
   `generated_docs/**/WR_*.xlsx`. Mirrored to Azure DevOps via `azure-pipelines.yml`. Other workflows:
   `docs-changelog.yml` (runbook changelog on every merge to `master`), `notion-sync.yml`,

@@ -44,8 +44,9 @@ re-exported by the `generate_weekly_pdfs.py` facade). Env var NAMES only — nev
   queued files (0.25 s per file, `pipeline.upload.HASH_SAVE_SECONDS_PER_FILE`) and minus a publish allowance
   for the "Publish artifacts to Supabase" step (`max(0, publish files × 0.5 s − 8 min)`,
   `PUBLISH_SECONDS_PER_FILE` / `PUBLISH_CUSHION_CREDIT_MINUTES`; publish files counted like the reserve
-  files; 0 below 960; the credit is coupled to the 180/165 gap; planning figure from one run, the Python
-  tail and the publish step itself are not bounded) (it is `deferred`: nothing touched, hash
+  files; 0 below 960; the credit is coupled to the 180/165 gap; planning figure from one run; the Python
+  tail is not bounded; the workflow limits the publish step to the time the job has left,
+  `scripts/publish_time_limit.py`) (it is `deferred`: nothing touched, hash
   not advanced; picked up next run only if its data changed or its attachment is missing, so re-run a
   forced regeneration for deferred and unreached groups). `UPLOAD_RESERVE_FILES_PER_MINUTE=0` disables
   both (legacy). Invalid / negative values fall back to the default with a warning. In production both
