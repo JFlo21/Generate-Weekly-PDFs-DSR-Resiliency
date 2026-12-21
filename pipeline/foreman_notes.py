@@ -1221,6 +1221,50 @@ def _row_styles(resp_row: Any, col_to_name: dict) -> dict:
     return styles
 
 
+def _cache_styles_paged(
+    client: Any,
+    sheet_id: Any,
+    column_ids: str,
+    col_to_name: dict,
+    row_ids: list,
+) -> None:
+    """Cache colours for a sheet over Smartsheet's cell limit.
+
+    Reads the style columns of the whole sheet once, in pages, with no
+    row filter: a filtered paged read still walks every page, so paging
+    per chunk of row ids would repeat the full walk for each chunk.
+    Every returned row is cached, so later groups of the same sheet make
+    no call. ``row_ids`` not returned are cached as plain. Never raises.
+    """
+    try:
+        sheet = get_sheet_paged(
+            client,
+            sheet_id,
+            include="format",
+            column_ids=column_ids,
+            label="foreman_notes.styles",
+        )
+        for resp_row in (getattr(sheet, "rows", None) or []):
+            rid = getattr(resp_row, "id", None)
+            if rid is None:
+                continue
+            key = (sheet_id, int(rid))
+            if key not in _STYLE_CACHE:
+                _STYLE_CACHE[key] = _row_styles(resp_row, col_to_name)
+        _count_style_missing(sum(
+            1 for r in row_ids
+            if (sheet_id, int(r)) not in _STYLE_CACHE
+        ))
+    except Exception as exc:  # noqa: BLE001
+        logging.warning(
+            "Foreman notes: style fetch failed (%s) for %d rows",
+            type(exc).__name__, len(row_ids),
+        )
+        _count_style(exc, rows=len(row_ids))
+    for rid in row_ids:
+        _STYLE_CACHE.setdefault((sheet_id, int(rid)), None)
+
+
 def attach_group_styles(client: Any, group_rows: Any, sheet_maps: dict) -> int:
     """Lazily fetch Smartsheet colours for a PILOT group and attach them.
 
@@ -1248,36 +1292,17 @@ def attach_group_styles(client: Any, group_rows: Any, sheet_maps: dict) -> int:
                 continue
             col_to_name = {mapping[n]: n for n in names}
             column_ids = ",".join(str(mapping[n]) for n in names)
-            # Greptile review (PR #463): a sheet over Smartsheet's cell
-            # limit refuses this unpaged read too (API 5732). Read it
-            # in pages so its rows keep their colours; once a sheet is
-            # known to be over the limit, later chunks go straight to
-            # the paged read.
-            over_limit = False
             for i in range(0, len(row_ids), _CHUNK):
                 chunk = row_ids[i:i + _CHUNK]
                 try:
-                    read_kwargs: dict[str, Any] = {
-                        "include": "format",
-                        "column_ids": column_ids,
-                        "row_ids": ",".join(str(r) for r in chunk),
-                        "label": "foreman_notes.styles",
-                    }
-                    sheet = None
-                    if not over_limit:
-                        try:
-                            sheet = smartsheet_call_with_retry(
-                                client.Sheets.get_sheet,
-                                sheet_id,
-                                **read_kwargs,
-                            )
-                        except Exception as limit_exc:  # noqa: BLE001
-                            if not is_cell_limit_error(limit_exc):
-                                raise
-                            over_limit = True
-                    if over_limit:
-                        sheet = get_sheet_paged(
-                            client, sheet_id, **read_kwargs)
+                    sheet = smartsheet_call_with_retry(
+                        client.Sheets.get_sheet,
+                        sheet_id,
+                        include="format",
+                        column_ids=column_ids,
+                        row_ids=",".join(str(r) for r in chunk),
+                        label="foreman_notes.styles",
+                    )
                     for resp_row in (getattr(sheet, "rows", None) or []):
                         rid = getattr(resp_row, "id", None)
                         if rid is None:
@@ -1293,6 +1318,16 @@ def attach_group_styles(client: Any, group_rows: Any, sheet_maps: dict) -> int:
                         if (sheet_id, int(r)) not in _STYLE_CACHE
                     ))
                 except Exception as exc:  # noqa: BLE001
+                    if is_cell_limit_error(exc):
+                        # PR #463 review: a sheet over the cell limit
+                        # refuses this unpaged read too (API 5732).
+                        # One paged read covers this chunk and every
+                        # later one.
+                        _cache_styles_paged(
+                            client, sheet_id, column_ids, col_to_name,
+                            row_ids[i:],
+                        )
+                        break
                     logging.warning(
                         "Foreman notes: style fetch failed (%s) for %d rows",
                         type(exc).__name__, len(chunk),

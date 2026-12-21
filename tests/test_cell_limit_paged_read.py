@@ -179,6 +179,22 @@ class PagedReadTests(unittest.TestCase):
             client.Sheets.get_sheet.call_count,
             retry._PAGED_READ_MAX_PASSES)
 
+    def test_full_read_without_a_version_raises(self):
+        # Two missing versions compare equal, so pages without one
+        # could never show that the sheet changed between them.
+        client = _paged_client({
+            1: lambda: Sheet({
+                "totalRowCount": 4, "rows": [{"id": 1}, {"id": 2}]}),
+            2: lambda: Sheet({
+                "totalRowCount": 4, "rows": [{"id": 3}, {"id": 4}]}),
+        })
+
+        with self.assertLogs(level="WARNING"), \
+                self.assertRaises(RuntimeError) as raised:
+            retry.get_sheet_paged(client, 4242, page_size=2)
+
+        self.assertIn("no sheet version", str(raised.exception))
+
     def test_version_change_between_pages_restarts_the_read(self):
         responses = iter([
             _page([1, 2], total=4, version=7),
@@ -645,32 +661,33 @@ class StyleFetchOverCellLimitTests(unittest.TestCase):
     def tearDown(self):
         fn.reset_state()
 
-    def _group(self, count):
+    def _group(self, row_ids):
         return [
             {"Work Request #": "90003",
              "__source_sheet_id": self.SHEET_ID, "__row_id": rid}
-            for rid in range(1, count + 1)
+            for rid in row_ids
         ]
 
     def _client(self, *, versions=None):
-        # Unpaged reads hit the cell limit. Paged reads serve the
-        # requested rows: odd ids on page 1, even ids on page 2.
+        # Unpaged reads hit the cell limit. Paged reads serve whole
+        # pages of a 2,500-row sheet: rows 1-2000, then 2001-2500.
         calls = []
 
         def _get_sheet(_sheet_id, **kwargs):
             calls.append(kwargs)
             if "page" not in kwargs:
                 raise _api_error(5732)
-            wanted = [int(r) for r in kwargs["row_ids"].split(",")]
+            ids = range(1, 2001) if kwargs["page"] == 1 else range(
+                2001, 2501)
             rows = [
                 SimpleNamespace(
                     id=rid, conditional_format=self.YELLOW,
                     format_=None, cells=[])
-                for rid in wanted if rid % 2 == kwargs["page"] % 2
+                for rid in ids
             ]
             version = next(versions) if versions is not None else 7
             return SimpleNamespace(
-                rows=rows, version=version, total_row_count=4000)
+                rows=rows, version=version, total_row_count=2500)
 
         client = SimpleNamespace(
             Sheets=SimpleNamespace(get_sheet=_get_sheet))
@@ -678,7 +695,7 @@ class StyleFetchOverCellLimitTests(unittest.TestCase):
 
     def test_over_limit_sheet_keeps_its_colours(self):
         client, calls = self._client()
-        rows = self._group(2)
+        rows = self._group([1, 2500])  # one row on each page
 
         attached = fn.attach_group_styles(client, rows, self.MAPS)
 
@@ -688,21 +705,28 @@ class StyleFetchOverCellLimitTests(unittest.TestCase):
         self.assertEqual([kw["page"] for kw in paged], [1, 2])
         self.assertTrue(all(kw["include"] == "format" for kw in paged))
 
-    def test_later_chunks_skip_the_unpaged_attempt(self):
+    def test_one_paged_read_serves_every_chunk_and_later_group(self):
+        # Paging by row-id chunk would re-read every page per chunk.
+        # One read of the style columns covers the whole sheet.
         client, calls = self._client()
-        rows = self._group(150)  # two chunks of row ids
+        first = self._group(range(1, 151))  # two chunks of row ids
+        later = self._group(range(2100, 2110))
 
-        attached = fn.attach_group_styles(client, rows, self.MAPS)
-
-        self.assertEqual(attached, 150)
         self.assertEqual(
-            sum(1 for kw in calls if "page" not in kw), 1)
+            fn.attach_group_styles(client, first, self.MAPS), 150)
+        self.assertEqual(
+            fn.attach_group_styles(client, later, self.MAPS), 10)
+
+        self.assertEqual(sum(1 for kw in calls if "page" not in kw), 1)
+        paged = [kw for kw in calls if "page" in kw]
+        self.assertEqual([kw["page"] for kw in paged], [1, 2])
+        self.assertTrue(all("row_ids" not in kw for kw in paged))
 
     def test_failed_paged_colour_read_leaves_rows_plain(self):
         # Colours are presentation only: an untrustworthy paged read
         # degrades to plain rows and never raises.
         client, _ = self._client(versions=iter(range(100)))
-        rows = self._group(2)
+        rows = self._group([1, 2])
 
         with self.assertLogs(level="WARNING"):
             attached = fn.attach_group_styles(client, rows, self.MAPS)

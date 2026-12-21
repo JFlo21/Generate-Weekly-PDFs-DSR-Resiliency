@@ -308,9 +308,9 @@ def get_sheet_paged(
 
     Fail-closed: page 1 must report ``total_row_count`` (unless the
     call is an ``if_version_after`` probe, whose unchanged answer is
-    abbreviated and returned as-is), all pages must report the same
-    sheet ``version`` and, for an unfiltered read, add up to
-    ``total_row_count``. A mismatch means the sheet changed between
+    abbreviated and returned as-is) and a sheet ``version``, all pages
+    must report that same ``version`` and, for an unfiltered read, add
+    up to ``total_row_count``. A mismatch means the sheet changed between
     pages (rows may be repeated or skipped) or the page count is
     unknown, so the whole read restarts, up to
     ``_PAGED_READ_MAX_PASSES`` times, and then raises ``RuntimeError``
@@ -369,6 +369,19 @@ def get_sheet_paged(
             )
             continue
         version = getattr(first, "version", None)
+        if version is None:
+            # Copilot review (PR #463): two missing versions compare
+            # equal, so the pages could never show that the sheet
+            # changed between them.
+            reason = "response carried no sheet version"
+            logging.warning(
+                "⚠️ %s: paged read inconsistent on pass %d/%d (%s)",
+                label,
+                attempt,
+                _PAGED_READ_MAX_PASSES,
+                reason,
+            )
+            continue
         if getattr(first, "rows", None) is None:
             first.rows = []
         rows = first.rows  # the SDK's own row list; later pages append

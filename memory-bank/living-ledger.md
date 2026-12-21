@@ -10198,7 +10198,8 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   up to `total_row_count`: `get_sheet_paged` re-reads up to 3 times, then raises, so the
   caller sees a failed read and never a short row set. A page 1 without `total_row_count`
   is the same failure, except on an `if_version_after` probe, whose unchanged answer is
-  abbreviated by design.
+  abbreviated by design. A page 1 without a sheet `version` fails too: two missing versions
+  would compare equal and hide an edit between pages.
 - RULE - a failed paged read of an over-limit sheet aborts the run (Greptile P1, PR #463).
   `get_all_source_rows` raises after the pool drains, before the caller reaches purge or
   generation. The legacy per-sheet handler would otherwise drop the sheet and let a Work
@@ -10211,7 +10212,8 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
 - RULE - every unpaged `get_sheet` on a source sheet needs the 5732 fallback, not only the
   row fetch (Greptile P2, PR #463). The pilot colour read (`attach_group_styles`) made the
   same unpaged call, so an over-limit sheet's rows would have lost their fill and font
-  colours; it now falls back to `get_sheet_paged`. Colours stay presentation-only: a failed
+  colours; it now falls back to `get_sheet_paged`, once per sheet with no row filter
+  (a filtered paged read still walks every page, so paging per row-id chunk multiplies calls). Colours stay presentation-only: a failed
   paged colour read leaves the rows plain and never fails the run.
 - RULE - a green run proves the sheets were read, not that every report was written. A group
   can fail to generate or upload without failing the session: check `groups_errored` and the
