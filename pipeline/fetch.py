@@ -646,10 +646,21 @@ def get_all_source_rows(client, source_sheets):
                                 f"({type(_telemetry_exc).__name__}); "
                                 "its rows are kept."
                             )
-                    api_span.set_data("sheet_id", source['id'])
-                    api_span.set_data("sheet_name", source['name'])
-                    api_span.set_data("row_count", len(sheet.rows) if sheet.rows else 0)
-                    api_span.set_data("column_count", len(required_column_ids))
+                    try:
+                        api_span.set_data("sheet_id", source['id'])
+                        api_span.set_data("sheet_name", source['name'])
+                        api_span.set_data("row_count", len(sheet.rows) if sheet.rows else 0)
+                        api_span.set_data("column_count", len(required_column_ids))
+                    except Exception as _span_exc:
+                        # Copilot review (PR #463): the sheet is
+                        # already read; a span annotation error must
+                        # not drop it through the handler below.
+                        logging.warning(
+                            "⚠️ Fetch span annotation failed for "
+                            f"sheet ID {source['id']} "
+                            f"({type(_span_exc).__name__}); "
+                            "its rows are kept."
+                        )
 
                 # Phase 10 (MEM-01): capture this sheet's own Sheet.version
                 # watermark -- getattr-defensive, None on absence. See the

@@ -480,6 +480,33 @@ class FetchOverCellLimitTests(unittest.TestCase):
         self.assertTrue(any(
             "telemetry failed" in line for line in logs.output))
 
+    def test_span_annotation_failure_never_drops_a_paged_sheet(self):
+        # The span annotations after the read are telemetry too: one
+        # that raises must not send the sheet to the drop handler.
+        client = self._client({
+            1: self._mock_page(range(1, 2001), total=2500),
+            2: self._mock_page(range(2001, 2501), total=2500),
+        })
+        span = mock.MagicMock()
+
+        def _set_data(key, _value):
+            if key == "row_count":
+                raise RuntimeError("span closed")
+
+        span.set_data.side_effect = _set_data
+        span_cm = mock.MagicMock()
+        span_cm.__enter__.return_value = span
+        span_cm.__exit__.return_value = False
+
+        with mock.patch.object(
+                fetch.sentry_sdk, "start_span", return_value=span_cm), \
+                self.assertLogs(level="WARNING") as logs:
+            fetch.get_all_source_rows(client, [self.SOURCE])
+
+        self.assertEqual(fetch.get_last_full_read_failed_sheet_ids(), set())
+        self.assertTrue(any(
+            "span annotation failed" in line for line in logs.output))
+
     def _never_consistent_client(self, healthy=None):
         # The over-limit sheet's pages never agree on a version; an
         # optional second sheet reads cleanly without paging.
