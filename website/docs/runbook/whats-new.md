@@ -28,9 +28,11 @@ This page explains what each of our tools does and its recent updates, in everyd
 
 ### 📋 Changelog — December 21, 2026
 
+- ✅ Problem fixed: fail failed runs, page over-limit sheets; docs audit
 - ✅ Problem fixed: add working ESLint config
-- 📄 Help guides updated: log 89c5a9f &#91;skip ci&#93;
+- ✅ Problem fixed: fail failed runs, page over-limit sheets; docs audit ()
 - 📄 Help guides updated: automated plain-language update from Notion Worker
+- 📄 Help guides updated: log 89c5a9f &#91;skip ci&#93;
 - ✅ Problem fixed: add working ESLint config ()
 
 <!-- /runbook-repo -->
@@ -513,4 +515,3 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 _Running steadily — no meaningful changes were detected in this period._ ✅
 
 <!-- /runbook-repo -->
-
