@@ -24,8 +24,10 @@ Also the PURE upload time-reserve / deadline arithmetic (2026-12-21) that
 keeps TIME_BUDGET_MINUTES covering generation + uploads + hash flush:
 reserve_file_count, upload_reserve_minutes,
 generation_budget_stop_reason, upload_deadline
-(budget minus a HASH_SAVE_SECONDS_PER_FILE allowance per queued file),
-upload_deadline_passed.
+(budget minus a HASH_SAVE_SECONDS_PER_FILE allowance per queued file and
+a publish allowance -- PUBLISH_SECONDS_PER_FILE per workbook beyond the
+PUBLISH_CUSHION_CREDIT_MINUTES credit -- for the post-Python publish
+step), upload_deadline_passed.
 """
 from __future__ import annotations
 
@@ -441,33 +443,70 @@ def generation_budget_stop_reason(
 HASH_SAVE_SECONDS_PER_FILE = 0.25
 
 
+# Publish allowance (2026-12-21). After Python exits, the workflow step
+# "Publish artifacts to Supabase" processes every generated workbook
+# (measured ~0.44 s per file: 1,197 files in 8 min 49 s, 2026-12-21
+# scheduled production run); 0.5 is deliberately above that. It is a
+# planning figure from one run, not a bound, and the step itself has
+# no step timeout.
+PUBLISH_SECONDS_PER_FILE = 0.5
+
+# Part of the workflow's post-budget cushion that the publish step may
+# use without moving the upload deadline. COUPLED to the 15-minute gap
+# between the job's timeout-minutes (180) and TIME_BUDGET_MINUTES
+# (165): the rest of that gap covers the Python tail after the hash
+# flush (~6 min measured, bounded by nothing) and the other post-steps
+# (~1 min). Revisit this if either workflow number changes. Below
+# 960 publish files (8.0 min x 60 / 0.5 s) the publish term is 0.
+PUBLISH_CUSHION_CREDIT_MINUTES = 8.0
+
+
+def _nonneg_count(value: object) -> int:
+    """Coerce *value* to a non-negative int; unusable values give 0."""
+    try:
+        return max(int(value), 0)  # type: ignore[call-overload]
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def upload_deadline(
     session_start: datetime.datetime,
     time_budget_minutes: float,
     github_actions_mode: bool,
     files_per_minute: float,
     queued_files: int,
+    publish_files: int,
 ) -> datetime.datetime | None:
     """Latest moment an upload may START, or ``None`` when disabled.
 
-    ``session_start + time_budget_minutes`` minus a hash-save allowance
-    of ``queued_files * HASH_SAVE_SECONDS_PER_FILE`` seconds, so the
-    hash flush after the uploads still fits in the budget. A
-    non-positive or unusable *queued_files* counts as 0 (deadline =
-    the budget). Disabled (``None``) unless the time budget is set, the
-    run is in GitHub Actions, and the reserve rate is ``> 0``.
+    ``session_start + time_budget_minutes`` minus two allowances:
+
+    * hash save: ``queued_files * HASH_SAVE_SECONDS_PER_FILE`` seconds,
+      so the hash flush after the uploads still fits in the budget;
+    * publish: ``publish_files * PUBLISH_SECONDS_PER_FILE`` seconds
+      less ``PUBLISH_CUSHION_CREDIT_MINUTES`` (floored at 0), so the
+      post-Python publish step still fits before the job limit.
+
+    *publish_files* is the number of workbooks the publish step will
+    process. A non-positive or unusable count is treated as 0. Below
+    the credit threshold the publish term is 0 and the deadline is the
+    hash-only deadline. Disabled (``None``) unless the time budget is
+    set, the run is in GitHub Actions, and the reserve rate is ``> 0``.
     """
     if not (time_budget_minutes and github_actions_mode):
         return None
     if files_per_minute <= 0:
         return None
-    try:
-        queued = max(int(queued_files), 0)
-    except (TypeError, ValueError, OverflowError):
-        queued = 0
-    allowance_min = queued * HASH_SAVE_SECONDS_PER_FILE / 60.0
+    queued = _nonneg_count(queued_files)
+    publish = _nonneg_count(publish_files)
+    hash_min = queued * HASH_SAVE_SECONDS_PER_FILE / 60.0
+    publish_min = max(
+        0.0,
+        publish * PUBLISH_SECONDS_PER_FILE / 60.0
+        - PUBLISH_CUSHION_CREDIT_MINUTES,
+    )
     return session_start + datetime.timedelta(
-        minutes=time_budget_minutes - allowance_min,
+        minutes=time_budget_minutes - hash_min - publish_min,
     )
 
 

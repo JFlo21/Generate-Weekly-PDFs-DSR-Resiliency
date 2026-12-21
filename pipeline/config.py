@@ -145,7 +145,8 @@ PARALLEL_WORKERS_DISCOVERY = int(os.getenv('PARALLEL_WORKERS_DISCOVERY', '8') or
 # post-upload hash flush: the group loop stops early enough to leave an
 # upload reserve (UPLOAD_RESERVE_* below) and no upload STARTS after the
 # upload deadline (this budget minus a hash-save allowance for the queued
-# files; late tasks are 'deferred': nothing touched, hash not
+# files and a publish allowance for the post-Python artifact publish
+# step; late tasks are 'deferred': nothing touched, hash not
 # advanced). This prevents the Actions runner from hard-killing the
 # job mid-upload and losing the hash flush and cache/artifact saves.
 # Set to 0 to disable. The weekly workflow sets this to 165 (2h45m) with a matching
@@ -185,7 +186,12 @@ def _parse_nonneg_float(raw: str | None, default: float, name: str) -> float:
 # no files), and the upload phase starts no
 # upload after the upload deadline = session start + TIME_BUDGET_MINUTES
 # minus a hash-save allowance for the queued files (0.25 s per file,
-# pipeline.upload.HASH_SAVE_SECONDS_PER_FILE) ('deferred': nothing
+# pipeline.upload.HASH_SAVE_SECONDS_PER_FILE) and a publish allowance
+# for the workbooks the "Publish artifacts to Supabase" post-step will
+# process (0.5 s per file beyond an 8-minute credit,
+# pipeline.upload.PUBLISH_SECONDS_PER_FILE /
+# PUBLISH_CUSHION_CREDIT_MINUTES; 0 below 960 files; the credit is
+# coupled to the 180/165 runner gap) ('deferred': nothing
 # touched, hash not advanced; the group is picked up next run only if its
 # data changed or its attachment is missing, so a forced regeneration must
 # be re-run for deferred and never-reached groups).
@@ -205,6 +211,9 @@ def _parse_nonneg_float(raw: str | None, default: float, name: str) -> float:
 # bounded by the retry wrapper's 90 s backoff ceiling plus call time; a
 # hung socket is not bounded -- the client has no HTTP timeout). That
 # tail plus any hash-flush overrun lands in the 15-minute runner cushion.
+# Known limits: the publish allowance is a planning figure from one run,
+# the Python tail is bounded by nothing, and the publish step itself
+# still has no step timeout.
 # UPLOAD_RESERVE_FILES_PER_MINUTE=0 is the single rollback switch: it
 # disables BOTH the reserve and the upload deadline (exact legacy
 # behaviour).

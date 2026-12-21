@@ -10240,12 +10240,22 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   group loop and the shadow-parity guard): files generated this run or upload legs, whichever is
   larger. A workbook can be generated with NO upload task when the no-target-row gate fails open,
   yet the workflow's artifact publish still processes it; `reduced_sub` queues two legs per
-  workbook. The deadline's hash-save allowance counts upload legs only. The log line is
+  workbook. The deadline's hash-save allowance counts upload legs only; its publish allowance
+  counts the same max(generated, legs) as the reserve. The log line is
   `⏰ Time budget exhausted (upload reserve: ... N file(s) to publish ...)` with counts only.
 - RULE - no upload STARTS after the upload deadline = session start + `TIME_BUDGET_MINUTES` minus a
   hash-save allowance of queued files x `pipeline.upload.HASH_SAVE_SECONDS_PER_FILE` (0.25 s, a
   constant, deliberately above the ~0.14 s per group measured on 2026-12-21; the base reserve is NOT
-  subtracted, so with few files queued the deadline stays at the budget). `_upload_one` checks once,
+  subtracted, so with few files queued the deadline stays at the budget), minus a publish allowance
+  for the post-Python "Publish artifacts to Supabase" step = max(0, publish files x
+  `PUBLISH_SECONDS_PER_FILE` (0.5 s; ~0.44 s measured) - `PUBLISH_CUSHION_CREDIT_MINUTES` (8.0)),
+  publish files = max(`_groups_generated`, upload legs). Below 960 publish files that term is 0.
+  Examples at budget 165: 1,200 / 1,200 -> 158.0 min; 3,400 / 3,400 -> ~130.5 min. The 8-minute
+  credit is the part of the 15-minute cushion (180 - 165) that publish may use; the rest covers the
+  Python tail (~6 min measured) and other post-steps (~1 min). It is COUPLED to that gap: revisit it
+  if `timeout-minutes` or `TIME_BUDGET_MINUTES` changes. Known limits: the publish figure is a
+  planning number from one run, the Python tail is bounded by nothing, and the publish step itself
+  still has no step timeout. `_upload_one` checks once,
   before any Smartsheet call, and returns `'deferred'`: nothing touched (old attachment kept),
   hash and `group_state` not advanced, NO `withheld:` sentinel (that stays `'error'`-only),
   carried as regeneration debt, not counted as uploaded or as an error. One counts-only WARNING
@@ -10272,7 +10282,7 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   15-minute runner cushion. Residual bound: uploads already in flight at the deadline still finish
   (at most `PARALLEL_WORKERS`, each bounded by `smartsheet_call_with_retry`'s 90 s backoff ceiling
   plus call time; a hung socket is not bounded, the client has no HTTP timeout - pre-existing); that
-  tail plus any hash-flush overrun lands in the 15-minute cushion. Bad / negative values fall back to the default with a warning. `UPLOAD_RESERVE_FILES_PER_MINUTE=0` is the single rollback switch: no
+  tail plus any hash-flush or publish overrun lands in the 15-minute cushion. Bad / negative values fall back to the default with a warning. `UPLOAD_RESERVE_FILES_PER_MINUTE=0` is the single rollback switch: no
   reserve, no deadline, exact legacy behaviour. The weekly workflow passes both flags from repository
   variables of the same names (`${{ vars.NAME }}`, no `||` so a value of `0` is never swallowed; unset
   arrives blank and keeps the code default), so rollback is a repository-variable change, not a code

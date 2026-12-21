@@ -14,7 +14,9 @@ Two additive changes are pinned here:
    max(workbooks generated, upload legs) (0 when there are no files
    or the rate is <= 0).
 2. Upload deadline -- no upload may START after
-   ``session_start + TIME_BUDGET_MINUTES``; such a task returns
+   ``session_start + TIME_BUDGET_MINUTES`` minus a hash-save allowance
+   (queued legs) and a publish allowance (max(generated, legs) beyond
+   the 8-minute cushion credit); such a task returns
    ``'deferred'`` without any Smartsheet call. A deferred group's hash is
    withheld WITHOUT the ``'withheld:'`` sentinel (that stays 'error'-only).
 
@@ -128,49 +130,96 @@ class GenerationBudgetStopReasonTests(unittest.TestCase):
 class UploadDeadlineTests(unittest.TestCase):
     START = datetime.datetime(2026, 12, 21, 8, 0, 0)
 
+    def _dl(self, queued: Any, publish: Any) -> Any:
+        return upload_mod.upload_deadline(
+            self.START, 165, True, 50.0, queued, publish)
+
+    def _min(self, minutes: float) -> datetime.datetime:
+        return self.START + datetime.timedelta(minutes=minutes)
+
     def test_disabled_without_budget(self) -> None:
         self.assertIsNone(
-            upload_mod.upload_deadline(self.START, 0, True, 50.0, 10))
+            upload_mod.upload_deadline(self.START, 0, True, 50.0, 10, 10))
 
     def test_disabled_outside_actions(self) -> None:
-        self.assertIsNone(
-            upload_mod.upload_deadline(self.START, 165, False, 50.0, 10))
+        self.assertIsNone(upload_mod.upload_deadline(
+            self.START, 165, False, 50.0, 10, 10))
 
     def test_disabled_with_rate_zero(self) -> None:
         self.assertIsNone(
-            upload_mod.upload_deadline(self.START, 165, True, 0.0, 10))
+            upload_mod.upload_deadline(self.START, 165, True, 0.0, 10, 10))
+        # Rate 0 stays the single rollback switch even for huge runs.
+        self.assertIsNone(upload_mod.upload_deadline(
+            self.START, 165, True, 0.0, 5000, 5000))
 
     def test_zero_queued_is_exactly_the_budget(self) -> None:
-        self.assertEqual(
-            upload_mod.upload_deadline(self.START, 165, True, 50.0, 0),
-            self.START + datetime.timedelta(minutes=165))
+        self.assertEqual(self._dl(0, 0), self._min(165))
 
     def test_queued_files_take_a_hash_save_allowance(self) -> None:
         self.assertEqual(upload_mod.HASH_SAVE_SECONDS_PER_FILE, 0.25)
-        # 2,400 files x 0.25 s = 600 s = 10 minutes earlier.
+        # 2,400 files x 0.25 s = 600 s = 10 minutes earlier; 900
+        # publish files stay under the cushion credit (term 0).
+        self.assertEqual(self._dl(2400, 900), self._min(155))
         self.assertEqual(
-            upload_mod.upload_deadline(self.START, 165, True, 50.0, 2400),
-            self.START + datetime.timedelta(minutes=155))
-        self.assertEqual(
-            upload_mod.upload_deadline(self.START, 165, True, 50.0, 3),
+            self._dl(3, 3),
             self.START + datetime.timedelta(minutes=165, seconds=-0.75))
 
     def test_base_reserve_is_not_subtracted(self) -> None:
         # One file: the deadline stays within a second of the budget.
-        deadline = upload_mod.upload_deadline(
-            self.START, 165, True, 50.0, 1)
+        deadline = self._dl(1, 1)
         assert deadline is not None
-        budget_end = self.START + datetime.timedelta(minutes=165)
+        budget_end = self._min(165)
         self.assertLess(budget_end - deadline, datetime.timedelta(seconds=1))
 
     def test_bad_queued_counts_mean_zero(self) -> None:
-        budget_end = self.START + datetime.timedelta(minutes=165)
+        budget_end = self._min(165)
         for bad in (-5, None, "many", float("nan"), float("inf")):
             with self.subTest(bad=bad):
+                self.assertEqual(self._dl(bad, 0), budget_end)
+
+    def test_publish_constants(self) -> None:
+        self.assertEqual(upload_mod.PUBLISH_SECONDS_PER_FILE, 0.5)
+        self.assertEqual(upload_mod.PUBLISH_CUSHION_CREDIT_MINUTES, 8.0)
+
+    def test_publish_term_zero_below_cushion_credit(self) -> None:
+        # 960 files x 0.5 s = 8.0 min = the credit: term is exactly 0,
+        # so the deadline is the hash-only deadline of earlier rounds.
+        for publish in (0, 1, 500, 959, 960):
+            with self.subTest(publish=publish):
                 self.assertEqual(
-                    upload_mod.upload_deadline(
-                        self.START, 165, True, 50.0, bad),  # type: ignore
-                    budget_end)
+                    self._dl(100, publish),
+                    self._dl(100, 0))
+        self.assertLess(self._dl(100, 961), self._dl(100, 960))
+
+    def test_sanity_numbers(self) -> None:
+        # 1,200 / 1,200: hash 5.0 min, publish 10.0 - 8.0 = 2.0.
+        self.assertEqual(self._dl(1200, 1200), self._min(158))
+        # 3,400 / 3,400: hash 850 s, publish 1,700 s - 480 s = 1,220 s.
+        self.assertEqual(
+            self._dl(3400, 3400),
+            self.START + datetime.timedelta(
+                minutes=165, seconds=-(850 + 1220)))
+
+    def test_publish_files_beyond_queued_count(self) -> None:
+        # Workbooks generated without an upload task are still
+        # published: 2,000 publish files with only 10 queued legs.
+        # hash 2.5 s; publish 1,000 s - 480 s = 520 s.
+        self.assertEqual(
+            self._dl(10, 2000),
+            self.START + datetime.timedelta(
+                minutes=165, seconds=-(2.5 + 520)))
+
+    def test_bad_publish_counts_mean_zero(self) -> None:
+        for bad in (-5, None, "many", float("nan"), float("inf")):
+            with self.subTest(bad=bad):
+                self.assertEqual(self._dl(100, bad), self._dl(100, 0))
+
+    def test_more_publish_files_never_move_the_deadline_later(self) -> None:
+        last = self._dl(500, 0)
+        for publish in range(0, 6001, 37):
+            current = self._dl(500, publish)
+            self.assertLessEqual(current, last)
+            last = current
 
     def test_passed(self) -> None:
         deadline = self.START + datetime.timedelta(minutes=165)
@@ -314,6 +363,7 @@ class _MainDriver(unittest.TestCase):
     def _drive(
         self, *, rate: float, base: float, extra: tuple = (),
         fakes_extra: tuple = (), legs: int = 1,
+        legs_by_wr: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         from pipeline import orchestrate as orch
 
@@ -337,6 +387,7 @@ class _MainDriver(unittest.TestCase):
             seen["gk"][k["wr_num"]] = k["group_key"]
             seen["task_order"].append(k["wr_num"])
             # legs=2 mimics a reduced_sub fan-out (TARGET + PPP sheet).
+            n = (legs_by_wr or {}).get(k["wr_num"], legs)
             return [{
                 "group_key": k["group_key"], "target_row": NS(id=1),
                 "target_sheet_id": leg, "wr_num": k["wr_num"],
@@ -344,7 +395,7 @@ class _MainDriver(unittest.TestCase):
                 "variant": k["variant"], "identifier": "",
                 "file_identifier": "", "filename": "x.xlsx",
                 "excel_path": str(xlsx),
-            } for leg in range(1, legs + 1)]
+            } for leg in range(1, n + 1)]
 
         def delete(client: Any, sid: Any, row: Any, wr: Any,
                    *a: Any, **k: Any) -> tuple:
@@ -481,8 +532,9 @@ class UploadDeadlineBehaviourTests(_MainDriver):
              {"side_effect": passed}),
         ))
         self.assertEqual(len(calls), 1)
-        (start, budget, gha, rate, queued), out = calls[0]
-        self.assertEqual((budget, gha, rate, queued), (165, True, 50.0, 2))
+        (start, budget, gha, rate, queued, publish), out = calls[0]
+        self.assertEqual(
+            (budget, gha, rate, queued, publish), (165, True, 50.0, 2, 2))
         self.assertEqual(
             start + datetime.timedelta(minutes=165) - out,
             datetime.timedelta(
@@ -490,6 +542,37 @@ class UploadDeadlineBehaviourTests(_MainDriver):
         # The predicate in _upload_one receives exactly that deadline.
         self.assertEqual(handed, [out, out])
         self.assertEqual(self._attach_calls(), 2)
+
+    def test_main_deadline_publish_files_count_generated(self) -> None:
+        # WR_A queues one upload leg; WR_B generates a workbook with no
+        # upload task. The publish step still processes both, so the
+        # call site must pass max(generated, legs) = 2, not 1 or 0.
+        from pipeline import orchestrate as orch
+
+        real_deadline = upload_mod.upload_deadline
+        calls: list[tuple] = []
+
+        def deadline(*a: Any) -> Any:
+            out = real_deadline(*a)
+            calls.append((a, out))
+            return out
+
+        self._drive(
+            rate=50.0, base=0.0, legs_by_wr={WR_B: 0},
+            extra=((upload_mod, "PUBLISH_CUSHION_CREDIT_MINUTES", 0.0),),
+            fakes_extra=(
+                (orch._upload, "upload_deadline",
+                 {"side_effect": deadline}),
+            ))
+        self.assertEqual(len(calls), 1)
+        (start, *_rest, queued, publish), out = calls[0]
+        self.assertEqual((queued, publish), (1, 2))
+        # With the cushion credit zeroed the generated-only workbook
+        # moves the deadline: 1 x 0.25 s hash + 2 x 0.5 s publish.
+        self.assertEqual(
+            start + datetime.timedelta(minutes=165) - out,
+            datetime.timedelta(seconds=0.25 + 1.0))
+        self.assertEqual(self._attach_calls(), 1)
 
     def test_past_deadline_defers_without_any_smartsheet_call(self) -> None:
         from pipeline import orchestrate as orch

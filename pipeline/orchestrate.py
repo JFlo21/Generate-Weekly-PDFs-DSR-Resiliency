@@ -6329,14 +6329,23 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             logging.info(f"📤 PARALLEL UPLOAD PHASE: {len(_upload_tasks)} files with {PARALLEL_WORKERS} workers")
             logging.info(f"{'='*60}")
             # Upload deadline (2026-12-21): no upload may START after
-            # the time budget minus a hash-save allowance for the queued
-            # files (_upload.HASH_SAVE_SECONDS_PER_FILE each), so the
-            # hash flush below still fits. None (never consulted)
-            # unless the budget is set, in GitHub Actions, and
+            # the time budget minus two allowances: a hash-save
+            # allowance for the queued files
+            # (_upload.HASH_SAVE_SECONDS_PER_FILE each), so the hash
+            # flush below still fits, and a publish allowance for the
+            # workbooks the post-Python "Publish artifacts to Supabase"
+            # step will process (_upload.PUBLISH_SECONDS_PER_FILE each,
+            # beyond _upload.PUBLISH_CUSHION_CREDIT_MINUTES of the
+            # 180/165 job cushion). Publish counts workbooks generated
+            # (or upload legs, whichever is larger) -- the same count
+            # as the two reserve sites. None (never consulted) unless
+            # the budget is set, in GitHub Actions, and
             # UPLOAD_RESERVE_FILES_PER_MINUTE > 0 -- legacy otherwise.
             _upload_deadline = _upload.upload_deadline(
                 session_start, TIME_BUDGET_MINUTES, GITHUB_ACTIONS_MODE,
                 UPLOAD_RESERVE_FILES_PER_MINUTE, len(_upload_tasks),
+                _upload.reserve_file_count(
+                    _groups_generated, len(_upload_tasks)),
             )
 
             def _upload_one(task):
@@ -6498,7 +6507,8 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             if _uploads_deferred:
                 logging.warning(
                     f"⏰ Upload deadline reached (time budget minus "
-                    f"hash-save allowance): {_uploads_deferred} upload(s) "
+                    f"hash-save and publish allowances): "
+                    f"{_uploads_deferred} upload(s) "
                     f"deferred, not started (old attachments kept, "
                     f"hashes not advanced). Picked up next run only if "
                     f"data changed or the attachment is missing; re-run "
