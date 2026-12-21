@@ -93,6 +93,48 @@ class PublishLimitMinutesTests(unittest.TestCase):
         self.assertGreater(limit, 9 * 5)
 
 
+class ShouldSkipPublishTests(unittest.TestCase):
+    """Publish is skipped when under a minute is left after the reserve."""
+
+    def test_skip_boundary(self):
+        start = 1_000_000.0
+        cases = [(0, False), (100, False), (174, False), (175, True),
+                 (179, True), (180, True), (500, True)]
+        for used_min, expected in cases:
+            with self.subTest(used_min=used_min):
+                now = start + used_min * 60
+                self.assertIs(
+                    ptl.should_skip_publish(now, start, 180, 5), expected,
+                )
+
+    def test_partial_minute_rounds_against_publish(self):
+        start = 1_000_000.0
+        now = start + 174 * 60 + 1
+        self.assertTrue(ptl.should_skip_publish(now, start, 180, 5))
+
+    def test_unknown_start_never_skips(self):
+        self.assertFalse(
+            ptl.should_skip_publish(1_000_000.0, None, 180, 5),
+        )
+        self.assertFalse(
+            ptl.should_skip_publish(1_000_000.0, 2_000_000.0, 180, 5),
+        )
+
+    def test_skip_exactly_when_the_floor_would_apply(self):
+        start = 1_000_000.0
+        for used_min in range(160, 190):
+            with self.subTest(used_min=used_min):
+                now = start + used_min * 60
+                left = ptl.minutes_left_for_publish(now, start, 180, 5)
+                self.assertIs(
+                    ptl.should_skip_publish(now, start, 180, 5), left < 1,
+                )
+                self.assertEqual(
+                    ptl.publish_limit_minutes(now, start, 180, 5),
+                    max(left, 1),
+                )
+
+
 class MainTests(unittest.TestCase):
     """``main()`` prints ``minutes=<n>`` and never fails the run."""
 
@@ -116,7 +158,7 @@ class MainTests(unittest.TestCase):
             now=1_000_000 + 150 * 60,
         )
         self.assertEqual(code, 0)
-        self.assertEqual(text, "minutes=25\n")
+        self.assertEqual(text, "minutes=25\nskip=false\n")
 
     def test_unusable_start_falls_back_to_no_time_used(self):
         for raw in ("", "abc", "-5", "0", "12.5"):
@@ -130,14 +172,14 @@ class MainTests(unittest.TestCase):
                     now=2_000_000.0,
                 )
                 self.assertEqual(code, 0)
-                self.assertEqual(text, "minutes=175\n")
+                self.assertEqual(text, "minutes=175\nskip=false\n")
 
     def test_missing_env_uses_defaults(self):
         code, text = self._run({}, now=2_000_000.0)
         self.assertEqual(code, 0)
         self.assertEqual(
             text,
-            "minutes=%d\n" % (
+            "minutes=%d\nskip=false\n" % (
                 ptl.DEFAULT_JOB_TIMEOUT_MINUTES
                 - ptl.DEFAULT_POST_PUBLISH_RESERVE_MINUTES
             ),
@@ -153,7 +195,7 @@ class MainTests(unittest.TestCase):
             now=1_000_000 + 60 * 60,
         )
         self.assertEqual(code, 0)
-        self.assertEqual(text, "minutes=115\n")
+        self.assertEqual(text, "minutes=115\nskip=false\n")
 
     def test_output_is_always_a_positive_integer(self):
         code, text = self._run(
@@ -165,8 +207,8 @@ class MainTests(unittest.TestCase):
             now=1_000_000 + 400 * 60,
         )
         self.assertEqual(code, 0)
-        self.assertRegex(text, r"^minutes=[1-9][0-9]*\n$")
-        self.assertEqual(text, "minutes=1\n")
+        self.assertRegex(text, r"^minutes=[1-9][0-9]*\n")
+        self.assertEqual(text, "minutes=1\nskip=true\n")
 
     def test_stdout_is_only_the_output_line(self):
         # stdout is appended to $GITHUB_OUTPUT by the workflow, so the
@@ -179,7 +221,7 @@ class MainTests(unittest.TestCase):
                 contextlib.redirect_stdout(stdout), \
                 contextlib.redirect_stderr(stderr):
             self.assertEqual(ptl.main(), 0)
-        self.assertEqual(stdout.getvalue(), "minutes=165\n")
+        self.assertEqual(stdout.getvalue(), "minutes=165\nskip=false\n")
         self.assertIn("Publish time limit: 165 min", stderr.getvalue())
 
     def test_script_never_opens_a_file(self):
@@ -239,6 +281,11 @@ class WorkflowWiringTests(unittest.TestCase):
         block = _step_block(self.text, "Publish artifacts to Supabase")
         self.assertIn("continue-on-error: true", block)
         self.assertIn(
+            "if: always() && steps.exec.outputs.should_run == 'true'"
+            " && steps.publish_limit.outputs.skip != 'true'",
+            block,
+        )
+        self.assertIn(
             "timeout-minutes: ${{ fromJSON("
             "steps.publish_limit.outputs.minutes || '30') }}",
             block,
@@ -258,7 +305,8 @@ class WorkflowWiringTests(unittest.TestCase):
     def test_incomplete_publish_is_reported(self):
         block = _step_block(self.text, "Note incomplete Supabase publish")
         self.assertIn(
-            "if: always() && steps.publish_supabase.outcome == 'failure'",
+            "if: always() && (steps.publish_supabase.outcome == 'failure'"
+            " || steps.publish_limit.outputs.skip == 'true')",
             block,
         )
         self.assertIn("::warning title=Supabase publish incomplete::", block)

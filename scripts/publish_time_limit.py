@@ -8,8 +8,10 @@ ceiling and get the whole job killed, skipping the later steps.
 
 This script turns the time the job has left into a step-level
 ``timeout-minutes`` value: job limit, minus minutes already used, minus
-a reserve for the steps that follow the publish step. It prints one
-line, ``minutes=<n>``, on stdout; the workflow appends that line to
+a reserve for the steps that follow the publish step. When less than
+one minute is left after the reserve, publishing is skipped instead, so
+the later steps keep their time. It prints two lines on stdout,
+``minutes=<n>`` and ``skip=true|false``; the workflow appends them to
 ``$GITHUB_OUTPUT``. The human-readable detail goes to stderr so it shows
 in the step log without reaching the output file.
 
@@ -62,6 +64,22 @@ def elapsed_minutes(
     return math.ceil((now_epoch - job_start_epoch) / 60)
 
 
+def minutes_left_for_publish(
+    now_epoch: float,
+    job_start_epoch: float | None,
+    job_timeout_minutes: int,
+    reserve_minutes: int,
+) -> int:
+    """Whole minutes publish may use; zero or negative means none.
+
+    ``job_timeout_minutes`` minus the minutes elapsed since
+    *job_start_epoch* (rounded up) minus *reserve_minutes*. An unknown
+    elapsed time counts as no time elapsed.
+    """
+    elapsed = elapsed_minutes(now_epoch, job_start_epoch) or 0
+    return job_timeout_minutes - elapsed - reserve_minutes
+
+
 def publish_limit_minutes(
     now_epoch: float,
     job_start_epoch: float | None,
@@ -70,17 +88,34 @@ def publish_limit_minutes(
 ) -> int:
     """Return the publish step's ``timeout-minutes`` (always >= 1).
 
-    ``job_timeout_minutes`` minus the minutes elapsed since
-    *job_start_epoch* (rounded up) minus *reserve_minutes*. An unknown
-    elapsed time counts as no time elapsed.
+    GitHub only accepts a positive integer, so the value is floored at
+    one even when ``should_skip_publish`` says not to run the step.
     """
-    elapsed = elapsed_minutes(now_epoch, job_start_epoch) or 0
-    limit = job_timeout_minutes - elapsed - reserve_minutes
-    return max(limit, MIN_LIMIT_MINUTES)
+    left = minutes_left_for_publish(
+        now_epoch, job_start_epoch, job_timeout_minutes, reserve_minutes,
+    )
+    return max(left, MIN_LIMIT_MINUTES)
+
+
+def should_skip_publish(
+    now_epoch: float,
+    job_start_epoch: float | None,
+    job_timeout_minutes: int,
+    reserve_minutes: int,
+) -> bool:
+    """True when less than one minute is left after the reserve.
+
+    Running publish then would eat the time kept for the later steps,
+    or reach the job limit itself.
+    """
+    left = minutes_left_for_publish(
+        now_epoch, job_start_epoch, job_timeout_minutes, reserve_minutes,
+    )
+    return left < MIN_LIMIT_MINUTES
 
 
 def main() -> int:
-    """Print ``minutes=<n>`` on stdout and the detail on stderr."""
+    """Print the two output lines on stdout, the detail on stderr."""
     now = time.time()
     start_int = _to_int(os.getenv("JOB_START_EPOCH"), 0)
     start: float | None = float(start_int) if start_int > 0 else None
@@ -92,16 +127,19 @@ def main() -> int:
         DEFAULT_POST_PUBLISH_RESERVE_MINUTES,
     )
     limit = publish_limit_minutes(now, start, job_timeout, reserve)
+    skip = should_skip_publish(now, start, job_timeout, reserve)
 
     elapsed = elapsed_minutes(now, start)
     used = "unknown" if elapsed is None else str(elapsed)
     print(
         f"Publish time limit: {limit} min "
         f"(job limit {job_timeout} min, {used} min used, "
-        f"{reserve} min kept for later steps)",
+        f"{reserve} min kept for later steps)"
+        + (" -- no time left, publish will be skipped" if skip else ""),
         file=sys.stderr,
     )
     print(f"minutes={limit}")
+    print(f"skip={'true' if skip else 'false'}")
     return 0
 
 

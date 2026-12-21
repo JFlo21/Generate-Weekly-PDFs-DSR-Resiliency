@@ -631,7 +631,9 @@ jobs:
       # killed, skipping the artifact, summary and Notion steps. The limit
       # is what the job has left: JOB_TIMEOUT_MINUTES minus minutes used
       # minus POST_PUBLISH_RESERVE_MINUTES for the steps after publish.
-      # A publish stopped by the limit does not fail the run
+      # When less than a minute is left after that reserve, publish is
+      # skipped (skip=true) so the later steps keep their time.
+      # A publish stopped by the limit, or skipped, does not fail the run
       # (continue-on-error) and touches nothing on Smartsheet.
       - name: Compute publish time limit
         id: publish_limit
@@ -647,7 +649,7 @@ jobs:
 
       - name: Publish artifacts to Supabase
         id: publish_supabase
-        if: always() && steps.exec.outputs.should_run == 'true'
+        if: always() && steps.exec.outputs.should_run == 'true' && steps.publish_limit.outputs.skip != 'true'
         continue-on-error: true
         # Falls back to 30 minutes if the step above produced no value.
         timeout-minutes: ${{ fromJSON(steps.publish_limit.outputs.minutes || '30') }}
@@ -662,13 +664,14 @@ jobs:
 
       # The publish script exits 0 on every handled error, so a failed
       # outcome here means it was stopped by the time limit above or
-      # crashed outright. Say so where an operator will see it.
+      # crashed outright. Say so where an operator will see it, and also
+      # when publish was skipped because the job had no time left.
       - name: Note incomplete Supabase publish
-        if: always() && steps.publish_supabase.outcome == 'failure'
+        if: always() && (steps.publish_supabase.outcome == 'failure' || steps.publish_limit.outputs.skip == 'true')
         env:
           PUBLISH_LIMIT_MINUTES: ${{ steps.publish_limit.outputs.minutes || '30' }}
         run: |
-          msg="Publish artifacts to Supabase did not finish (time limit ${PUBLISH_LIMIT_MINUTES} min, or an unexpected error). Some workbooks from this run may be missing from Supabase Storage and the artifacts table. Smartsheet attachments and change-detection hashes are not affected."
+          msg="Publish artifacts to Supabase did not finish or was skipped (time limit ${PUBLISH_LIMIT_MINUTES} min, no job time left, or an unexpected error). Some workbooks from this run may be missing from Supabase Storage and the artifacts table. Smartsheet attachments and change-detection hashes are not affected."
           echo "::warning title=Supabase publish incomplete::${msg}"
           echo "## ⚠️ Supabase publish incomplete" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"

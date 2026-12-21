@@ -10304,8 +10304,10 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   records the epoch; "Compute publish time limit" runs `scripts/publish_time_limit.py`
   (`JOB_TIMEOUT_MINUTES` minus minutes used, rounded up, minus `POST_PUBLISH_RESERVE_MINUTES`,
   never below 1); the publish step takes that as its step-level `timeout-minutes`, falling back
-  to 30 if no value was produced. "Note incomplete Supabase publish" writes one warning and a
-  step-summary line when the publish step's outcome is `failure`.
+  to 30 if no value was produced. When less than one minute is left after the reserve the script
+  also outputs `skip=true` and the publish step is skipped, so the later steps keep their time.
+  "Note incomplete Supabase publish" writes one warning and a step-summary line when the publish
+  step's outcome is `failure` or it was skipped that way.
 - A publish stopped by the limit does not fail the run (`continue-on-error: true`, and the
   runner applies continue-on-error to a step timeout). It touches nothing on Smartsheet and no
   change-detection state. Cost: some of that run's workbooks are missing from Supabase Storage
