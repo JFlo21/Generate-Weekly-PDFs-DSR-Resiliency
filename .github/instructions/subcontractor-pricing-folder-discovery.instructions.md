@@ -103,4 +103,4 @@ Three bugs were identified and fixed that caused `RESET_HASH_HISTORY=true` to be
 - Fix: Added `actions/cache@v4` step keyed on `hash-history-{branch}` in the workflow YAML
 
 ### Why RESET_HASH_HISTORY Previously "Worked"
-`RESET_HASH_HISTORY=true` calls `purge_existing_hashed_outputs()` which deletes ALL existing attachments, so there are no old attachments to match against → all files regenerate fresh. This masked the real bugs above.
+`RESET_HASH_HISTORY=true` calls `purge_existing_hashed_outputs()`, which deletes the existing `WR_*.xlsx` attachments (every WR, or only `RESET_WR_LIST`), so there are no old attachments to match against → those files regenerate fresh. This masked the real bugs above. The remote purge is skipped under `TEST_MODE` / `SKIP_UPLOAD` and for WRs held by the Foreman Notes checks.
