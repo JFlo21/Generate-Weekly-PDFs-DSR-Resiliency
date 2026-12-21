@@ -10136,9 +10136,10 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
     existing `WR_*.xlsx` attachments on `TARGET_SHEET_ID` only (every WR, or only
     `RESET_WR_LIST`). The remote purge is skipped under `TEST_MODE` / `SKIP_UPLOAD`, leaves out
     WRs with a group held by the Foreman Notes token, and is skipped whole if the Foreman Notes
-    lookup or its preflight fails. Groups in collision quarantine, without a target-sheet row,
-    or held by Foreman Notes still get no file; the purge does not spare a quarantined WR's old
-    attachments. It is not needed on routine CI runs because change detection persists in
+    lookup or its preflight fails. Groups in collision quarantine or held by Foreman Notes still
+    get no file, and neither do groups without a target-sheet row on a live upload run (that
+    check is off under `TEST_MODE` / `SKIP_UPLOAD` and when the target map is empty); the purge
+    does not spare a quarantined WR's old attachments. It is not needed on routine CI runs because change detection persists in
     `group_state`.
   - `KEEP_HISTORICAL_WEEKS` is a boolean, not a week count.
   - `audit_billing_changes.py` has no command-line entry point; the audit runs inside a pipeline run.
