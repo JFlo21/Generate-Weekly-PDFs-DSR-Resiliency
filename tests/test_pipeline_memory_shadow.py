@@ -2045,7 +2045,7 @@ class AttachmentSideChannelTests(unittest.TestCase):
         attach_idx = src.index("attach_file_to_row(", fn_start)
         self.assertLess(delete_idx, attach_idx)
 
-    def test_upload_one_source_returns_only_four_known_strings(self):
+    def test_upload_one_source_returns_only_known_outcome_strings(self):
         import inspect
 
         import pipeline.orchestrate as orch
@@ -2055,8 +2055,11 @@ class AttachmentSideChannelTests(unittest.TestCase):
         fn_end = src.index("upload_results = list(executor.map", fn_start)
         body = src[fn_start:fn_end]
         returned = set(re.findall(r"return '([a-z_]+)'", body))
+        # 2026-12-21: 'deferred' = upload deadline passed before the
+        # task started (tests/test_upload_time_reserve.py).
         self.assertEqual(
-            returned, {'uploaded', 'skipped', 'skip_upload', 'error'},
+            returned,
+            {'uploaded', 'skipped', 'skip_upload', 'error', 'deferred'},
         )
 
     def test_attachment_capture_wrapped_in_its_own_try_except(self):

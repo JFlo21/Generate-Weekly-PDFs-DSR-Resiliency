@@ -19,9 +19,19 @@ constants and is relocated fully byte-for-byte.
 Symbols relocated byte-for-byte from ``generate_weekly_pdfs.py`` (W5):
   create_target_sheet_map_for, create_target_sheet_map,
   _build_upload_tasks_for_group
+
+Also the PURE upload time-reserve / deadline arithmetic (2026-12-21) that
+keeps TIME_BUDGET_MINUTES covering generation + uploads + hash flush:
+reserve_file_count, upload_reserve_minutes,
+generation_budget_stop_reason, upload_deadline
+(budget minus a HASH_SAVE_SECONDS_PER_FILE allowance per queued file and
+a publish allowance -- PUBLISH_SECONDS_PER_FILE per workbook beyond the
+PUBLISH_CUSHION_CREDIT_MINUTES credit -- for the post-Python publish
+step), upload_deadline_passed.
 """
 from __future__ import annotations
 
+import datetime
 import logging
 
 import sentry_sdk
@@ -373,3 +383,135 @@ def _build_upload_tasks_for_group(
             )
 
     return upload_tasks
+
+
+# ---------------------------------------------------------------------------
+# Upload time reserve / deadline (2026-12-21). PURE: no I/O, no clock
+# reads, no module state -- the caller passes elapsed minutes / ``now``.
+# TIME_BUDGET_MINUTES covers generation + the parallel upload phase + the
+# post-upload hash flush; ``files_per_minute <= 0`` disables both the
+# reserve and the deadline (exact legacy behaviour).
+# ---------------------------------------------------------------------------
+
+def reserve_file_count(files_generated: int, upload_legs: int) -> int:
+    """Files the upload reserve must cover: the larger of the workbooks
+    generated this run and the queued upload legs.
+
+    A workbook can be generated with no upload task (the no-target-row
+    gate failing open), yet the workflow's artifact-publish post-step
+    still processes it; a ``reduced_sub`` group queues two legs for one
+    workbook. Negative inputs count as 0.
+    """
+    return max(files_generated, upload_legs, 0)
+
+
+def upload_reserve_minutes(
+    queued_files: int, files_per_minute: float, base_minutes: float,
+) -> float:
+    """Minutes to hold back from generation for the files still to be
+    uploaded / saved / published (see :func:`reserve_file_count`).
+
+    ``0.0`` when there are none or the rate is ``<= 0`` (disabled);
+    otherwise ``max(base_minutes, 0) + queued_files / files_per_minute``.
+    """
+    if queued_files <= 0 or files_per_minute <= 0:
+        return 0.0
+    return max(base_minutes, 0.0) + queued_files / files_per_minute
+
+
+def generation_budget_stop_reason(
+    elapsed_min: float, time_budget_minutes: float, reserve_min: float,
+) -> str | None:
+    """Why the group loop must stop now, or ``None`` to keep going.
+
+    ``'budget'`` when the raw budget is spent (the legacy condition,
+    checked first so its log line is unchanged); ``'reserve'`` when only
+    ``elapsed_min + reserve_min`` reaches the budget.
+    """
+    if elapsed_min >= time_budget_minutes:
+        return 'budget'
+    if reserve_min > 0 and elapsed_min + reserve_min >= time_budget_minutes:
+        return 'reserve'
+    return None
+
+
+# Hash-save allowance per queued file, in seconds, taken off the upload
+# deadline so the sequential post-upload hash flush still fits inside
+# TIME_BUDGET_MINUTES. Measured ~0.14 s per group (1,198 sequential
+# upserts in ~171 s, 2026-12-21 scheduled production run); 0.25 is
+# deliberately above that. A constant, not an env flag.
+HASH_SAVE_SECONDS_PER_FILE = 0.25
+
+
+# Publish allowance (2026-12-21). After Python exits, the workflow step
+# "Publish artifacts to Supabase" processes every generated workbook
+# (measured ~0.44 s per file: 1,197 files in 8 min 49 s, 2026-12-21
+# scheduled production run); 0.5 is deliberately above that. It is a
+# planning figure from one run, not a bound, and the step itself has
+# no step timeout.
+PUBLISH_SECONDS_PER_FILE = 0.5
+
+# Part of the workflow's post-budget cushion that the publish step may
+# use without moving the upload deadline. COUPLED to the 15-minute gap
+# between the job's timeout-minutes (180) and TIME_BUDGET_MINUTES
+# (165): the rest of that gap covers the Python tail after the hash
+# flush (~6 min measured, bounded by nothing) and the other post-steps
+# (~1 min). Revisit this if either workflow number changes. Below
+# 960 publish files (8.0 min x 60 / 0.5 s) the publish term is 0.
+PUBLISH_CUSHION_CREDIT_MINUTES = 8.0
+
+
+def _nonneg_count(value: object) -> int:
+    """Coerce *value* to a non-negative int; unusable values give 0."""
+    try:
+        return max(int(value), 0)  # type: ignore[call-overload]
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def upload_deadline(
+    session_start: datetime.datetime,
+    time_budget_minutes: float,
+    github_actions_mode: bool,
+    files_per_minute: float,
+    queued_files: int,
+    publish_files: int,
+) -> datetime.datetime | None:
+    """Latest moment an upload may START, or ``None`` when disabled.
+
+    ``session_start + time_budget_minutes`` minus two allowances:
+
+    * hash save: ``queued_files * HASH_SAVE_SECONDS_PER_FILE`` seconds,
+      so the hash flush after the uploads still fits in the budget;
+    * publish: ``publish_files * PUBLISH_SECONDS_PER_FILE`` seconds
+      less ``PUBLISH_CUSHION_CREDIT_MINUTES`` (floored at 0), so the
+      post-Python publish step still fits before the job limit.
+
+    *publish_files* is the number of workbooks the publish step will
+    process. A non-positive or unusable count is treated as 0. Below
+    the credit threshold the publish term is 0 and the deadline is the
+    hash-only deadline. Disabled (``None``) unless the time budget is
+    set, the run is in GitHub Actions, and the reserve rate is ``> 0``.
+    """
+    if not (time_budget_minutes and github_actions_mode):
+        return None
+    if files_per_minute <= 0:
+        return None
+    queued = _nonneg_count(queued_files)
+    publish = _nonneg_count(publish_files)
+    hash_min = queued * HASH_SAVE_SECONDS_PER_FILE / 60.0
+    publish_min = max(
+        0.0,
+        publish * PUBLISH_SECONDS_PER_FILE / 60.0
+        - PUBLISH_CUSHION_CREDIT_MINUTES,
+    )
+    return session_start + datetime.timedelta(
+        minutes=time_budget_minutes - hash_min - publish_min,
+    )
+
+
+def upload_deadline_passed(
+    now: datetime.datetime, deadline: datetime.datetime | None,
+) -> bool:
+    """True when *deadline* is set and *now* is at or past it."""
+    return deadline is not None and now >= deadline

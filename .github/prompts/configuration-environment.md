@@ -34,6 +34,23 @@ re-exported by the `generate_weekly_pdfs.py` facade). Env var NAMES only — nev
 - **Time-budget family (GitHub Actions only):** `TIME_BUDGET_MINUTES` — session graceful-stop budget,
   default `0` (disabled) locally; the weekly workflow sets `165` and must stay strictly below the job's
   `timeout-minutes` (`180`). Schedule and timeout history: `docs/ai/architecture.md` § Runtime.
+  The budget covers generation + uploads + the post-upload hash flush (2026-12-21):
+  `UPLOAD_RESERVE_FILES_PER_MINUTE` (default `50`) is the combined planning rate for all per-file work
+  after generation (upload + hash save + the workflow's "Publish artifacts to Supabase" step), not the
+  raw upload speed; one 2026-12-21 run measured ~1.0 s per file (~60/min). `UPLOAD_RESERVE_BASE_MINUTES`
+  (default `3`) is fixed slack on top. The group loop stops at `elapsed + base + files / rate >= budget`, files = files generated this run
+  (or upload legs, whichever is larger);
+  no upload starts after the upload deadline = the time budget minus a hash-save allowance for the
+  queued files (0.25 s per file, `pipeline.upload.HASH_SAVE_SECONDS_PER_FILE`) and minus a publish allowance
+  for the "Publish artifacts to Supabase" step (`max(0, publish files × 0.5 s − 8 min)`,
+  `PUBLISH_SECONDS_PER_FILE` / `PUBLISH_CUSHION_CREDIT_MINUTES`; publish files counted like the reserve
+  files; 0 below 960; the credit is coupled to the 180/165 gap; planning figure from one run, the Python
+  tail and the publish step itself are not bounded) (it is `deferred`: nothing touched, hash
+  not advanced; picked up next run only if its data changed or its attachment is missing, so re-run a
+  forced regeneration for deferred and unreached groups). `UPLOAD_RESERVE_FILES_PER_MINUTE=0` disables
+  both (legacy). Invalid / negative values fall back to the default with a warning. In production both
+  are set through repository variables of the same names, which the weekly workflow passes through
+  (unset = code default).
 - Debug flags: `QUIET_LOGGING`, `PER_CELL_DEBUG_ENABLED`, `FILTER_DIAGNOSTICS`, `FOREMAN_DIAGNOSTICS`,
   `LOG_UNKNOWN_COLUMNS`, `DEBUG_SAMPLE_ROWS`
 - Sentry Logs gate: `SENTRY_ENABLE_LOGS` (default `false`). Keep off by default because INFO-path logs

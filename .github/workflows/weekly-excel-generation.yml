@@ -555,6 +555,13 @@ jobs:
           # artifact/cache save + summary steps so end-to-end stays under 3h.
           # Must stay strictly below timeout-minutes by the post-job margin.
           TIME_BUDGET_MINUTES: '165'
+          # Upload reserve tuning for the budget above (2026-12-21). Unset
+          # repository variables arrive blank and keep the code defaults
+          # (50 files/min, 3 min). Rollback without a code change: set
+          # repository variable UPLOAD_RESERVE_FILES_PER_MINUTE to 0, which
+          # turns off both the reserve and the upload deadline.
+          UPLOAD_RESERVE_FILES_PER_MINUTE: ${{ vars.UPLOAD_RESERVE_FILES_PER_MINUTE }}
+          UPLOAD_RESERVE_BASE_MINUTES: ${{ vars.UPLOAD_RESERVE_BASE_MINUTES }}
         run: python generate_weekly_pdfs.py
       
       - name: Create Sentry release (optional)

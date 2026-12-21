@@ -145,6 +145,8 @@ from pipeline.config import (  # noqa: E402
     TEST_MODE,
     TIME_BUDGET_MINUTES,
     UNMAPPED_COLUMN_SAMPLE_LIMIT,
+    UPLOAD_RESERVE_BASE_MINUTES,
+    UPLOAD_RESERVE_FILES_PER_MINUTE,
     VAC_CREW_CLAIM_ATTRIBUTION_ENABLED,
     VAC_CREW_FOLDER_IDS,
     VAC_CREW_LEGACY_CLEANUP_ENABLED,
@@ -5030,6 +5032,48 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             # Graceful time budget: stop before Actions hard-kills the job
             if TIME_BUDGET_MINUTES and GITHUB_ACTIONS_MODE:
                 elapsed_min = (datetime.datetime.now() - session_start).total_seconds() / 60.0
+                # Upload reserve (2026-12-21): the budget also covers the
+                # parallel upload phase + hash flush (and the workflow's
+                # artifact publish of every generated workbook), so stop
+                # while there is still time for the files produced so
+                # far: max(workbooks generated, upload legs). A zero
+                # reserve (no files / rate 0) leaves only the legacy
+                # check below.
+                _reserve_files = _upload.reserve_file_count(
+                    _groups_generated, len(_upload_tasks),
+                )
+                _reserve_min = _upload.upload_reserve_minutes(
+                    _reserve_files, UPLOAD_RESERVE_FILES_PER_MINUTE,
+                    UPLOAD_RESERVE_BASE_MINUTES,
+                )
+                if _upload.generation_budget_stop_reason(
+                    elapsed_min, TIME_BUDGET_MINUTES, _reserve_min,
+                ) == 'reserve':
+                    remaining = len(groups) - group_idx + 1
+                    logging.warning(
+                        f"⏰ Time budget exhausted (upload reserve: "
+                        f"{elapsed_min:.1f}min elapsed + "
+                        f"{_reserve_min:.1f}min reserved for "
+                        f"{_reserve_files} file(s) to publish >= "
+                        f"{TIME_BUDGET_MINUTES}min). Stopping with "
+                        f"{remaining} group(s) remaining (hash history "
+                        f"preserved; picked up next run if their data "
+                        f"changed or their attachment is missing)."
+                    )
+                    _time_budget_exceeded = True
+                    sentry_add_breadcrumb(
+                        "time_budget",
+                        f"Upload reserve reached after "
+                        f"{elapsed_min:.1f}min",
+                        level="warning",
+                        data={
+                            "groups_remaining": remaining,
+                            "groups_processed": group_idx - 1,
+                            "reserve_min": round(_reserve_min, 1),
+                            "reserve_files": _reserve_files,
+                        },
+                    )
+                    break
                 if elapsed_min >= TIME_BUDGET_MINUTES:
                     remaining = len(groups) - group_idx + 1
                     logging.warning(f"⏰ Time budget exhausted ({elapsed_min:.1f}min >= {TIME_BUDGET_MINUTES}min). "
@@ -5948,8 +5992,21 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                     (datetime.datetime.now() - session_start).total_seconds()
                     / 60.0
                 )
+                # Net of the upload reserve for the files produced so
+                # far (2026-12-21; same count as the group loop): this
+                # phase runs BEFORE the upload phase, so it must not
+                # spend minutes the generation loop held back for them.
+                # 0.0 when disabled / empty.
+                _shadow_reserve_files = _upload.reserve_file_count(
+                    _groups_generated, len(_upload_tasks),
+                )
+                _shadow_reserve_min = _upload.upload_reserve_minutes(
+                    _shadow_reserve_files, UPLOAD_RESERVE_FILES_PER_MINUTE,
+                    UPLOAD_RESERVE_BASE_MINUTES,
+                )
                 _shadow_remaining_min = (
                     TIME_BUDGET_MINUTES - _shadow_elapsed_min
+                    - _shadow_reserve_min
                 )
                 _shadow_required_min = (
                     RUN_MEMORY_SHADOW_MAX_MINUTES
@@ -5969,6 +6026,13 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         f"budget + "
                         f"{RUN_MEMORY_SHADOW_GENERATION_HEADROOM_MIN}min "
                         "generation headroom)."
+                        + (
+                            f" Remaining is net of a "
+                            f"{_shadow_reserve_min:.1f}min upload reserve "
+                            f"for {_shadow_reserve_files} file(s) to "
+                            f"publish."
+                            if _shadow_reserve_min else ""
+                        )
                     )
                     sentry_add_breadcrumb(
                         "pipeline_memory",
@@ -6112,6 +6176,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         time_budget_minutes=TIME_BUDGET_MINUTES,
                         github_actions_mode=GITHUB_ACTIONS_MODE,
                         parallel_workers=PARALLEL_WORKERS,
+                        reserve_minutes=_shadow_reserve_min,
                     )
                     _parity_verdict = _parity.combine_verdicts(
                         _shadow_group_result["verdict"],
@@ -6263,6 +6328,25 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             logging.info(f"\n{'='*60}")
             logging.info(f"📤 PARALLEL UPLOAD PHASE: {len(_upload_tasks)} files with {PARALLEL_WORKERS} workers")
             logging.info(f"{'='*60}")
+            # Upload deadline (2026-12-21): no upload may START after
+            # the time budget minus two allowances: a hash-save
+            # allowance for the queued files
+            # (_upload.HASH_SAVE_SECONDS_PER_FILE each), so the hash
+            # flush below still fits, and a publish allowance for the
+            # workbooks the post-Python "Publish artifacts to Supabase"
+            # step will process (_upload.PUBLISH_SECONDS_PER_FILE each,
+            # beyond _upload.PUBLISH_CUSHION_CREDIT_MINUTES of the
+            # 180/165 job cushion). Publish counts workbooks generated
+            # (or upload legs, whichever is larger) -- the same count
+            # as the two reserve sites. None (never consulted) unless
+            # the budget is set, in GitHub Actions, and
+            # UPLOAD_RESERVE_FILES_PER_MINUTE > 0 -- legacy otherwise.
+            _upload_deadline = _upload.upload_deadline(
+                session_start, TIME_BUDGET_MINUTES, GITHUB_ACTIONS_MODE,
+                UPLOAD_RESERVE_FILES_PER_MINUTE, len(_upload_tasks),
+                _upload.reserve_file_count(
+                    _groups_generated, len(_upload_tasks)),
+            )
 
             def _upload_one(task):
                 """Delete old attachment + upload new one for a single group.
@@ -6362,6 +6446,24 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                 # network drop, bounded backoff). On persistent failure, fail
                 # loud — error log + Sentry breadcrumb — and report 'error',
                 # exactly as the previous inline retry loop did.
+                # Upload deadline (2026-12-21): checked ONCE, before any
+                # Smartsheet call (including the old-attachment delete)
+                # and outside the retry wrapper. 'deferred' touches
+                # nothing (old attachment kept) and does not advance the
+                # hash (not 'uploaded'/'skipped'); no 'withheld:'
+                # sentinel (not 'error'). The group is picked up next run
+                # only if its data changed or its attachment is missing;
+                # on a forced run (FORCE_GENERATION / REGEN_WEEKS /
+                # RESET_WR_LIST) with unchanged data the next unforced
+                # run skips it, exactly like a group the generation-loop
+                # budget stop never reached -- re-run the forced
+                # regeneration for those groups.
+                if _upload_deadline is not None and (
+                    _upload.upload_deadline_passed(
+                        datetime.datetime.now(), _upload_deadline,
+                    )
+                ):
+                    return 'deferred'
                 try:
                     return smartsheet_call_with_retry(
                         _do_upload_attempt,
@@ -6394,6 +6496,35 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
 
             _upload_elapsed = (datetime.datetime.now() - _upload_start).total_seconds()
             logging.info(f"⚡ Upload phase complete: {_groups_uploaded} uploaded, {_upload_errors} errors in {_upload_elapsed:.1f}s (parallel w/{PARALLEL_WORKERS} workers)")
+            # Upload deadline (2026-12-21): 'deferred' is neither an
+            # upload nor an error. ONE counts-only summary (no file /
+            # WR / foreman names -- logs can carry PII). The flag holds
+            # the downstream stale-attachment / correction cleanup
+            # exactly as a generation-loop budget stop does.
+            _uploads_deferred = sum(
+                1 for r in upload_results if r == 'deferred'
+            )
+            if _uploads_deferred:
+                logging.warning(
+                    f"⏰ Upload deadline reached (time budget minus "
+                    f"hash-save and publish allowances): "
+                    f"{_uploads_deferred} upload(s) "
+                    f"deferred, not started (old attachments kept, "
+                    f"hashes not advanced). Picked up next run only if "
+                    f"data changed or the attachment is missing; re-run "
+                    f"a forced regeneration for deferred groups."
+                )
+                _time_budget_exceeded = True
+                sentry_add_breadcrumb(
+                    "time_budget",
+                    f"Upload deadline reached, {_uploads_deferred} "
+                    f"upload(s) deferred",
+                    level="warning",
+                    data={
+                        "uploads_deferred": _uploads_deferred,
+                        "uploads_total": len(_upload_tasks),
+                    },
+                )
 
             # Sub-project E crash-consistency flush (2026-07-06): persist
             # the durable group hash ONLY for groups whose attachment
@@ -6408,6 +6539,13 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             #                    mid-run crash)
             #   'error'       -> upload failed: withhold the hash so the
             #                    next run regenerates and re-uploads
+            #   'deferred'    -> upload deadline passed before it started
+            #                    (2026-12-21): nothing touched, hash not
+            #                    advanced, NO 'withheld:' sentinel -- so
+            #                    the next run picks it up only if its
+            #                    data changed or its attachment is
+            #                    missing (a forced regeneration must be
+            #                    re-run, as for budget-unreached groups)
             # A reduced_sub fan-out group produces TWO tasks; the hash
             # advances only when EVERY leg succeeded. Withholding on
             # failure fails safe: worst case is one extra regenerate +

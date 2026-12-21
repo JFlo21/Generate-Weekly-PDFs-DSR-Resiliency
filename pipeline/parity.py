@@ -254,6 +254,7 @@ def run_shadow_delta_reads(
     time_budget_minutes: int,
     github_actions_mode: bool,
     parallel_workers: int,
+    reserve_minutes: float = 0.0,
 ) -> dict[str, Any]:
     """D-08: issue the real per-sheet D-01 delta probes (using the
     watermarks already read this run) under a sub-budget, and assert
@@ -271,6 +272,9 @@ def run_shadow_delta_reads(
       - pre-flight elapsed -> remaining -> required guard (``max_minutes``
         + ``generation_headroom_min``) skips the ENTIRE block -- zero
         probe calls issued -- when insufficient session budget remains.
+        ``reserve_minutes`` (default ``0.0``) is subtracted from the
+        remaining budget so the minutes held back for the queued uploads
+        are never spent here.
       - a per-call timeout (``rpc_timeout_sec``) bounds one stuck probe;
         that sheet is marked ABANDONED ("not compared"), never "compared
         and clean".
@@ -323,7 +327,11 @@ def run_shadow_delta_reads(
             elapsed_min = (
                 datetime.datetime.now() - session_start
             ).total_seconds() / 60.0
-            remaining_min = time_budget_minutes - elapsed_min
+            # Net of the caller's upload reserve (2026-12-21): this
+            # phase runs before the upload phase. 0.0 = legacy.
+            remaining_min = (
+                time_budget_minutes - elapsed_min - reserve_minutes
+            )
             required_min = max_minutes + generation_headroom_min
             if remaining_min <= required_min:
                 return _skipped_read_result(
