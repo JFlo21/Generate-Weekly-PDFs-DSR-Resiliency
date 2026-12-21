@@ -97,10 +97,11 @@ Three bugs were identified and fixed that caused `RESET_HASH_HISTORY=true` to be
 - Changes to these fields didn't trigger regeneration
 - Fix: Added all 6 fields to the extended mode `row_str`
 
-### Bug 3: hash_history.json Not Persisted in GH Actions
-- `hash_history.json` is gitignored and was not cached between workflow runs
+### Bug 3: hash_history.json Not Persisted in GH Actions (superseded)
+- At the time, hashes lived in a local `hash_history.json` that was gitignored and not cached between workflow runs
 - Each run started with a fresh empty history → history-based skip never triggered
-- Fix: Added `actions/cache@v4` step keyed on `hash-history-{branch}` in the workflow YAML
+- Original fix: an `actions/cache@v4` step keyed on `hash-history-{branch}` in the workflow YAML
+- Superseded (Phase 11 Plan 08, INC-05): `hash_history.json` and that cache step are retired. The skip gate is now `content_hash` in Supabase `pipeline_memory.group_state`, so there is no local history file to cache, restore, or inspect
 
 ### Why RESET_HASH_HISTORY Previously "Worked"
 `RESET_HASH_HISTORY=true` calls `purge_existing_hashed_outputs()`, which deletes the existing `WR_*.xlsx` attachments (every WR, or only `RESET_WR_LIST`), so there are no old attachments to match against → those files regenerate fresh. This masked the real bugs above. The remote purge is skipped under `TEST_MODE` / `SKIP_UPLOAD` and for WRs held by the Foreman Notes checks.
