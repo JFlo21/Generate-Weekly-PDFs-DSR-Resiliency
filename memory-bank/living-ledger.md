@@ -10106,3 +10106,9 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   change regenerates both (`npm install`, then `pnpm install --lockfile-only`) and confirms no
   existing package version moved; a stale lockfile fails a frozen install at deploy time.
 - Not done here: wiring `npm run lint` into CI is a separate, explicit decision.
+- Node floor: ESLint 10 declares Node `^20.19.0 || ^22.13.0 || >=24`, and the cache packages
+  it pulls in (`hashery`, `hookified`) declare `>=22.18`. Node 18 was already excluded on
+  `master` by Vitest 4 and React Router 7. `portal-v2/README.md` now states Node.js 22.18+.
+  Observed on Node 20.19.0: lint exits 0; 6 tests in `useDownloadArtifact.test.ts` fail
+  (`HTMLDocument is not defined`). No `engines.node` was added: Vercel treats that field as
+  an override of the project's Node setting (24.x), so declaring it is an owner decision.
