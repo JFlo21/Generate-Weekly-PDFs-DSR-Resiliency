@@ -10197,6 +10197,12 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   page_size)` pages. Fail closed when page versions differ or an unfiltered read does not add
   up to `total_row_count`: `get_sheet_paged` re-reads up to 3 times, then raises, so the
   caller sees a failed read and never a short row set.
+- RULE - a failed paged read of an over-limit sheet aborts the run (Greptile P1, PR #463).
+  `get_all_source_rows` raises after the pool drains, before the caller reaches purge or
+  generation. The legacy per-sheet handler would otherwise drop the sheet and let a Work
+  Request shared with other sheets regenerate without its billing rows; before the paged
+  fallback such a sheet stopped the run in discovery, and that outcome is kept. Other
+  per-sheet fetch failures keep the legacy drop-and-continue contract (pre-existing).
 - RULE - cells are rows x columns, empty cells included. Adding template columns to a large
   sheet can push it over the cap without a single new row. Discovery now warns at 90%
   (`🧱 Sheet near cell limit`). On 2026-12-21 three source sheets were at 97% or more.

@@ -21,7 +21,9 @@ about 57 seconds in, and each run still showed green because the failed session 
 regenerated for more than four days and six manual reset runs changed nothing. How it affects operators: a run that
 cannot complete now shows red and GitHub notifies as for any failed workflow; later workflow steps still run
 (`always()`). A missing `SMARTSHEET_API_TOKEN` outside `TEST_MODE` is one of those failures and also exits 1
-now. An over-limit sheet no longer stops the run but must still be brought under the cap. No new env flag.
+now. An over-limit sheet no longer stops the run but must still be brought under the cap. If its paged read fails
+(pages disagree three times, or the API errors), the run stops red before any purge, generation or upload
+rather than continuing without that sheet's rows. No new env flag.
 The delta-read path (`RUN_MEMORY_INCREMENTAL_ENABLED`, off in production) is unchanged: it escalates to the
 full read, which has the fallback. Hashes, grouping, filenames and uploads are unchanged. Runbook:
 operations.md § "Interpreting a failed run" and § "Source sheet at Smartsheet's cell limit". Ledger

@@ -58,9 +58,12 @@ Actions).
    Fix the sheet and re-run. No reset is needed, because nothing was
    written.
 
-A run that finishes in under two minutes did not generate reports,
-whatever colour it shows. Before PR #463 a failed session still exited
-0, so such runs showed green.
+During the December 2026 incident the failed runs stopped after about
+57 seconds. Before PR #463 a failed session still exited 0, so those
+runs showed green. Duration alone does not tell you whether reports
+were generated: check `files_generated` in `run_summary.json` (a
+session that failed writes no summary) or inspect the generated
+artifacts.
 
 ## Source sheet at Smartsheet's cell limit
 
@@ -77,6 +80,11 @@ included). Past the cap it refuses ordinary reads with API error 5732.
   read the sheet in pages and billing output is complete. Sentry gets
   one warning tagged `error_location=sheet_over_cell_limit` with the
   sheet ID. Bring the sheet back under the cap.
+- `Over-cell-limit source sheet(s) could not be read in pages` (session
+  failure, red run): the paged read failed or its pages disagreed three
+  times, usually because the sheet was edited during the read. The run
+  stopped before any purge, generation or upload, so nothing was
+  written. Re-run; if it repeats, bring the sheet under the cap.
 - Never delete a column the pipeline maps (the Job # columns, the
   helper columns) or one that another column's formula uses. An empty,
   unreferenced column is the safe one to remove.

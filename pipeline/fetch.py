@@ -486,6 +486,10 @@ def get_all_source_rows(client, source_sheets):
     # cleanly (auth or not, whole-sheet or mid-sheet). Same GIL-atomic
     # list.append sharing as auth_error_sheet_ids above.
     failed_sheet_ids = []
+    # Greptile P1 (PR #463): over-cell-limit sheets whose PAGED read
+    # failed. Unlike an ordinary failed sheet these abort the whole
+    # call after the pool drains (see the raise below).
+    over_limit_failed_sheet_ids = []
     with _LAST_FULL_READ_FAILED_LOCK:
         _LAST_FULL_READ_FAILED_SHEET_IDS.clear()
     global_row_counter = 0
@@ -605,8 +609,9 @@ def get_all_source_rows(client, source_sheets):
                         # cell limit refuses every unpaged read (API
                         # 5732) but serves the same rows page by page.
                         # get_sheet_paged fails closed if the pages
-                        # disagree, so the per-sheet handler below
-                        # still sees a failed read, never a short one.
+                        # disagree, so a failed read is never a short
+                        # one, and a failed paged read aborts the run
+                        # (over_limit_failed_sheet_ids, raised below).
                         if not is_cell_limit_error(_limit_exc):
                             raise
                         logging.warning(
@@ -615,12 +620,17 @@ def get_all_source_rows(client, source_sheets):
                             "pages. Archive rows or delete unused columns "
                             "on the sheet."
                         )
-                        sheet = get_sheet_paged(
-                            client,
-                            source['id'],
-                            column_ids=column_ids_param,
-                            label=f"fetch sheet {source['name']}",
-                        )
+                        try:
+                            sheet = get_sheet_paged(
+                                client,
+                                source['id'],
+                                column_ids=column_ids_param,
+                                label=f"fetch sheet {source['name']}",
+                            )
+                        except Exception:
+                            over_limit_failed_sheet_ids.append(
+                                source['id'])
+                            raise
                         sentry_capture_sheet_over_cell_limit(
                             source['id'], "fetch")
                         api_span.set_data("paged_over_cell_limit", True)
@@ -1412,6 +1422,22 @@ def get_all_source_rows(client, source_sheets):
             f"⚠️ {len(set(failed_sheet_ids))} source sheet(s) did not read "
             "cleanly this call (partial or failed) -- excluded from any "
             "deletion reconciliation this run."
+        )
+    # Greptile P1 (PR #463): before the paged fallback an over-limit
+    # sheet stopped the run in discovery. Dropping it here instead
+    # would let a Work Request shared with other sheets be regenerated
+    # (or purged) without that sheet's billing rows, so a failed paged
+    # read stops the run before the caller reaches purge / generation.
+    if over_limit_failed_sheet_ids:
+        _over_limit_ids = ", ".join(
+            str(sid) for sid in sorted(
+                set(over_limit_failed_sheet_ids), key=str))
+        raise RuntimeError(
+            "Over-cell-limit source sheet(s) could not be read in pages "
+            f"(sheet ID {_over_limit_ids}); aborting instead of "
+            "continuing with incomplete billing input. Re-run, or bring "
+            "the sheet under Smartsheet's cell limit (archive rows or "
+            "delete unused columns)."
         )
     _fetch_elapsed = (datetime.datetime.now() - _fetch_start).total_seconds()
     logging.info(f"⚡ Data fetch complete: {len(merged_rows)} valid rows in {_fetch_elapsed:.1f}s (parallel w/{PARALLEL_WORKERS} workers)")

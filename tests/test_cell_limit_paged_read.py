@@ -433,25 +433,69 @@ class FetchOverCellLimitTests(unittest.TestCase):
             "over Smartsheet's cell limit" in line
             and "Over Limit Sheet" in line for line in logs.output))
 
-    def test_inconsistent_pages_mark_the_sheet_as_a_failed_read(self):
-        # Fail-closed: a paged read that cannot be trusted is a failed
-        # read of that sheet, never a short row set.
+    def _never_consistent_client(self, healthy=None):
+        # The over-limit sheet's pages never agree on a version; an
+        # optional second sheet reads cleanly without paging.
         versions = iter(range(100))
         client = mock.MagicMock()
 
-        def _get_sheet(_sheet_id, **kwargs):
+        def _get_sheet(sheet_id, **kwargs):
+            if healthy is not None and sheet_id == healthy["id"]:
+                return self._mock_page([901, 902], total=2)
             if "page" not in kwargs:
                 raise _api_error(5732)
             return self._mock_page(
                 [1, 2], total=4000, version=next(versions))
 
         client.Sheets.get_sheet.side_effect = _get_sheet
+        return client
 
-        with self.assertLogs(level="WARNING"):
+    def test_failed_paged_read_aborts_the_fetch(self):
+        # Fail-closed: a paged read that cannot be trusted stops the
+        # run before purge or generation, as discovery did before the
+        # paged fallback existed. It is never a short row set.
+        client = self._never_consistent_client()
+
+        with self.assertLogs(level="WARNING"), \
+                self.assertRaises(RuntimeError) as raised:
             fetch.get_all_source_rows(client, [self.SOURCE])
 
+        self.assertIn("4242", str(raised.exception))
+        self.assertIn("incomplete billing input", str(raised.exception))
         self.assertEqual(
             fetch.get_last_full_read_failed_sheet_ids(), {4242})
+
+    def test_failed_paged_read_aborts_even_when_other_sheets_read(self):
+        # The other sheets' rows must not let the run carry on: a WR
+        # shared with the over-limit sheet would be regenerated
+        # without that sheet's billing rows.
+        healthy = {
+            "id": 5151, "name": "Healthy Sheet",
+            "column_mapping": {"Work Request #": 1},
+        }
+        client = self._never_consistent_client(healthy=healthy)
+
+        with self.assertLogs(level="WARNING"), \
+                self.assertRaises(RuntimeError) as raised:
+            fetch.get_all_source_rows(client, [healthy, self.SOURCE])
+
+        self.assertIn("4242", str(raised.exception))
+        self.assertNotIn("5151", str(raised.exception))
+        self.assertEqual(
+            fetch.get_last_full_read_failed_sheet_ids(), {4242})
+
+    def test_paged_read_api_failure_aborts_the_fetch(self):
+        # Any failure of the paged read counts, not only disagreeing
+        # pages: here the paged read itself errors.
+        client = mock.MagicMock()
+        client.Sheets.get_sheet.side_effect = _api_error(5732)
+
+        with mock.patch.object(
+                fetch, "get_sheet_paged",
+                side_effect=_api_error(1006)), \
+                self.assertLogs(level="WARNING"), \
+                self.assertRaises(RuntimeError):
+            fetch.get_all_source_rows(client, [self.SOURCE])
 
     def test_other_api_errors_never_trigger_a_paged_read(self):
         client = mock.MagicMock()
