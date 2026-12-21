@@ -10235,9 +10235,17 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   no change-detection state.
 - RULE - `TIME_BUDGET_MINUTES` covers generation + the upload phase + the post-upload hash flush.
   In GitHub Actions the group loop stops once `elapsed + reserve >= TIME_BUDGET_MINUTES`, with
-  `reserve = UPLOAD_RESERVE_BASE_MINUTES + queued_uploads / UPLOAD_RESERVE_FILES_PER_MINUTE` (0 while
-  nothing is queued). The log line is `⏰ Time budget exhausted (upload reserve: ...)` with counts only.
-- RULE - no upload STARTS after session start + `TIME_BUDGET_MINUTES`. `_upload_one` checks once,
+  `reserve = UPLOAD_RESERVE_BASE_MINUTES + files / UPLOAD_RESERVE_FILES_PER_MINUTE` (0 with no files),
+  files = `max(_groups_generated, len(_upload_tasks))` (`upload.reserve_file_count`, shared by the
+  group loop and the shadow-parity guard): files generated this run or upload legs, whichever is
+  larger. A workbook can be generated with NO upload task when the no-target-row gate fails open,
+  yet the workflow's artifact publish still processes it; `reduced_sub` queues two legs per
+  workbook. The deadline's hash-save allowance counts upload legs only. The log line is
+  `⏰ Time budget exhausted (upload reserve: ... N file(s) to publish ...)` with counts only.
+- RULE - no upload STARTS after the upload deadline = session start + `TIME_BUDGET_MINUTES` minus a
+  hash-save allowance of queued files x `pipeline.upload.HASH_SAVE_SECONDS_PER_FILE` (0.25 s, a
+  constant, deliberately above the ~0.14 s per group measured on 2026-12-21; the base reserve is NOT
+  subtracted, so with few files queued the deadline stays at the budget). `_upload_one` checks once,
   before any Smartsheet call, and returns `'deferred'`: nothing touched (old attachment kept),
   hash and `group_state` not advanced, NO `withheld:` sentinel (that stays `'error'`-only),
   carried as regeneration debt, not counted as uploaded or as an error. One counts-only WARNING
@@ -10261,8 +10269,10 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   (~60/min), so 50 sits deliberately below. Raise it if the publish step gets faster.
   `UPLOAD_RESERVE_BASE_MINUTES` (default `3`) is fixed slack on top of the per-file rate; the fixed
   tail after the flush (sheet cleanup, ledger finish, small post-steps, ~6-7 min) fits in the
-  15-minute runner cushion, and when the upload deadline fires the hash flush and post-steps run
-  inside that cushion. Bad / negative values fall back to the default with a warning. `UPLOAD_RESERVE_FILES_PER_MINUTE=0` is the single rollback switch: no
+  15-minute runner cushion. Residual bound: uploads already in flight at the deadline still finish
+  (at most `PARALLEL_WORKERS`, each bounded by `smartsheet_call_with_retry`'s 90 s backoff ceiling
+  plus call time; a hung socket is not bounded, the client has no HTTP timeout - pre-existing); that
+  tail plus any hash-flush overrun lands in the 15-minute cushion. Bad / negative values fall back to the default with a warning. `UPLOAD_RESERVE_FILES_PER_MINUTE=0` is the single rollback switch: no
   reserve, no deadline, exact legacy behaviour. The weekly workflow passes both flags from repository
   variables of the same names (`${{ vars.NAME }}`, no `||` so a value of `0` is never swallowed; unset
   arrives blank and keeps the code default), so rollback is a repository-variable change, not a code

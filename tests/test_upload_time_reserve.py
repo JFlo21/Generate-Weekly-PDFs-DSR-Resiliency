@@ -10,8 +10,9 @@ Two additive changes are pinned here:
 1. Upload reserve -- the generation loop stops once
    ``elapsed + reserve >= TIME_BUDGET_MINUTES`` where
    ``reserve = UPLOAD_RESERVE_BASE_MINUTES
-   + queued / UPLOAD_RESERVE_FILES_PER_MINUTE`` (0 when nothing is
-   queued or the rate is <= 0).
+   + files / UPLOAD_RESERVE_FILES_PER_MINUTE`` with files =
+   max(workbooks generated, upload legs) (0 when there are no files
+   or the rate is <= 0).
 2. Upload deadline -- no upload may START after
    ``session_start + TIME_BUDGET_MINUTES``; such a task returns
    ``'deferred'`` without any Smartsheet call. A deferred group's hash is
@@ -85,6 +86,18 @@ class UploadReserveMinutesTests(unittest.TestCase):
             upload_mod.upload_reserve_minutes(50, 50.0, -3.0), 1.0)
 
 
+class ReserveFileCountTests(unittest.TestCase):
+    def test_generated_without_upload_tasks_still_counts(self) -> None:
+        self.assertEqual(upload_mod.reserve_file_count(3, 0), 3)
+
+    def test_reduced_sub_legs_exceed_workbooks(self) -> None:
+        self.assertEqual(upload_mod.reserve_file_count(2, 4), 4)
+
+    def test_nothing_and_negatives_are_zero(self) -> None:
+        self.assertEqual(upload_mod.reserve_file_count(0, 0), 0)
+        self.assertEqual(upload_mod.reserve_file_count(-1, -2), 0)
+
+
 class GenerationBudgetStopReasonTests(unittest.TestCase):
     def test_continue_with_room(self) -> None:
         self.assertIsNone(
@@ -117,20 +130,47 @@ class UploadDeadlineTests(unittest.TestCase):
 
     def test_disabled_without_budget(self) -> None:
         self.assertIsNone(
-            upload_mod.upload_deadline(self.START, 0, True, 50.0))
+            upload_mod.upload_deadline(self.START, 0, True, 50.0, 10))
 
     def test_disabled_outside_actions(self) -> None:
         self.assertIsNone(
-            upload_mod.upload_deadline(self.START, 165, False, 50.0))
+            upload_mod.upload_deadline(self.START, 165, False, 50.0, 10))
 
     def test_disabled_with_rate_zero(self) -> None:
         self.assertIsNone(
-            upload_mod.upload_deadline(self.START, 165, True, 0.0))
+            upload_mod.upload_deadline(self.START, 165, True, 0.0, 10))
 
-    def test_deadline_is_session_start_plus_budget(self) -> None:
+    def test_zero_queued_is_exactly_the_budget(self) -> None:
         self.assertEqual(
-            upload_mod.upload_deadline(self.START, 165, True, 50.0),
+            upload_mod.upload_deadline(self.START, 165, True, 50.0, 0),
             self.START + datetime.timedelta(minutes=165))
+
+    def test_queued_files_take_a_hash_save_allowance(self) -> None:
+        self.assertEqual(upload_mod.HASH_SAVE_SECONDS_PER_FILE, 0.25)
+        # 2,400 files x 0.25 s = 600 s = 10 minutes earlier.
+        self.assertEqual(
+            upload_mod.upload_deadline(self.START, 165, True, 50.0, 2400),
+            self.START + datetime.timedelta(minutes=155))
+        self.assertEqual(
+            upload_mod.upload_deadline(self.START, 165, True, 50.0, 3),
+            self.START + datetime.timedelta(minutes=165, seconds=-0.75))
+
+    def test_base_reserve_is_not_subtracted(self) -> None:
+        # One file: the deadline stays within a second of the budget.
+        deadline = upload_mod.upload_deadline(
+            self.START, 165, True, 50.0, 1)
+        assert deadline is not None
+        budget_end = self.START + datetime.timedelta(minutes=165)
+        self.assertLess(budget_end - deadline, datetime.timedelta(seconds=1))
+
+    def test_bad_queued_counts_mean_zero(self) -> None:
+        budget_end = self.START + datetime.timedelta(minutes=165)
+        for bad in (-5, None, "many", float("nan"), float("inf")):
+            with self.subTest(bad=bad):
+                self.assertEqual(
+                    upload_mod.upload_deadline(
+                        self.START, 165, True, 50.0, bad),  # type: ignore
+                    budget_end)
 
     def test_passed(self) -> None:
         deadline = self.START + datetime.timedelta(minutes=165)
@@ -393,10 +433,22 @@ class GenerationReserveStopTests(_MainDriver):
         stop = [m for m in seen["logs"] if "Time budget exhausted" in m]
         self.assertEqual(len(stop), 1)
         self.assertIn("upload reserve", stop[0])
-        self.assertIn("1 queued", stop[0])
+        self.assertIn("1 file(s) to publish", stop[0])
         # The one generated group is still uploaded (deadline not hit).
         self.assertEqual(self._attach_calls(), 1)
         self.assertEqual(len(self._hash_upserts()), 1)
+
+    def test_generated_files_without_upload_tasks_count(self) -> None:
+        # No-target-row gate failing open: workbooks are generated but
+        # no upload task is queued. The workflow still publishes them,
+        # so the reserve must count them and stop the loop.
+        seen = self._drive(rate=50.0, base=165.0, legs=0)
+        self.assertEqual(len(seen["excel"]), 1)
+        stop = [m for m in seen["logs"] if "Time budget exhausted" in m]
+        self.assertEqual(len(stop), 1)
+        self.assertIn("upload reserve", stop[0])
+        self.assertIn("1 file(s) to publish", stop[0])
+        self.assertEqual(self._attach_calls(), 0)
 
     def test_rate_zero_is_legacy_no_reserve_stop(self) -> None:
         seen = self._drive(rate=0.0, base=165.0)
@@ -407,6 +459,38 @@ class GenerationReserveStopTests(_MainDriver):
 
 
 class UploadDeadlineBehaviourTests(_MainDriver):
+    def test_main_deadline_takes_hash_save_allowance(self) -> None:
+        from pipeline import orchestrate as orch
+
+        real_deadline = upload_mod.upload_deadline
+        calls: list[tuple] = []
+        handed: list[Any] = []
+
+        def deadline(*a: Any) -> Any:
+            out = real_deadline(*a)
+            calls.append((a, out))
+            return out
+
+        def passed(now: Any, dl: Any) -> bool:
+            handed.append(dl)
+            return False
+
+        self._drive(rate=50.0, base=0.0, fakes_extra=(
+            (orch._upload, "upload_deadline", {"side_effect": deadline}),
+            (orch._upload, "upload_deadline_passed",
+             {"side_effect": passed}),
+        ))
+        self.assertEqual(len(calls), 1)
+        (start, budget, gha, rate, queued), out = calls[0]
+        self.assertEqual((budget, gha, rate, queued), (165, True, 50.0, 2))
+        self.assertEqual(
+            start + datetime.timedelta(minutes=165) - out,
+            datetime.timedelta(
+                seconds=2 * upload_mod.HASH_SAVE_SECONDS_PER_FILE))
+        # The predicate in _upload_one receives exactly that deadline.
+        self.assertEqual(handed, [out, out])
+        self.assertEqual(self._attach_calls(), 2)
+
     def test_past_deadline_defers_without_any_smartsheet_call(self) -> None:
         from pipeline import orchestrate as orch
 

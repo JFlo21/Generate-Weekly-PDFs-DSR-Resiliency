@@ -13,9 +13,9 @@ date: 2026-12-21T14:40:00+00:00
 ## What changed
 
 - `TIME_BUDGET_MINUTES` (165 in production) now covers **generation, the parallel upload phase and the post-upload hash flush**, not just generation.
-- The group loop stops early enough to leave an **upload reserve** for the files already queued: `UPLOAD_RESERVE_BASE_MINUTES` (default `3`, fixed slack) + queued files / `UPLOAD_RESERVE_FILES_PER_MINUTE` (default `50`). With nothing queued there is no reserve.
+- The group loop stops early enough to leave an **upload reserve** for the files produced so far: `UPLOAD_RESERVE_BASE_MINUTES` (default `3`, fixed slack) + files / `UPLOAD_RESERVE_FILES_PER_MINUTE` (default `50`), where files = the files generated this run or the upload legs, whichever is larger (a workbook with no upload task is still published by the workflow). With no files there is no reserve.
 - `UPLOAD_RESERVE_FILES_PER_MINUTE` is a **planning rate for all per-file work after generation**: the upload, the hash save and the workflow's "Publish artifacts to Supabase" step, which runs after Python inside the same 180-minute job. It is not the raw upload speed. On the 2026-12-21 scheduled run that work took about 1.0 s per file (~60 files/min); `50` is deliberately below that.
-- **No upload starts after session start + `TIME_BUDGET_MINUTES`.** A late upload is **deferred**: nothing is touched (the old attachment stays) and its hash is not advanced. Uploads already in progress finish. When this happens, the hash save and the workflow's post-steps run inside the 15-minute runner cushion.
+- **No upload starts after the upload deadline:** the time budget minus a hash-save allowance for the queued files (0.25 s per file), so the hash save after the uploads still fits in the budget. A late upload is **deferred**: nothing is touched (the old attachment stays) and its hash is not advanced. Uploads already in progress finish; that short tail, plus any overrun of the hash save, lands in the 15-minute runner cushion, as do the workflow's post-steps.
 - The shadow parity check, which runs between generation and the uploads, now counts the reserve as already spent, so it cannot use the minutes held back for uploads.
 
 ## Why
@@ -24,7 +24,7 @@ A manual full-reset run queued more than 3,600 uploads and was hard-killed at th
 
 ## How it affects you
 
-- **Run log:** when the reserve stops generation, the line reads `⏰ Time budget exhausted (upload reserve: …min elapsed + …min reserved for N queued upload(s) >= 165min)`. When uploads are deferred, one WARNING reads `⏰ Upload deadline reached (165min time budget): N upload(s) deferred, not started (old attachments kept, hashes not advanced). …`. Both carry counts only.
+- **Run log:** when the reserve stops generation, the line reads `⏰ Time budget exhausted (upload reserve: …min elapsed + …min reserved for N file(s) to publish >= 165min)`. When uploads are deferred, one WARNING reads `⏰ Upload deadline reached (time budget minus hash-save allowance): N upload(s) deferred, not started (old attachments kept, hashes not advanced). …`. Both carry counts only.
 - **Sentry:** a `time_budget` breadcrumb with the counts.
 - **Deferred and unreached groups:** the next run picks them up only if their data changed or their attachment is missing. After a forced run (`FORCE_GENERATION`, `REGEN_WEEKS`, `RESET_WR_LIST`) with unchanged data, the next unforced run skips them, so **re-run the forced regeneration** until the run log shows no time-budget stop or deferral.
 - **Full resets are multi-run jobs.** A `RESET_HASH_HISTORY=true` run uploads what fits and saves those hashes; the following scheduled runs regenerate the groups whose attachments the reset purge removed.

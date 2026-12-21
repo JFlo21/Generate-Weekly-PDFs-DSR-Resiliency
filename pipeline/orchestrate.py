@@ -5033,12 +5033,17 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             if TIME_BUDGET_MINUTES and GITHUB_ACTIONS_MODE:
                 elapsed_min = (datetime.datetime.now() - session_start).total_seconds() / 60.0
                 # Upload reserve (2026-12-21): the budget also covers the
-                # parallel upload phase + hash flush, so stop while there
-                # is still time to upload what is already queued. A zero
-                # reserve (nothing queued / rate 0) leaves only the
-                # legacy check below.
+                # parallel upload phase + hash flush (and the workflow's
+                # artifact publish of every generated workbook), so stop
+                # while there is still time for the files produced so
+                # far: max(workbooks generated, upload legs). A zero
+                # reserve (no files / rate 0) leaves only the legacy
+                # check below.
+                _reserve_files = _upload.reserve_file_count(
+                    _groups_generated, len(_upload_tasks),
+                )
                 _reserve_min = _upload.upload_reserve_minutes(
-                    len(_upload_tasks), UPLOAD_RESERVE_FILES_PER_MINUTE,
+                    _reserve_files, UPLOAD_RESERVE_FILES_PER_MINUTE,
                     UPLOAD_RESERVE_BASE_MINUTES,
                 )
                 if _upload.generation_budget_stop_reason(
@@ -5049,7 +5054,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         f"⏰ Time budget exhausted (upload reserve: "
                         f"{elapsed_min:.1f}min elapsed + "
                         f"{_reserve_min:.1f}min reserved for "
-                        f"{len(_upload_tasks)} queued upload(s) >= "
+                        f"{_reserve_files} file(s) to publish >= "
                         f"{TIME_BUDGET_MINUTES}min). Stopping with "
                         f"{remaining} group(s) remaining (hash history "
                         f"preserved; picked up next run if their data "
@@ -5065,7 +5070,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                             "groups_remaining": remaining,
                             "groups_processed": group_idx - 1,
                             "reserve_min": round(_reserve_min, 1),
-                            "uploads_queued": len(_upload_tasks),
+                            "reserve_files": _reserve_files,
                         },
                     )
                     break
@@ -5987,12 +5992,16 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                     (datetime.datetime.now() - session_start).total_seconds()
                     / 60.0
                 )
-                # Net of the upload reserve for the uploads already
-                # queued (2026-12-21): this phase runs BEFORE the upload
-                # phase, so it must not spend minutes the generation
-                # loop held back for them. 0.0 when disabled / empty.
+                # Net of the upload reserve for the files produced so
+                # far (2026-12-21; same count as the group loop): this
+                # phase runs BEFORE the upload phase, so it must not
+                # spend minutes the generation loop held back for them.
+                # 0.0 when disabled / empty.
+                _shadow_reserve_files = _upload.reserve_file_count(
+                    _groups_generated, len(_upload_tasks),
+                )
                 _shadow_reserve_min = _upload.upload_reserve_minutes(
-                    len(_upload_tasks), UPLOAD_RESERVE_FILES_PER_MINUTE,
+                    _shadow_reserve_files, UPLOAD_RESERVE_FILES_PER_MINUTE,
                     UPLOAD_RESERVE_BASE_MINUTES,
                 )
                 _shadow_remaining_min = (
@@ -6020,7 +6029,8 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         + (
                             f" Remaining is net of a "
                             f"{_shadow_reserve_min:.1f}min upload reserve "
-                            f"for {len(_upload_tasks)} queued upload(s)."
+                            f"for {_shadow_reserve_files} file(s) to "
+                            f"publish."
                             if _shadow_reserve_min else ""
                         )
                     )
@@ -6319,12 +6329,14 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             logging.info(f"📤 PARALLEL UPLOAD PHASE: {len(_upload_tasks)} files with {PARALLEL_WORKERS} workers")
             logging.info(f"{'='*60}")
             # Upload deadline (2026-12-21): no upload may START after
-            # session_start + TIME_BUDGET_MINUTES. None (never consulted)
+            # the time budget minus a hash-save allowance for the queued
+            # files (_upload.HASH_SAVE_SECONDS_PER_FILE each), so the
+            # hash flush below still fits. None (never consulted)
             # unless the budget is set, in GitHub Actions, and
             # UPLOAD_RESERVE_FILES_PER_MINUTE > 0 -- legacy otherwise.
             _upload_deadline = _upload.upload_deadline(
                 session_start, TIME_BUDGET_MINUTES, GITHUB_ACTIONS_MODE,
-                UPLOAD_RESERVE_FILES_PER_MINUTE,
+                UPLOAD_RESERVE_FILES_PER_MINUTE, len(_upload_tasks),
             )
 
             def _upload_one(task):
@@ -6485,8 +6497,8 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             )
             if _uploads_deferred:
                 logging.warning(
-                    f"⏰ Upload deadline reached ({TIME_BUDGET_MINUTES}min "
-                    f"time budget): {_uploads_deferred} upload(s) "
+                    f"⏰ Upload deadline reached (time budget minus "
+                    f"hash-save allowance): {_uploads_deferred} upload(s) "
                     f"deferred, not started (old attachments kept, "
                     f"hashes not advanced). Picked up next run only if "
                     f"data changed or the attachment is missing; re-run "

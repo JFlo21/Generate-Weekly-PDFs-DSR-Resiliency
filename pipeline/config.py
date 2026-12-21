@@ -143,11 +143,11 @@ PARALLEL_WORKERS_DISCOVERY = int(os.getenv('PARALLEL_WORKERS_DISCOVERY', '8') or
 # Graceful time budget (minutes). When set and running in GitHub Actions,
 # the budget covers generation + the parallel upload phase + the
 # post-upload hash flush: the group loop stops early enough to leave an
-# upload reserve (UPLOAD_RESERVE_* below) and no upload STARTS after
-# session start + this many minutes (late tasks are 'deferred': nothing
-# touched, hash not advanced). This prevents the Actions runner from
-# hard-killing the job mid-upload and losing the hash flush and
-# cache/artifact saves.
+# upload reserve (UPLOAD_RESERVE_* below) and no upload STARTS after the
+# upload deadline (this budget minus a hash-save allowance for the queued
+# files; late tasks are 'deferred': nothing touched, hash not
+# advanced). This prevents the Actions runner from hard-killing the
+# job mid-upload and losing the hash flush and cache/artifact saves.
 # Set to 0 to disable. The weekly workflow sets this to 165 (2h45m) with a matching
 # timeout-minutes: 180 on the runner (15min cushion for cache/artifact save steps).
 TIME_BUDGET_MINUTES = int(os.getenv('TIME_BUDGET_MINUTES', '0') or 0)
@@ -178,9 +178,14 @@ def _parse_nonneg_float(raw: str | None, default: float, name: str) -> float:
 # Upload reserve for the TIME_BUDGET_MINUTES family (2026-12-21, full-reset
 # run hard-killed mid-upload). While TIME_BUDGET_MINUTES is set and running
 # in GitHub Actions, the group loop stops once
-#   elapsed + BASE + queued_uploads / FILES_PER_MINUTE >= TIME_BUDGET_MINUTES
-# (no reserve while nothing is queued), and the upload phase starts no
-# upload after session start + TIME_BUDGET_MINUTES ('deferred': nothing
+#   elapsed + BASE + files / FILES_PER_MINUTE >= TIME_BUDGET_MINUTES
+# where files = max(workbooks generated this run, upload legs queued) --
+# a workbook with no upload task (no-target-row gate failing open) is
+# still published by the workflow post-step (no reserve while there are
+# no files), and the upload phase starts no
+# upload after the upload deadline = session start + TIME_BUDGET_MINUTES
+# minus a hash-save allowance for the queued files (0.25 s per file,
+# pipeline.upload.HASH_SAVE_SECONDS_PER_FILE) ('deferred': nothing
 # touched, hash not advanced; the group is picked up next run only if its
 # data changed or its attachment is missing, so a forced regeneration must
 # be re-run for deferred and never-reached groups).
@@ -195,8 +200,11 @@ def _parse_nonneg_float(raw: str | None, default: float, name: str) -> float:
 # deliberately below it. Raise it if the publish step gets faster.
 # BASE is fixed slack on top of the per-file rate. The fixed tail after the
 # flush (sheet cleanup, ledger finish, small post-steps, ~6-7 min) is
-# covered by the 15-minute runner cushion. When the upload deadline fires,
-# the hash flush and the post-steps run inside that cushion.
+# covered by the 15-minute runner cushion. Residual bound: uploads already
+# in flight at the deadline still finish (at most PARALLEL_WORKERS, each
+# bounded by the retry wrapper's 90 s backoff ceiling plus call time; a
+# hung socket is not bounded -- the client has no HTTP timeout). That
+# tail plus any hash-flush overrun lands in the 15-minute runner cushion.
 # UPLOAD_RESERVE_FILES_PER_MINUTE=0 is the single rollback switch: it
 # disables BOTH the reserve and the upload deadline (exact legacy
 # behaviour).

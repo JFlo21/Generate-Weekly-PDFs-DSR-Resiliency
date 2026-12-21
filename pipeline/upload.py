@@ -22,7 +22,9 @@ Symbols relocated byte-for-byte from ``generate_weekly_pdfs.py`` (W5):
 
 Also the PURE upload time-reserve / deadline arithmetic (2026-12-21) that
 keeps TIME_BUDGET_MINUTES covering generation + uploads + hash flush:
-upload_reserve_minutes, generation_budget_stop_reason, upload_deadline,
+reserve_file_count, upload_reserve_minutes,
+generation_budget_stop_reason, upload_deadline
+(budget minus a HASH_SAVE_SECONDS_PER_FILE allowance per queued file),
 upload_deadline_passed.
 """
 from __future__ import annotations
@@ -389,12 +391,25 @@ def _build_upload_tasks_for_group(
 # reserve and the deadline (exact legacy behaviour).
 # ---------------------------------------------------------------------------
 
+def reserve_file_count(files_generated: int, upload_legs: int) -> int:
+    """Files the upload reserve must cover: the larger of the workbooks
+    generated this run and the queued upload legs.
+
+    A workbook can be generated with no upload task (the no-target-row
+    gate failing open), yet the workflow's artifact-publish post-step
+    still processes it; a ``reduced_sub`` group queues two legs for one
+    workbook. Negative inputs count as 0.
+    """
+    return max(files_generated, upload_legs, 0)
+
+
 def upload_reserve_minutes(
     queued_files: int, files_per_minute: float, base_minutes: float,
 ) -> float:
-    """Minutes to hold back from generation for the queued uploads.
+    """Minutes to hold back from generation for the files still to be
+    uploaded / saved / published (see :func:`reserve_file_count`).
 
-    ``0.0`` when nothing is queued or the rate is ``<= 0`` (disabled);
+    ``0.0`` when there are none or the rate is ``<= 0`` (disabled);
     otherwise ``max(base_minutes, 0) + queued_files / files_per_minute``.
     """
     if queued_files <= 0 or files_per_minute <= 0:
@@ -418,22 +433,42 @@ def generation_budget_stop_reason(
     return None
 
 
+# Hash-save allowance per queued file, in seconds, taken off the upload
+# deadline so the sequential post-upload hash flush still fits inside
+# TIME_BUDGET_MINUTES. Measured ~0.14 s per group (1,198 sequential
+# upserts in ~171 s, 2026-12-21 scheduled production run); 0.25 is
+# deliberately above that. A constant, not an env flag.
+HASH_SAVE_SECONDS_PER_FILE = 0.25
+
+
 def upload_deadline(
     session_start: datetime.datetime,
     time_budget_minutes: float,
     github_actions_mode: bool,
     files_per_minute: float,
+    queued_files: int,
 ) -> datetime.datetime | None:
     """Latest moment an upload may START, or ``None`` when disabled.
 
-    Disabled (``None``) unless the time budget is set, the run is in
-    GitHub Actions, and the reserve rate is ``> 0``.
+    ``session_start + time_budget_minutes`` minus a hash-save allowance
+    of ``queued_files * HASH_SAVE_SECONDS_PER_FILE`` seconds, so the
+    hash flush after the uploads still fits in the budget. A
+    non-positive or unusable *queued_files* counts as 0 (deadline =
+    the budget). Disabled (``None``) unless the time budget is set, the
+    run is in GitHub Actions, and the reserve rate is ``> 0``.
     """
     if not (time_budget_minutes and github_actions_mode):
         return None
     if files_per_minute <= 0:
         return None
-    return session_start + datetime.timedelta(minutes=time_budget_minutes)
+    try:
+        queued = max(int(queued_files), 0)
+    except (TypeError, ValueError, OverflowError):
+        queued = 0
+    allowance_min = queued * HASH_SAVE_SECONDS_PER_FILE / 60.0
+    return session_start + datetime.timedelta(
+        minutes=time_budget_minutes - allowance_min,
+    )
 
 
 def upload_deadline_passed(
