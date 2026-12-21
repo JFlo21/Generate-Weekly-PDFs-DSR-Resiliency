@@ -9,12 +9,29 @@ _Last updated: December 21, 2026 (updated automatically)_
 
 This page explains what each of our tools does and its recent updates, in everyday language.
 
-<!-- runbook-repo: JFlo21/JFlo21 -->
-## JFlo21
+<!-- runbook-repo: JFlo21/smartsheet-auditor -->
+## AI powered repository that will look back and check on my smartsheet to analyze for duplications of work requests line items
 
-> ℹ️ **What this system does:** &gt; 💡 The snake animation above is generated automatically by a GitHub Action — it eats your contribution tiles&#33;
+> ℹ️ **What this system does:** Automated read-only auditor for Smartsheet data that detects duplicate rows, learns patterns over time using machine learning, and publishes a professional audit dashboard to GitHub Pages every week.
 
-_Running steadily — no meaningful changes were detected in this period._ ✅
+### 📋 Changelog — December 21, 2026
+
+- • 📊 Audit: 2026-12-21T06:52:58Z
+- • 📊 Audit: 2026-12-14T06:57:33Z
+
+<!-- /runbook-repo -->
+
+<!-- runbook-repo: JFlo21/Generate-Weekly-PDFs-DSR-Resiliency -->
+## Weekly Billing Reports (DSR Resiliency)
+
+> ℹ️ **What this system does:** Production billing engine that turns Smartsheet field data into polished, audit-ready weekly Excel reports — automatically.
+
+### 📋 Changelog — December 21, 2026
+
+- ✅ Problem fixed: add working ESLint config
+- 📄 Help guides updated: log 89c5a9f &#91;skip ci&#93;
+- 📄 Help guides updated: automated plain-language update from Notion Worker
+- ✅ Problem fixed: add working ESLint config ()
 
 <!-- /runbook-repo -->
 
@@ -23,7 +40,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Generates inspector-facing manifest Excel workbooks of ProMax claimed units for the AEP Texas Resiliency / LineTec program — one Work Request (WR) at a time — plus the review-loop variants (GF Review, priced GF, billers/DIF) that grew out of it.
 
-### 📋 Changelog — December 20, 2026
+### 📋 Changelog — December 21, 2026
 
 - ✅ Problem fixed: Fix repeated GF manifest rebuilds, preserve red edits and prevent duplicate billing
 - • Isolate Codex Cloud instructions and check for concurrent LineTec work
@@ -36,27 +53,12 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 <!-- /runbook-repo -->
 
-<!-- runbook-repo: JFlo21/Generate-Weekly-PDFs-DSR-Resiliency -->
-## Weekly Billing Reports (DSR Resiliency)
+<!-- runbook-repo: JFlo21/JFlo21 -->
+## JFlo21
 
-> ℹ️ **What this system does:** Production billing engine that turns Smartsheet field data into polished, audit-ready weekly Excel reports — automatically.
+> ℹ️ **What this system does:** &gt; 💡 The snake animation above is generated automatically by a GitHub Action — it eats your contribution tiles&#33;
 
-### 📋 Changelog — December 21, 2026
-
-- ✅ Problem fixed: add working ESLint config
-- ✅ Problem fixed: add working ESLint config ()
-- 📄 Help guides updated: automated plain-language update from Notion Worker
-
-<!-- /runbook-repo -->
-
-<!-- runbook-repo: JFlo21/smartsheet-auditor -->
-## AI powered repository that will look back and check on my smartsheet to analyze for duplications of work requests line items
-
-> ℹ️ **What this system does:** Automated read-only auditor for Smartsheet data that detects duplicate rows, learns patterns over time using machine learning, and publishes a professional audit dashboard to GitHub Pages every week.
-
-### 📋 Changelog — December 20, 2026
-
-- • 📊 Audit: 2026-12-14T06:57:33Z
+_Running steadily — no meaningful changes were detected in this period._ ✅
 
 <!-- /runbook-repo -->
 
@@ -65,12 +67,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** ClaudeOS portable global config (skills, agents, hooks, launchers, bootstrap)
 
-### 📋 Changelog — December 20, 2026
-
-- ✅ Problem fixed: Fix Windows recursive copy checks across short and long directory names
-- ✅ Problem fixed: protected-path guard judges both readings of .. after a link on Windows
-- ✅ Problem fixed: Fix Windows recursive copy checks across short and long directory names ()
-- ✅ Problem fixed: protected-path guard judges both readings of .. after a link on Windows ()
+_Running steadily — no meaningful changes were detected in this period._ ✅
 
 <!-- /runbook-repo -->
 
@@ -475,7 +472,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Internal Docusaurus 3.x runbook + changelog for the Linetec Resiliency platform.
 
-### 📋 Changelog — December 20, 2026
+### 📋 Changelog — December 21, 2026
 
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
 
@@ -516,3 +513,4 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 _Running steadily — no meaningful changes were detected in this period._ ✅
 
 <!-- /runbook-repo -->
+
