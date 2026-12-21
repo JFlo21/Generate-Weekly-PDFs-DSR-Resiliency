@@ -10145,3 +10145,17 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   `master`, `AGENTS.md` ownership, stale PR list in `.claude/project-state.md`, retired caches in
   six more Copilot guides, `portal-v2/README.md` Express-backend text, tracked
   `Copilot-Processing.md`) are left for the owner.
+
+## [2026-12-21 03:25] portal-v2 declares `engines.node` (owner decision, follow-up to PR #462).
+
+- Decision (Juan, 2026-12-21): declare the Node range that PR #462 left open.
+  `portal-v2/package.json` now has `"engines": { "node": "^22.18.0 || ^24.0.0" }`.
+- Why this range: `>=22.18` is the strictest floor in the lockfile (`hashery`, `hookified`, via
+  ESLint 10). The upper bound is deliberate. Vercel treats `engines.node` as an override of the
+  project's Node.js setting and resolves a range to the newest major it offers, so an open
+  `>=` range could move production builds off 24.x without a change to the Vercel project.
+- Rule: raising the portal to a new Node major is a two-place change — this range and the
+  Vercel project setting — made together, with the preview build log checked for the Node
+  version before merge.
+- Lockfiles: `package-lock.json` records the range on the root package; `pnpm-lock.yaml` does not
+  record engines and is unchanged.
