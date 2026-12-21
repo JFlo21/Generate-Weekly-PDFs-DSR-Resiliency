@@ -10089,3 +10089,20 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
 - Follow-up worth its own PR: an observability-only failure (the Sentry root transaction)
   aborted billing. Guarding that call site so tracing failures degrade instead of abort is a
   behavior change and was left out of this hotfix.
+
+## [2026-12-21 02:40] portal-v2 lint had no config and no declared ESLint; both lockfiles move together.
+
+- Symptom: `cd portal-v2 && npm run lint` exited 2 with "ESLint couldn't find an
+  eslint.config.(js|mjs|cjs) file". No workflow runs it, so nothing flagged the gap.
+- Root cause: `portal-v2/package.json` declared a `lint` script but no `eslint` dependency and
+  no config file. The script only ran at all where a global `eslint` binary happened to be on
+  `PATH`, and its `--ext` flag is rejected under flat config (ESLint 9+).
+- Fix: added `portal-v2/eslint.config.js` (flat config: `@eslint/js` + `typescript-eslint`
+  recommended, the two classic `react-hooks` rules) and the four dev dependencies it needs;
+  dropped `--ext` from the script. `@typescript-eslint/no-unused-vars` exempts `_`-prefixed
+  names to match tsconfig `noUnusedParameters`. Two intentional `exhaustive-deps` cases carry a
+  justified `eslint-disable-next-line`; no runtime code changed.
+- Rule: `portal-v2/` carries BOTH `package-lock.json` and `pnpm-lock.yaml`. Any dependency
+  change regenerates both (`npm install`, then `pnpm install --lockfile-only`) and confirms no
+  existing package version moved; a stale lockfile fails a frozen install at deploy time.
+- Not done here: wiring `npm run lint` into CI is a separate, explicit decision.

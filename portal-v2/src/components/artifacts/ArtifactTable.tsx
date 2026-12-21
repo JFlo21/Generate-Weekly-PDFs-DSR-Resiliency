@@ -168,6 +168,9 @@ export function ArtifactTable() {
     ) {
       void q.fetchNextPage();
     }
+    // The query result object `q` is a new reference every render; depend on
+    // the individual fields so the effect does not re-run on each render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lastItemIndex, allRows.length, q.hasNextPage, q.isFetchingNextPage, q.fetchNextPage]);
 
   // Clear all active filters (search + variants; sort stays at default)

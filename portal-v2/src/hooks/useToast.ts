@@ -13,6 +13,9 @@ export function useToast() {
   // Cleanup all timeouts on unmount
   useEffect(() => {
     return () => {
+      // The ref holds one Map for the hook's lifetime (not a DOM node), and
+      // unmount must clear whatever timeouts are pending at that moment.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
       timeoutsRef.current.forEach((id) => clearTimeout(id));
     };
   }, []);
