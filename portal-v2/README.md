@@ -37,7 +37,7 @@ A modern revamp of the Linetec Report Portal built with **React 18 + TypeScript 
 
 ## Prerequisites
 
-- **Node.js 18+** and **npm**
+- **Node.js 22.18+** (22 or 24 LTS) and **npm**
 - A [Supabase](https://supabase.com) account (free tier works)
 - A [Vercel](https://vercel.com) account (for deployment)
 - A **GitHub Personal Access Token** (for the Express backend)
