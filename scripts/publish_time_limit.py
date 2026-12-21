@@ -8,8 +8,10 @@ ceiling and get the whole job killed, skipping the later steps.
 
 This script turns the time the job has left into a step-level
 ``timeout-minutes`` value: job limit, minus minutes already used, minus
-a reserve for the steps that follow the publish step. The workflow
-reads it from ``$GITHUB_OUTPUT`` (``minutes=<n>``).
+a reserve for the steps that follow the publish step. It prints one
+line, ``minutes=<n>``, on stdout; the workflow appends that line to
+``$GITHUB_OUTPUT``. The human-readable detail goes to stderr so it shows
+in the step log without reaching the output file.
 
 It never fails the run: unusable input falls back to "no time used"
 (the limit then equals the job limit minus the reserve, which is the
@@ -18,14 +20,13 @@ positive integer because GitHub rejects anything else.
 
 Usage (GitHub Actions step)::
 
-    python scripts/publish_time_limit.py
+    python scripts/publish_time_limit.py >> "$GITHUB_OUTPUT"
 
 Environment variables consumed:
     JOB_START_EPOCH               -- epoch seconds recorded by the job's
                                      first step
     JOB_TIMEOUT_MINUTES           -- the job's ``timeout-minutes``
     POST_PUBLISH_RESERVE_MINUTES  -- minutes kept for the later steps
-    GITHUB_OUTPUT                 -- injected by GitHub Actions
 """
 
 from __future__ import annotations
@@ -79,7 +80,7 @@ def publish_limit_minutes(
 
 
 def main() -> int:
-    """Write ``minutes=<n>`` to ``$GITHUB_OUTPUT`` and print it."""
+    """Print ``minutes=<n>`` on stdout and the detail on stderr."""
     now = time.time()
     start_int = _to_int(os.getenv("JOB_START_EPOCH"), 0)
     start: float | None = float(start_int) if start_int > 0 else None
@@ -92,17 +93,15 @@ def main() -> int:
     )
     limit = publish_limit_minutes(now, start, job_timeout, reserve)
 
-    output_path = os.getenv("GITHUB_OUTPUT")
-    if output_path:
-        with open(output_path, "a", encoding="utf-8") as handle:
-            handle.write(f"minutes={limit}\n")
     elapsed = elapsed_minutes(now, start)
     used = "unknown" if elapsed is None else str(elapsed)
     print(
         f"Publish time limit: {limit} min "
         f"(job limit {job_timeout} min, {used} min used, "
-        f"{reserve} min kept for later steps)"
+        f"{reserve} min kept for later steps)",
+        file=sys.stderr,
     )
+    print(f"minutes={limit}")
     return 0
 
 

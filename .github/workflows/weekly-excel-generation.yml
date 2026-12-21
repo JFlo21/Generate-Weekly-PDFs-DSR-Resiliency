@@ -643,7 +643,7 @@ jobs:
           # together (tests/test_publish_time_limit.py pins the pair).
           JOB_TIMEOUT_MINUTES: '180'
           POST_PUBLISH_RESERVE_MINUTES: '5'
-        run: python scripts/publish_time_limit.py
+        run: python scripts/publish_time_limit.py >> "$GITHUB_OUTPUT"
 
       - name: Publish artifacts to Supabase
         id: publish_supabase

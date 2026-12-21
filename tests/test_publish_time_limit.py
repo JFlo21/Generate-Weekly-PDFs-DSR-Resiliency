@@ -11,10 +11,11 @@ arithmetic and pin the workflow wiring that depends on it.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import os
 import re
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -93,17 +94,17 @@ class PublishLimitMinutesTests(unittest.TestCase):
 
 
 class MainTests(unittest.TestCase):
-    """``main()`` writes ``minutes=<n>`` and never fails the run."""
+    """``main()`` prints ``minutes=<n>`` and never fails the run."""
 
     def _run(self, env: dict[str, str], now: float) -> tuple[int, str]:
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "github_output"
-            full_env = dict(env, GITHUB_OUTPUT=str(out))
-            with mock.patch.dict(os.environ, full_env, clear=True), \
-                    mock.patch.object(ptl.time, "time", return_value=now):
-                code = ptl.main()
-            text = out.read_text(encoding="utf-8") if out.exists() else ""
-        return code, text
+        """Run ``main()``; return its exit code and its stdout."""
+        stdout = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(ptl.time, "time", return_value=now), \
+                contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(io.StringIO()):
+            code = ptl.main()
+        return code, stdout.getvalue()
 
     def test_writes_minutes_from_env(self):
         code, text = self._run(
@@ -167,10 +168,26 @@ class MainTests(unittest.TestCase):
         self.assertRegex(text, r"^minutes=[1-9][0-9]*\n$")
         self.assertEqual(text, "minutes=1\n")
 
-    def test_no_github_output_does_not_fail(self):
-        with mock.patch.dict(os.environ, {}, clear=True), \
-                mock.patch.object(ptl.time, "time", return_value=5.0e6):
+    def test_stdout_is_only_the_output_line(self):
+        # stdout is appended to $GITHUB_OUTPUT by the workflow, so the
+        # human-readable detail must go to stderr.
+        stdout, stderr = io.StringIO(), io.StringIO()
+        env = {"JOB_START_EPOCH": "1000000"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(
+                    ptl.time, "time", return_value=1_000_000 + 600), \
+                contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
             self.assertEqual(ptl.main(), 0)
+        self.assertEqual(stdout.getvalue(), "minutes=165\n")
+        self.assertIn("Publish time limit: 165 min", stderr.getvalue())
+
+    def test_script_never_opens_a_file(self):
+        # The workflow redirects stdout; the script takes no path from
+        # the environment.
+        source = _SCRIPT.read_text(encoding="utf-8")
+        self.assertNotIn("open(", source)
+        self.assertNotIn('getenv("GITHUB_OUTPUT")', source)
 
 
 class WorkflowWiringTests(unittest.TestCase):
@@ -212,7 +229,10 @@ class WorkflowWiringTests(unittest.TestCase):
         self.assertIn(
             "JOB_START_EPOCH: ${{ steps.job_start.outputs.epoch }}", block,
         )
-        self.assertIn("run: python scripts/publish_time_limit.py", block)
+        self.assertIn(
+            'run: python scripts/publish_time_limit.py >> "$GITHUB_OUTPUT"',
+            block,
+        )
         self.assertRegex(block, r"POST_PUBLISH_RESERVE_MINUTES: '\d+'")
 
     def test_publish_step_uses_the_limit_and_stays_non_fatal(self):
