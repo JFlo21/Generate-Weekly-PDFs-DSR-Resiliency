@@ -19,9 +19,15 @@ constants and is relocated fully byte-for-byte.
 Symbols relocated byte-for-byte from ``generate_weekly_pdfs.py`` (W5):
   create_target_sheet_map_for, create_target_sheet_map,
   _build_upload_tasks_for_group
+
+Also the PURE upload time-reserve / deadline arithmetic (2026-12-21) that
+keeps TIME_BUDGET_MINUTES covering generation + uploads + hash flush:
+upload_reserve_minutes, generation_budget_stop_reason, upload_deadline,
+upload_deadline_passed.
 """
 from __future__ import annotations
 
+import datetime
 import logging
 
 import sentry_sdk
@@ -373,3 +379,65 @@ def _build_upload_tasks_for_group(
             )
 
     return upload_tasks
+
+
+# ---------------------------------------------------------------------------
+# Upload time reserve / deadline (2026-12-21). PURE: no I/O, no clock
+# reads, no module state -- the caller passes elapsed minutes / ``now``.
+# TIME_BUDGET_MINUTES covers generation + the parallel upload phase + the
+# post-upload hash flush; ``files_per_minute <= 0`` disables both the
+# reserve and the deadline (exact legacy behaviour).
+# ---------------------------------------------------------------------------
+
+def upload_reserve_minutes(
+    queued_files: int, files_per_minute: float, base_minutes: float,
+) -> float:
+    """Minutes to hold back from generation for the queued uploads.
+
+    ``0.0`` when nothing is queued or the rate is ``<= 0`` (disabled);
+    otherwise ``max(base_minutes, 0) + queued_files / files_per_minute``.
+    """
+    if queued_files <= 0 or files_per_minute <= 0:
+        return 0.0
+    return max(base_minutes, 0.0) + queued_files / files_per_minute
+
+
+def generation_budget_stop_reason(
+    elapsed_min: float, time_budget_minutes: float, reserve_min: float,
+) -> str | None:
+    """Why the group loop must stop now, or ``None`` to keep going.
+
+    ``'budget'`` when the raw budget is spent (the legacy condition,
+    checked first so its log line is unchanged); ``'reserve'`` when only
+    ``elapsed_min + reserve_min`` reaches the budget.
+    """
+    if elapsed_min >= time_budget_minutes:
+        return 'budget'
+    if reserve_min > 0 and elapsed_min + reserve_min >= time_budget_minutes:
+        return 'reserve'
+    return None
+
+
+def upload_deadline(
+    session_start: datetime.datetime,
+    time_budget_minutes: float,
+    github_actions_mode: bool,
+    files_per_minute: float,
+) -> datetime.datetime | None:
+    """Latest moment an upload may START, or ``None`` when disabled.
+
+    Disabled (``None``) unless the time budget is set, the run is in
+    GitHub Actions, and the reserve rate is ``> 0``.
+    """
+    if not (time_budget_minutes and github_actions_mode):
+        return None
+    if files_per_minute <= 0:
+        return None
+    return session_start + datetime.timedelta(minutes=time_budget_minutes)
+
+
+def upload_deadline_passed(
+    now: datetime.datetime, deadline: datetime.datetime | None,
+) -> bool:
+    """True when *deadline* is set and *now* is at or past it."""
+    return deadline is not None and now >= deadline
