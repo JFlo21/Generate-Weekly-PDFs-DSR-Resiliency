@@ -10263,8 +10263,10 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   tail after the flush (sheet cleanup, ledger finish, small post-steps, ~6-7 min) fits in the
   15-minute runner cushion, and when the upload deadline fires the hash flush and post-steps run
   inside that cushion. Bad / negative values fall back to the default with a warning. `UPLOAD_RESERVE_FILES_PER_MINUTE=0` is the single rollback switch: no
-  reserve, no deadline, exact legacy behaviour. No workflow change: the code defaults apply wherever
-  `TIME_BUDGET_MINUTES` is set.
+  reserve, no deadline, exact legacy behaviour. The weekly workflow passes both flags from repository
+  variables of the same names (`${{ vars.NAME }}`, no `||` so a value of `0` is never swallowed; unset
+  arrives blank and keeps the code default), so rollback is a repository-variable change, not a code
+  change. RULE - a new operator flag is only settable in production once the workflow passes it.
 - Operational: a full reset (`RESET_HASH_HISTORY=true`) is a MULTI-RUN job. Each run uploads what
   fits and saves those hashes; the following scheduled runs regenerate the groups whose
   attachments the reset purge removed. Do not raise

@@ -42,7 +42,9 @@ re-exported by the `generate_weekly_pdfs.py` facade). Env var NAMES only — nev
   no upload starts after session start + `TIME_BUDGET_MINUTES` (it is `deferred`: nothing touched, hash
   not advanced; picked up next run only if its data changed or its attachment is missing, so re-run a
   forced regeneration for deferred and unreached groups). `UPLOAD_RESERVE_FILES_PER_MINUTE=0` disables
-  both (legacy). Invalid / negative values fall back to the default with a warning.
+  both (legacy). Invalid / negative values fall back to the default with a warning. In production both
+  are set through repository variables of the same names, which the weekly workflow passes through
+  (unset = code default).
 - Debug flags: `QUIET_LOGGING`, `PER_CELL_DEBUG_ENABLED`, `FILTER_DIAGNOSTICS`, `FOREMAN_DIAGNOSTICS`,
   `LOG_UNKNOWN_COLUMNS`, `DEBUG_SAMPLE_ROWS`
 - Sentry Logs gate: `SENTRY_ENABLE_LOGS` (default `false`). Keep off by default because INFO-path logs
