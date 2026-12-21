@@ -7250,7 +7250,9 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             _txn.set_status("internal_error")
             _txn.__exit__(type(e), e, e.__traceback__)
             _txn = None
-            
+        # A failed session fails the job (see the general handler below).
+        raise SystemExit(1) from None
+
     except Exception as e:
         _session_failed = True
         session_duration = datetime.datetime.now() - session_start
@@ -7309,7 +7311,16 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             _txn.set_status("internal_error")
             _txn.__exit__(type(e), e, e.__traceback__)
             _txn = None
-    
+        # A failed session fails the job. Returning normally here let the
+        # process exit 0, so 29 runs that aborted in discovery
+        # (2026-12-16..21, INC-05 guard on an over-limit source sheet)
+        # showed green in GitHub Actions while no report regenerated.
+        # SystemExit is raised after the finally below runs, so the
+        # run_ledger 'failed' row, the Sentry cron check-in and the
+        # flush are unchanged. ``from None`` keeps a second traceback
+        # (which could repeat row data) out of the Actions log.
+        raise SystemExit(1) from None
+
     finally:
         # Phase 10 (MEM-01/MEM-03) failure-path finalization (10-REVIEW.md
         # WR-03 / PR #350 review): the success-path run_ledger_finish above
