@@ -261,20 +261,31 @@ def sentry_capture_sheet_over_cell_limit(
     fetch that fails later aborts the session. Tagged
     ``error_location=sheet_over_cell_limit`` so ``before_send_filter``
     strips frame locals exactly as it does for a sheet drop. Sheet id
-    and phase only; no sheet name and no row data.
+    and phase only; no sheet name and no row data. Never raises.
     """
     if not SENTRY_DSN:
         return
-    with sentry_sdk.isolation_scope() as scope:
-        scope.set_tag("error_location", "sheet_over_cell_limit")
-        scope.set_tag("sheet_id", str(sheet_id))
-        scope.set_tag("phase", phase)
-        # One issue for all over-limit sheets; the id is a tag.
-        scope.fingerprint = ["sheet-over-cell-limit"]
-        sentry_sdk.capture_message(
-            f"Source sheet {sheet_id} is over Smartsheet's cell limit; "
-            f"read in pages ({phase})",
-            level="warning",
+    try:
+        with sentry_sdk.isolation_scope() as scope:
+            scope.set_tag("error_location", "sheet_over_cell_limit")
+            scope.set_tag("sheet_id", str(sheet_id))
+            scope.set_tag("phase", phase)
+            # One issue for all over-limit sheets; the id is a tag.
+            scope.fingerprint = ["sheet-over-cell-limit"]
+            sentry_sdk.capture_message(
+                f"Source sheet {sheet_id} is over Smartsheet's cell "
+                f"limit; read in pages ({phase})",
+                level="warning",
+            )
+    except Exception as exc:
+        # Copilot review (PR #463): this follows a successful sheet
+        # read, so a telemetry error must never fail that read. Type
+        # only in the log line; the message could quote event data.
+        logging.warning(
+            "⚠️ Over-cell-limit Sentry warning failed for sheet ID %s "
+            "(%s); continuing.",
+            sheet_id,
+            type(exc).__name__,
         )
 
 

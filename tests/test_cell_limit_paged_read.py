@@ -450,6 +450,24 @@ class FetchOverCellLimitTests(unittest.TestCase):
             "over Smartsheet's cell limit" in line
             and "Over Limit Sheet" in line for line in logs.output))
 
+    def test_telemetry_failure_never_drops_a_paged_sheet(self):
+        # The paged read succeeded; a Sentry or span error afterwards
+        # must not turn it into a failed (dropped) sheet.
+        client = self._client({
+            1: self._mock_page(range(1, 2001), total=2500),
+            2: self._mock_page(range(2001, 2501), total=2500),
+        })
+
+        with mock.patch.object(
+                fetch, "sentry_capture_sheet_over_cell_limit",
+                side_effect=RuntimeError("sentry down")), \
+                self.assertLogs(level="WARNING") as logs:
+            fetch.get_all_source_rows(client, [self.SOURCE])
+
+        self.assertEqual(fetch.get_last_full_read_failed_sheet_ids(), set())
+        self.assertTrue(any(
+            "telemetry failed" in line for line in logs.output))
+
     def _never_consistent_client(self, healthy=None):
         # The over-limit sheet's pages never agree on a version; an
         # optional second sheet reads cleanly without paging.
@@ -548,6 +566,18 @@ class OverCellLimitSentryEventTests(unittest.TestCase):
         self.assertIn("4242", message)
         self.assertEqual(
             sdk.capture_message.call_args.kwargs, {"level": "warning"})
+
+    def test_sentry_failure_is_swallowed(self):
+        # Telemetry must never fail the sheet read that precedes it.
+        with mock.patch.object(observability, "SENTRY_DSN", "dsn"), \
+                mock.patch.object(observability, "sentry_sdk") as sdk, \
+                self.assertLogs(level="WARNING") as logs:
+            sdk.capture_message.side_effect = RuntimeError("sentry down")
+            observability.sentry_capture_sheet_over_cell_limit(
+                4242, "discovery")
+
+        self.assertTrue(any(
+            "RuntimeError" in line for line in logs.output))
 
     def test_no_event_without_a_dsn(self):
         with mock.patch.object(observability, "SENTRY_DSN", None), \

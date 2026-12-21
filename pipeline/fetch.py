@@ -631,9 +631,21 @@ def get_all_source_rows(client, source_sheets):
                             over_limit_failed_sheet_ids.append(
                                 source['id'])
                             raise
-                        sentry_capture_sheet_over_cell_limit(
-                            source['id'], "fetch")
-                        api_span.set_data("paged_over_cell_limit", True)
+                        try:
+                            sentry_capture_sheet_over_cell_limit(
+                                source['id'], "fetch")
+                            api_span.set_data(
+                                "paged_over_cell_limit", True)
+                        except Exception as _telemetry_exc:
+                            # Copilot review (PR #463): the paged read
+                            # succeeded; a telemetry error must not
+                            # drop the sheet through the handler below.
+                            logging.warning(
+                                "⚠️ Over-cell-limit telemetry failed for "
+                                f"sheet ID {source['id']} "
+                                f"({type(_telemetry_exc).__name__}); "
+                                "its rows are kept."
+                            )
                     api_span.set_data("sheet_id", source['id'])
                     api_span.set_data("sheet_name", source['name'])
                     api_span.set_data("row_count", len(sheet.rows) if sheet.rows else 0)
