@@ -28,14 +28,14 @@ This page explains what each of our tools does and its recent updates, in everyd
 
 ### 📋 Changelog — December 21, 2026
 
+- ✅ Problem fixed: time-limit the Supabase publish step
 - ✅ Problem fixed: reserve upload time in the time budget
 - ✅ Problem fixed: add working ESLint config
 - ✅ Problem fixed: fail failed runs, page over-limit sheets; docs audit
-- 📄 Help guides updated: log b7767ff &#91;skip ci&#93;
-- ✅ Problem fixed: reserve upload time in the time budget ()
-- 📄 Help guides updated: log a843dce &#91;skip ci&#93;
+- 📄 Help guides updated: log d3fb838 &#91;skip ci&#93;
+- ✅ Problem fixed: time-limit the Supabase publish step ()
 - 📄 Help guides updated: automated plain-language update from Notion Worker
-- ✅ Problem fixed: fail failed runs, page over-limit sheets; docs audit ()
+- 📄 Help guides updated: log b7767ff &#91;skip ci&#93;
 
 <!-- /runbook-repo -->
 
