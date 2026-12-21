@@ -161,6 +161,23 @@ class PagedReadTests(unittest.TestCase):
         self.assertIs(sheet, probe)
         self.assertEqual(client.Sheets.get_sheet.call_count, 1)
 
+    def test_full_read_without_a_row_total_raises(self):
+        # Without if_version_after a response that omits the row
+        # total cannot say how many pages exist, so page 1 must never
+        # be returned as the whole sheet.
+        client = _paged_client({
+            1: lambda: Sheet({"version": 7, "rows": [{"id": 1}]}),
+        })
+
+        with self.assertLogs(level="WARNING"), \
+                self.assertRaises(RuntimeError) as raised:
+            retry.get_sheet_paged(client, 4242, page_size=2)
+
+        self.assertIn("no total row count", str(raised.exception))
+        self.assertEqual(
+            client.Sheets.get_sheet.call_count,
+            retry._PAGED_READ_MAX_PASSES)
+
     def test_version_change_between_pages_restarts_the_read(self):
         responses = iter([
             _page([1, 2], total=4, version=7),

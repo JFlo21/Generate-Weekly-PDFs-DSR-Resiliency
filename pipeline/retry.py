@@ -306,10 +306,13 @@ def get_sheet_paged(
     not. Every page up to ``total_row_count`` is therefore read; a
     short or empty page never ends the loop.
 
-    Fail-closed: all pages must report the same sheet ``version`` and,
-    for an unfiltered read, add up to ``total_row_count``. A mismatch
-    means the sheet changed between pages (rows may be repeated or
-    skipped), so the whole read restarts, up to
+    Fail-closed: page 1 must report ``total_row_count`` (unless the
+    call is an ``if_version_after`` probe, whose unchanged answer is
+    abbreviated and returned as-is), all pages must report the same
+    sheet ``version`` and, for an unfiltered read, add up to
+    ``total_row_count``. A mismatch means the sheet changed between
+    pages (rows may be repeated or skipped) or the page count is
+    unknown, so the whole read restarts, up to
     ``_PAGED_READ_MAX_PASSES`` times, and then raises ``RuntimeError``
     instead of returning a row set that may be incomplete.
 
@@ -344,9 +347,22 @@ def get_sheet_paged(
         )
         total = getattr(first, "total_row_count", None)
         if not isinstance(total, int) or isinstance(total, bool):
-            # Abbreviated response (e.g. an unchanged if_version_after
-            # probe): nothing to page through.
-            return first
+            if kwargs.get("if_version_after") is not None:
+                # Abbreviated response to an unchanged
+                # if_version_after probe: nothing to page through.
+                return first
+            # Copilot review (PR #463): without that probe a missing
+            # row total cannot say how many pages exist, so page 1
+            # is never returned as the whole sheet.
+            reason = "response carried no total row count"
+            logging.warning(
+                "⚠️ %s: paged read inconsistent on pass %d/%d (%s)",
+                label,
+                attempt,
+                _PAGED_READ_MAX_PASSES,
+                reason,
+            )
+            continue
         version = getattr(first, "version", None)
         if getattr(first, "rows", None) is None:
             first.rows = []

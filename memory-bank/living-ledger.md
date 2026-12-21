@@ -10196,7 +10196,9 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
 - RULE - paged reads never stop at a short or empty page. Read `ceil(total_row_count /
   page_size)` pages. Fail closed when page versions differ or an unfiltered read does not add
   up to `total_row_count`: `get_sheet_paged` re-reads up to 3 times, then raises, so the
-  caller sees a failed read and never a short row set.
+  caller sees a failed read and never a short row set. A page 1 without `total_row_count`
+  is the same failure, except on an `if_version_after` probe, whose unchanged answer is
+  abbreviated by design.
 - RULE - a failed paged read of an over-limit sheet aborts the run (Greptile P1, PR #463).
   `get_all_source_rows` raises after the pool drains, before the caller reaches purge or
   generation. The legacy per-sheet handler would otherwise drop the sheet and let a Work
