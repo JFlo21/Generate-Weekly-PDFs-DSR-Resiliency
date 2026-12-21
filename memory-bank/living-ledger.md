@@ -10208,6 +10208,14 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
 - RULE - cells are rows x columns, empty cells included. Adding template columns to a large
   sheet can push it over the cap without a single new row. Discovery now warns at 90%
   (`🧱 Sheet near cell limit`). On 2026-12-21 three source sheets were at 97% or more.
+- RULE - every unpaged `get_sheet` on a source sheet needs the 5732 fallback, not only the
+  row fetch (Greptile P2, PR #463). The pilot colour read (`attach_group_styles`) made the
+  same unpaged call, so an over-limit sheet's rows would have lost their fill and font
+  colours; it now falls back to `get_sheet_paged`. Colours stay presentation-only: a failed
+  paged colour read leaves the rows plain and never fails the run.
+- RULE - a green run proves the sheets were read, not that every report was written. A group
+  can fail to generate or upload without failing the session: check `groups_errored` and the
+  generated/uploaded counts in `run_summary.json`.
 - Operator-visible: a missing `SMARTSHEET_API_TOKEN` outside `TEST_MODE` is a session failure
   and now exits 1 too. Four `RunLedgerFailurePathTests` asserted the old "main() swallows the
   exception" behaviour and now assert `SystemExit(1)`; their ledger assertions are unchanged.

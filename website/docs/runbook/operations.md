@@ -81,8 +81,12 @@ included). Past the cap it refuses ordinary reads with API error 5732.
   validation page has been read, so the line alone does not show that
   the full sheet was fetched. `is over Smartsheet's cell limit; reading
   it in pages` (WARNING, fetch) marks the full paged read starting.
-  Billing output is complete when the run then finishes green; a paged
-  read that fails stops the run (next item). Sentry gets one warning
+  A green run then means every row of the sheet was read; a paged
+  read that fails stops the run (next item). Green does not prove every
+  report was written: one group can fail to generate or upload without
+  failing the run, so check that `groups_errored` is 0 and compare
+  `groups_generated` with `groups_uploaded` in `run_summary.json`.
+  Sentry gets one warning
   per phase tagged `error_location=sheet_over_cell_limit` with the
   sheet ID. Bring the sheet back under the cap.
 - `Over-cell-limit source sheet(s) could not be read in pages` (session

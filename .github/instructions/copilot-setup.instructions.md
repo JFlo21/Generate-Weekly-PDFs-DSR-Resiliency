@@ -222,7 +222,7 @@ MAX_GROUPS=50 REGEN_WEEKS=081725,082425 RESET_WR_LIST=WR123,WR456
 - `generated_docs/` - Output directory (safe to clear)
   - `WR_*.xlsx` - Generated Excel files
   - `audit_state.json` - Audit system state
-  - Change-detection state is not stored here: it lives in `pipeline_memory.group_state` (Supabase)
+  - Change-detection state is not stored here: it lives in Supabase (`billing_audit.group_content_hash`, with `pipeline_memory.group_state` as the fallback)
 
 **Key Constants:**
 - Base sheet IDs: 12 hardcoded Smartsheet IDs

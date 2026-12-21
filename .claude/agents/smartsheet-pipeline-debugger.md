@@ -16,8 +16,9 @@ production code, billing logic, or Smartsheet payloads.
   `pipeline_memory.sheet_registry`; the skip rule is in `docs/ai/architecture.md`.
 - **Source discovery vars:** `SUBCONTRACTOR_FOLDER_IDS`, `ORIGINAL_CONTRACT_FOLDER_IDS`,
   `VAC_CREW_FOLDER_IDS`. (There is no `SOURCE_FOLDER_IDS`.)
-- **Change-detection key:** `WR, week, variant, foreman, dept, job` (SHA256 →
-  `pipeline_memory.group_state.content_hash` in Supabase; no local JSON). Do not shorten it.
+- **Change-detection key:** `WR, week, variant, foreman, dept, job` (SHA256 → Supabase, no
+  local JSON: `billing_audit.group_content_hash` is read first in production, with
+  `pipeline_memory.group_state.content_hash` as the fallback). Do not shorten it.
 - **Parallelism:** `ThreadPoolExecutor`, `PARALLEL_WORKERS ≤ 8` (Smartsheet 300 req/min;
   SDK handles 429 retries — don't add custom retry loops).
 - **Helper rows:** require both `helper_dept` and `helper_foreman`; rows with both
