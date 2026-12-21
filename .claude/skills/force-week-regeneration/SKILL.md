@@ -12,9 +12,9 @@ Operator recipe for overriding SHA256 change-detection. **Billing-visible output
 | Var | Purpose |
 |---|---|
 | `REGEN_WEEKS` | MMDDYY list of week-endings to force-regenerate (e.g. `081725,082425`). |
-| `RESET_HASH_HISTORY=true` | Full regeneration. **Required in CI** — hash history is ephemeral there. |
+| `RESET_HASH_HISTORY=true` | Full regeneration: deletes ALL existing `WR_*.xlsx` attachments first, then rebuilds every group. Not needed on routine CI runs — change detection persists in `pipeline_memory.group_state`. |
 | `RESET_WR_LIST` | Limit the reset to specific WRs. |
-| `KEEP_HISTORICAL_WEEKS` | How many weeks of history to retain. |
+| `KEEP_HISTORICAL_WEEKS=true` | Boolean (default off): keep attachments for weeks this run did not process. |
 | `FORCE_GENERATION=true` | Bypass the unchanged-hash skip. |
 
 Local example (dry run first):

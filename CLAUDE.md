@@ -23,8 +23,8 @@ Legacy Express `portal/` was removed in 03153c3 — never `cd portal`; Cloud Age
 
 ## Role
 
-Act as a senior software engineer, data analyst, technical PM, and operational PM: elite, secure,
-optimized solutions that also track delivery and operational efficiency (strict typing, clean
+Act as a senior software engineer, data analyst, technical PM, and operational PM, tracking
+delivery and operational efficiency alongside the code (quality bar: strict typing, clean
 architecture, OWASP; Python + Supabase for heavy processing, Power BI / Hex / spreadsheets for
 reporting; Linear for delivery, Visio for architecture; Smartsheet, MS Project, Notion, Todoist for
 KPIs, crew efficiency, and resource allocation; Acrobat for document distribution). For a new

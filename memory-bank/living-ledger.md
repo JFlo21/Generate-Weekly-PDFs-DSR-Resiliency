@@ -10112,3 +10112,36 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   Observed on Node 20.19.0: lint exits 0; 6 tests in `useDownloadArtifact.test.ts` fail
   (`HTMLDocument is not defined`). No `engines.node` was added: Vercel treats that field as
   an override of the project's Node setting (24.x), so declaring it is an owner decision.
+
+## [2026-12-21 03:15] Instruction-file audit: skills, agents and Copilot guides corrected against code.
+
+- Root cause: skills, subagents and Copilot guides kept describing retired mechanics after the
+  code moved on (local `hash_history.json` / `discovery_cache.json`, the monolithic
+  `generate_weekly_pdfs.py`, the six `memory-bank/` pages), and three reproduce-a-bug recipes
+  were wrong against `pipeline/config.py` and `pipeline/grouping.py`.
+- Fix (docs only, 16 files): `.claude/skills/` (`force-week-regeneration`,
+  `investigate-price-anomaly`, `run-billing-pipeline-locally`, `align-instruction-files`),
+  `.claude/agents/` (`billing-audit-analyst`, `smartsheet-pipeline-debugger`,
+  `excel-output-verifier`), `.claude/rules/billing-pipeline-guardrails.md` (dead `CLAUDE.md`
+  section names now `§ Guardrails`), `.github/agents/smartsheet-debugger.agent.md`, four
+  `.github/instructions/` guides (`memory-bank` is now a pointer), one `.github/prompts/` guide,
+  `replit.md`, and the `CLAUDE.md` Role sentence (still 150 lines). The Copilot mirror was
+  regenerated; its text did not change.
+- Facts the files now state, each checked in code:
+  - `WR_FILTER` applies only under `TEST_MODE` and matches bare WR numbers exactly (no `WR_`
+    prefix); without `TEST_MODE` it is ignored and every group processes.
+  - `TEST_MODE` is synthetic only while `SMARTSHEET_API_TOKEN` is blank; with a token it reads
+    every sheet live.
+  - `RESET_HASH_HISTORY=true` deletes ALL existing `WR_*.xlsx` attachments before rebuilding; it
+    is not needed on routine CI runs because change detection persists in `group_state`.
+  - `KEEP_HISTORICAL_WEEKS` is a boolean, not a week count.
+  - `audit_billing_changes.py` has no command-line entry point; the audit runs inside a pipeline run.
+  - Excel generation, `safe_merge_cells()` and the filename forms live in `pipeline/excel.py`.
+- Rule: when a flag, cache or module is retired or moved, grep `.claude/skills/`,
+  `.claude/agents/`, `.github/agents/`, `.github/instructions/` and `.github/prompts/` for its
+  name in the same PR. A skill or agent that names a retired mechanic sends a session to
+  debug something that no longer exists.
+- Not done here: the audit's decision items (`weekly-release.prompt.md` offering a push to
+  `master`, `AGENTS.md` ownership, stale PR list in `.claude/project-state.md`, retired caches in
+  six more Copilot guides, `portal-v2/README.md` Express-backend text, tracked
+  `Copilot-Processing.md`) are left for the owner.

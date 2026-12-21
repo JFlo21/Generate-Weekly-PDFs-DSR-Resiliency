@@ -79,6 +79,6 @@ This project includes complete Azure DevOps pipeline configuration:
 - None configured yet
 
 ## Notes
-- This is a CLI-based tool with no web interface
+- The billing engine is a CLI tool; `portal-v2/` (React) and `website/` (Docusaurus) are separate web surfaces
 - Designed for automated execution in CI/CD pipelines or manual runs
 - Requires Smartsheet API credentials to function
