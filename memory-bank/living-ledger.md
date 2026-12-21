@@ -10294,3 +10294,34 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   its key set); the deferred count is in the run log and Sentry breadcrumb.
 - Tests: `tests/test_upload_time_reserve.py` (pure helpers, config parsing, real `main()` driver).
 
+## [2026-12-21 18:25] Publish step gets a time limit sized to what the job has left.
+
+- Gap left by `[2026-12-21 14:40]`: the "Publish artifacts to Supabase" step runs after Python has
+  exited, takes about 0.44 s per generated workbook, and had no limit of its own. On a very large
+  run it could reach the job's `timeout-minutes` (180) and get the whole job killed, which skips
+  the artifact-bundle, summary and Notion steps and marks the run failed.
+- Change (workflow only, no pipeline behaviour change): the job's first step "Record job start"
+  records the epoch; "Compute publish time limit" runs `scripts/publish_time_limit.py`
+  (`JOB_TIMEOUT_MINUTES` minus minutes used, rounded up, minus `POST_PUBLISH_RESERVE_MINUTES`,
+  never below 1); the publish step takes that as its step-level `timeout-minutes`, falling back
+  to 30 if no value was produced. "Note incomplete Supabase publish" writes one warning and a
+  step-summary line when the publish step's outcome is `failure`.
+- A publish stopped by the limit does not fail the run (`continue-on-error: true`, and the
+  runner applies continue-on-error to a step timeout). It touches nothing on Smartsheet and no
+  change-detection state. Cost: some of that run's workbooks are missing from Supabase Storage
+  and `public.artifacts`.
+- RULE - `JOB_TIMEOUT_MINUTES` in "Compute publish time limit" must equal the job's
+  `timeout-minutes`. It is a third member of the time-budget family: when `timeout-minutes` or
+  `TIME_BUDGET_MINUTES` changes, change it in the same PR
+  (`tests/test_publish_time_limit.py` fails otherwise) and revisit
+  `pipeline.upload.PUBLISH_CUSHION_CREDIT_MINUTES`.
+- RULE - "Record job start" stays the FIRST step of the job; anything placed before it is time
+  the limit cannot see.
+- RULE - a step added after the publish step must fit in `POST_PUBLISH_RESERVE_MINUTES` (5), or
+  raise it. The 5 is an estimate from one run (the other post-steps took about 40 s for 1,197
+  files), not a measured bound.
+- On an ordinary run the limit is far above what publish needs (about 81 minutes left on the
+  2026-12-21 scheduled run, where publish took under 9), so it only fires on runs that would
+  otherwise hit the job ceiling. Not exercised on a live run at the time of writing.
+- Tests: `tests/test_publish_time_limit.py` (arithmetic, `main()`, workflow wiring).
+

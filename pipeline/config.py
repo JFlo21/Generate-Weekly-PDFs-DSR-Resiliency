@@ -212,8 +212,9 @@ def _parse_nonneg_float(raw: str | None, default: float, name: str) -> float:
 # hung socket is not bounded -- the client has no HTTP timeout). That
 # tail plus any hash-flush overrun lands in the 15-minute runner cushion.
 # Known limits: the publish allowance is a planning figure from one run,
-# the Python tail is bounded by nothing, and the publish step itself
-# still has no step timeout.
+# and the Python tail is bounded by nothing. The publish step is limited
+# by the workflow to the time the job has left ("Compute publish time
+# limit", scripts/publish_time_limit.py), so it cannot hard-kill the job.
 # UPLOAD_RESERVE_FILES_PER_MINUTE=0 is the single rollback switch: it
 # disables BOTH the reserve and the upload deadline (exact legacy
 # behaviour).

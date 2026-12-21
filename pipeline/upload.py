@@ -447,8 +447,9 @@ HASH_SAVE_SECONDS_PER_FILE = 0.25
 # "Publish artifacts to Supabase" processes every generated workbook
 # (measured ~0.44 s per file: 1,197 files in 8 min 49 s, 2026-12-21
 # scheduled production run); 0.5 is deliberately above that. It is a
-# planning figure from one run, not a bound, and the step itself has
-# no step timeout.
+# planning figure from one run, not a bound. The workflow separately
+# limits the step to the time the job has left
+# (scripts/publish_time_limit.py).
 PUBLISH_SECONDS_PER_FILE = 0.5
 
 # Part of the workflow's post-budget cushion that the publish step may
