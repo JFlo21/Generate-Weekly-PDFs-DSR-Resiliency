@@ -186,6 +186,7 @@ def _strip_frame_vars(event: Any, hint: Any = None) -> Any:
 # exception events.
 _FRAME_SCRUB_LOCATIONS = frozenset({
     "discovery_sheet_drop",
+    "sheet_over_cell_limit",
     "sheet_row_processing",
 })
 
@@ -245,6 +246,33 @@ def sentry_capture_sheet_drop(sheet_id: object, exc: BaseException) -> None:
             f"Discovery dropped source sheet {sheet_id} after retries "
             f"({type(exc).__name__})",
             level="error",
+        )
+
+
+def sentry_capture_sheet_over_cell_limit(
+    sheet_id: object, phase: str,
+) -> None:
+    """PII-safe Sentry warning: a source sheet is over the cell limit.
+
+    The sheet is still read (paged fallback, ``pipeline.retry``), so
+    billing output is complete, but it needs an operator: archive rows
+    or delete unused columns. Tagged
+    ``error_location=sheet_over_cell_limit`` so ``before_send_filter``
+    strips frame locals exactly as it does for a sheet drop. Sheet id
+    and phase only; no sheet name and no row data.
+    """
+    if not SENTRY_DSN:
+        return
+    with sentry_sdk.isolation_scope() as scope:
+        scope.set_tag("error_location", "sheet_over_cell_limit")
+        scope.set_tag("sheet_id", str(sheet_id))
+        scope.set_tag("phase", phase)
+        # One issue for all over-limit sheets; the id is a tag.
+        scope.fingerprint = ["sheet-over-cell-limit"]
+        sentry_sdk.capture_message(
+            f"Source sheet {sheet_id} is over Smartsheet's cell limit; "
+            f"read in pages ({phase})",
+            level="warning",
         )
 
 

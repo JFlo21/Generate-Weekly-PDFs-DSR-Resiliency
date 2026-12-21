@@ -42,7 +42,11 @@ from pipeline.config import (
 from pipeline import foreman_notes as _fn
 from pipeline import reporting_corrections as _rc
 from pipeline.types import normalize_helper_value
-from pipeline.retry import smartsheet_call_with_retry
+from pipeline.retry import (
+    get_sheet_paged,
+    is_cell_limit_error,
+    smartsheet_call_with_retry,
+)
 from pipeline.pricing import (
     OLD_RATES_CSV,
     RATE_RECALC_WEEKLY_FALLBACK,
@@ -62,6 +66,7 @@ from pipeline.utils import (
 from pipeline.observability import (
     _redact_exception_message,
     sentry_add_breadcrumb,
+    sentry_capture_sheet_over_cell_limit,
     sentry_capture_with_context,
 )
 
@@ -588,12 +593,37 @@ def get_all_source_rows(client, source_sheets):
                     # timeouts, network drops) before the existing per-sheet
                     # handler drops the sheet. Bounded total backoff respects
                     # PARALLEL_WORKERS / TIME_BUDGET (see pipeline.retry).
-                    sheet = smartsheet_call_with_retry(
-                        client.Sheets.get_sheet,
-                        source['id'],
-                        column_ids=column_ids_param,
-                        label=f"fetch sheet {source['name']}",
-                    )
+                    try:
+                        sheet = smartsheet_call_with_retry(
+                            client.Sheets.get_sheet,
+                            source['id'],
+                            column_ids=column_ids_param,
+                            label=f"fetch sheet {source['name']}",
+                        )
+                    except Exception as _limit_exc:
+                        # 2026-12 outage: a sheet over Smartsheet's
+                        # cell limit refuses every unpaged read (API
+                        # 5732) but serves the same rows page by page.
+                        # get_sheet_paged fails closed if the pages
+                        # disagree, so the per-sheet handler below
+                        # still sees a failed read, never a short one.
+                        if not is_cell_limit_error(_limit_exc):
+                            raise
+                        logging.warning(
+                            f"🧱 {source['name']} (ID: {source['id']}) is "
+                            "over Smartsheet's cell limit; reading it in "
+                            "pages. Archive rows or delete unused columns "
+                            "on the sheet."
+                        )
+                        sheet = get_sheet_paged(
+                            client,
+                            source['id'],
+                            column_ids=column_ids_param,
+                            label=f"fetch sheet {source['name']}",
+                        )
+                        sentry_capture_sheet_over_cell_limit(
+                            source['id'], "fetch")
+                        api_span.set_data("paged_over_cell_limit", True)
                     api_span.set_data("sheet_id", source['id'])
                     api_span.set_data("sheet_name", source['name'])
                     api_span.set_data("row_count", len(sheet.rows) if sheet.rows else 0)

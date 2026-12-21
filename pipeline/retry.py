@@ -66,7 +66,38 @@ from typing import Any, Callable
 
 import smartsheet.exceptions as ss_exc
 
-__all__ = ["smartsheet_call_with_retry", "is_transient_network_error"]
+__all__ = [
+    "smartsheet_call_with_retry",
+    "is_transient_network_error",
+    "is_cell_limit_error",
+    "get_sheet_paged",
+    "CELL_LIMIT_API_CODE",
+    "CELL_LIMIT",
+]
+
+# Smartsheet API code 5732: "You have reached the cell limit of 500,000
+# cells for this sheet" (HTTP 400, shouldRetry false). A sheet whose
+# rows x columns exceed the limit answers every UNPAGED ``get_sheet``
+# with it -- row_numbers, column_ids and rows_modified_since included --
+# but still answers PAGED reads (page_size + page) with the same rows.
+# Verified read-only against the live over-limit source sheet on
+# 2026-12-21 (5,909 rows x 85 columns); see the living ledger.
+CELL_LIMIT_API_CODE: int = 5732
+CELL_LIMIT: int = 500_000
+
+# Rows per page for the over-limit fallback. Each page is one request,
+# so an over-limit sheet costs ceil(rows / page size) requests instead
+# of one. Kept well under the row counts that trigger error 4000.
+_PAGED_READ_PAGE_SIZE: int = 2000
+
+# Full re-reads allowed when the sheet changes between two pages.
+_PAGED_READ_MAX_PASSES: int = 3
+
+# get_sheet filters under which a page may hold fewer rows than the
+# sheet does, so the row total cannot be checked against the pages.
+_ROW_FILTER_KWARGS: frozenset[str] = frozenset(
+    {"row_ids", "row_numbers", "rows_modified_since", "filter_id"}
+)
 
 # Typed exceptions that get an exponential backoff. Two groups:
 #   (1) Smartsheet API codes the SDK marks should_retry=True — it retries them
@@ -246,3 +277,109 @@ def smartsheet_call_with_retry(
     if last_exc is not None:
         raise last_exc
     raise RuntimeError(f"{label}: retry loop exited without returning")
+
+
+def is_cell_limit_error(exc: BaseException) -> bool:
+    """Return True for Smartsheet's over-the-cell-limit error (5732)."""
+    return (
+        isinstance(exc, ss_exc.ApiError)
+        and _api_error_code(exc) == CELL_LIMIT_API_CODE
+    )
+
+
+def get_sheet_paged(
+    client: Any,
+    sheet_id: int,
+    *,
+    label: str = "Smartsheet paged read",
+    page_size: int = _PAGED_READ_PAGE_SIZE,
+    **kwargs: Any,
+) -> Any:
+    """Read one sheet page by page and return it as a single ``Sheet``.
+
+    Fallback for a sheet over the cell limit (see
+    ``CELL_LIMIT_API_CODE``): call it only after the normal unpaged
+    read raised an error for which ``is_cell_limit_error`` is true.
+
+    Smartsheet pages by row POSITION and applies row filters inside
+    each page, so a filtered page can be empty while a later one is
+    not. Every page up to ``total_row_count`` is therefore read; a
+    short or empty page never ends the loop.
+
+    Fail-closed: all pages must report the same sheet ``version`` and,
+    for an unfiltered read, add up to ``total_row_count``. A mismatch
+    means the sheet changed between pages (rows may be repeated or
+    skipped), so the whole read restarts, up to
+    ``_PAGED_READ_MAX_PASSES`` times, and then raises ``RuntimeError``
+    instead of returning a row set that may be incomplete.
+
+    Args:
+        client: Smartsheet SDK client.
+        sheet_id: Sheet to read.
+        label: Tag for retry and warning log lines.
+        page_size: Rows per page.
+        **kwargs: Forwarded to ``client.Sheets.get_sheet`` unchanged
+            (``column_ids``, ``row_numbers``, ...).
+
+    Returns:
+        The first page's ``Sheet`` with the rows of every page, in
+        sheet order.
+
+    Raises:
+        RuntimeError: The pages stayed inconsistent on every pass.
+        Exception: Whatever ``smartsheet_call_with_retry`` raises.
+    """
+    filtered = any(
+        kwargs.get(name) is not None for name in _ROW_FILTER_KWARGS
+    )
+    reason = "not attempted"
+    for attempt in range(1, _PAGED_READ_MAX_PASSES + 1):
+        first = smartsheet_call_with_retry(
+            client.Sheets.get_sheet,
+            sheet_id,
+            page_size=page_size,
+            page=1,
+            label=f"{label} (page 1)",
+            **kwargs,
+        )
+        total = getattr(first, "total_row_count", None)
+        if not isinstance(total, int) or isinstance(total, bool):
+            # Abbreviated response (e.g. an unchanged if_version_after
+            # probe): nothing to page through.
+            return first
+        version = getattr(first, "version", None)
+        if getattr(first, "rows", None) is None:
+            first.rows = []
+        rows = first.rows  # the SDK's own row list; later pages append
+        page_count = max(1, -(-total // page_size))
+        consistent = True
+        for page in range(2, page_count + 1):
+            nxt = smartsheet_call_with_retry(
+                client.Sheets.get_sheet,
+                sheet_id,
+                page_size=page_size,
+                page=page,
+                label=f"{label} (page {page}/{page_count})",
+                **kwargs,
+            )
+            if getattr(nxt, "version", None) != version:
+                consistent = False
+                reason = "sheet version changed between pages"
+                break
+            rows.extend(getattr(nxt, "rows", None) or [])
+        if consistent and not filtered and len(rows) != total:
+            consistent = False
+            reason = f"pages held {len(rows)} rows, sheet reports {total}"
+        if consistent:
+            return first
+        logging.warning(
+            "⚠️ %s: paged read inconsistent on pass %d/%d (%s)",
+            label,
+            attempt,
+            _PAGED_READ_MAX_PASSES,
+            reason,
+        )
+    raise RuntimeError(
+        f"{label}: paged read of sheet {sheet_id} stayed inconsistent "
+        f"after {_PAGED_READ_MAX_PASSES} passes ({reason})"
+    )
