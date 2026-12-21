@@ -1,12 +1,12 @@
 ---
 slug: time-budget-upload-reserve
-title: "Time budget now covers uploads and the hash flush (upload reserve)"
+title: "Time budget now covers uploads and the hash flush (PR #464)"
 authors: [operators]
 tags: [python, project]
 date: 2026-12-21T14:40:00+00:00
 ---
 
-**Component:** Python billing pipeline (`pipeline/orchestrate.py`, `pipeline/upload.py`, `pipeline/config.py`, `pipeline/parity.py`), GitHub Actions cron. **PR:** pending.
+**Component:** Python billing pipeline (`pipeline/orchestrate.py`, `pipeline/upload.py`, `pipeline/config.py`, `pipeline/parity.py`), GitHub Actions cron. **PR:** #464.
 
 <!-- truncate -->
 
@@ -32,4 +32,4 @@ A manual full-reset run queued more than 3,600 uploads and was hard-killed at th
 - **Rollback:** set `UPLOAD_RESERVE_FILES_PER_MINUTE=0` to turn off both the reserve and the upload deadline (previous behaviour). Invalid or negative values fall back to the defaults with a warning.
 - **Unchanged:** local runs and any run without `TIME_BUDGET_MINUTES`, `run_summary.json`, hashing, grouping and filenames, and the workflow file (the code defaults apply).
 
-PR: pending
+PR: #464
