@@ -30,10 +30,12 @@ production code, billing logic, or Smartsheet payloads.
   `variant_suffix ∈ {``, _User_<foreman>, _Helper_<foreman>, _VacCrew}`.
 
 ## Method
-1. Reproduce without uploading: `SMARTSHEET_API_TOKEN= TEST_MODE=true SKIP_UPLOAD=true`
-   (synthetic; with a token set, `TEST_MODE` reads live) or `TEST_MODE=true SKIP_UPLOAD=true
-   WR_FILTER=<bare WR number>` (one WR, live reads; `WR_FILTER` is ignored without `TEST_MODE`),
-   with `DEBUG_MODE`/`FILTER_DIAGNOSTICS`/`FOREMAN_DIAGNOSTICS`/`LOG_UNKNOWN_COLUMNS` as needed.
+1. Reproduce without uploading. Synthetic: `SMARTSHEET_API_TOKEN= TEST_MODE=true
+   SKIP_UPLOAD=true python generate_weekly_pdfs.py` (with a token set, `TEST_MODE` reads live).
+   One real WR: `TEST_MODE=true SKIP_UPLOAD=true WR_FILTER=<bare WR number> python
+   generate_weekly_pdfs.py` (needs `SMARTSHEET_API_TOKEN`; live reads; `WR_FILTER` is ignored
+   without `TEST_MODE`). Add
+   `DEBUG_MODE`/`FILTER_DIAGNOSTICS`/`FOREMAN_DIAGNOSTICS`/`LOG_UNKNOWN_COLUMNS` as needed.
 2. Trace the flow: discovery → column validation → fetch → filter/group → change-detection
    → Excel gen → audit → upload. Localize which stage drops the data.
 3. Cross-check `memory-bank/living-ledger.md` for the established rule / prior incident

@@ -21,8 +21,9 @@ never edit `generate_weekly_pdfs.py`, `audit_billing_changes.py`, or pricing log
 
 ## Method
 1. Reproduce without uploading: `TEST_MODE=true SKIP_UPLOAD=true WR_FILTER=<bare WR number>
-   python generate_weekly_pdfs.py` (`WR_FILTER` only applies under `TEST_MODE`; the audit runs
-   inside that run), then `python diagnose_pricing_issues.py`.
+   python generate_weekly_pdfs.py` (needs `SMARTSHEET_API_TOKEN`: without one `TEST_MODE`
+   builds synthetic data and runs no audit; `WR_FILTER` only applies under `TEST_MODE`; the
+   audit runs inside that run), then `python diagnose_pricing_issues.py`.
 2. Classify: data problem (wrong upstream rate/unit) vs logic path vs attribution.
 3. Cross-check the living-ledger rule for that subsystem.
 4. Report: anomaly → risk level → root cause → exact upstream source to correct →

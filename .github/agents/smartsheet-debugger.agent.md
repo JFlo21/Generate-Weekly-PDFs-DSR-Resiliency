@@ -8,7 +8,7 @@ You are a Smartsheet billing pipeline specialist for the Generate-Weekly-PDFs-DS
 
 - **Rate limits**: Smartsheet allows 300 req/min. The SDK handles 429 retries automatically. PARALLEL_WORKERS=8 is safe.
 - **Helper rows**: Require `helper_dept` + `helper_foreman` columns. Job # is optional. Gated behind `FILTER_DIAGNOSTICS`.
-- **Hash detection**: SHA256 per (WR, week, variant, foreman, dept, job), stored in `pipeline_memory.group_state` (Supabase), not a local JSON file. `RESET_HASH_HISTORY=true` forces full regeneration and deletes all existing attachments first.
+- **Hash detection**: SHA256 per (WR, week, variant, foreman, dept, job), stored in `pipeline_memory.group_state` (Supabase), not a local JSON file. `RESET_HASH_HISTORY=true` forces full regeneration and first purges existing `WR_*.xlsx` attachments (narrowed by `RESET_WR_LIST`; the remote purge is skipped under `TEST_MODE` / `SKIP_UPLOAD` and for WRs held by the Foreman Notes checks).
 - **Discovery**: Folder-based via `SUBCONTRACTOR_FOLDER_IDS`, `ORIGINAL_CONTRACT_FOLDER_IDS` and `VAC_CREW_FOLDER_IDS`. There is no local discovery cache; sheet identity lives in `pipeline_memory.sheet_registry`.
 - **Upload**: Parallel via ThreadPoolExecutor after group processing. Delete old attachments first, then upload new Excel.
 

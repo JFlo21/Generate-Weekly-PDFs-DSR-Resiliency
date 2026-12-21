@@ -12,7 +12,7 @@ Operator recipe for overriding SHA256 change-detection. **Billing-visible output
 | Var | Purpose |
 |---|---|
 | `REGEN_WEEKS` | MMDDYY list of week-endings to force-regenerate (e.g. `081725,082425`). |
-| `RESET_HASH_HISTORY=true` | Full regeneration: deletes ALL existing `WR_*.xlsx` attachments first, then rebuilds every group. Not needed on routine CI runs — change detection persists in `pipeline_memory.group_state`. |
+| `RESET_HASH_HISTORY=true` | Full regeneration: first purges existing `WR_*.xlsx` attachments (every WR, or only `RESET_WR_LIST`), then rebuilds every group. The remote purge is skipped under `TEST_MODE` / `SKIP_UPLOAD` and for WRs held by the Foreman Notes checks. Not needed on routine CI runs — change detection persists in `pipeline_memory.group_state`. |
 | `RESET_WR_LIST` | Limit the reset to specific WRs. |
 | `KEEP_HISTORICAL_WEEKS=true` | Boolean (default off): keep attachments for weeks this run did not process. |
 | `FORCE_GENERATION=true` | Bypass the unchanged-hash skip. |

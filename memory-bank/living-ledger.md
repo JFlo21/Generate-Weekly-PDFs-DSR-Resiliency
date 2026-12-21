@@ -10132,8 +10132,10 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
     prefix); without `TEST_MODE` it is ignored and every group processes.
   - `TEST_MODE` is synthetic only while `SMARTSHEET_API_TOKEN` is blank; with a token it reads
     every sheet live.
-  - `RESET_HASH_HISTORY=true` deletes ALL existing `WR_*.xlsx` attachments before rebuilding; it
-    is not needed on routine CI runs because change detection persists in `group_state`.
+  - `RESET_HASH_HISTORY=true` purges existing `WR_*.xlsx` attachments before rebuilding (every
+    WR, or only `RESET_WR_LIST`; the remote purge is skipped under `TEST_MODE` / `SKIP_UPLOAD`
+    and for WRs held by the Foreman Notes checks). It is not needed on routine CI runs because
+    change detection persists in `group_state`.
   - `KEEP_HISTORICAL_WEEKS` is a boolean, not a week count.
   - `audit_billing_changes.py` has no command-line entry point; the audit runs inside a pipeline run.
   - Excel generation, `safe_merge_cells()` and the filename forms live in `pipeline/excel.py`.

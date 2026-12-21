@@ -19,8 +19,10 @@ python diagnose_pricing_issues.py      # pricing-specific diagnostics
   need the delta/risk pass.
 
 ## Method
-1. Reproduce without uploading: `TEST_MODE=true SKIP_UPLOAD=true WR_FILTER=<bare WR number>`.
-   `WR_FILTER` only applies under `TEST_MODE`; with a token set this still reads Smartsheet live.
+1. Reproduce without uploading: `TEST_MODE=true SKIP_UPLOAD=true WR_FILTER=<bare WR number>
+   python generate_weekly_pdfs.py`. It needs `SMARTSHEET_API_TOKEN` and reads Smartsheet live;
+   without a token `TEST_MODE` builds synthetic data and runs no audit. `WR_FILTER` only
+   applies under `TEST_MODE`.
 2. Run the audit; read the LOW/MEDIUM/HIGH classification and the delta vs. prior.
 3. Distinguish a **data** problem (wrong rate/unit upstream in Smartsheet) from a
    **logic** path (subcontractor vs original-contract pricing, VAC-crew attribution).
