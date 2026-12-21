@@ -24,6 +24,7 @@ from smartsheet.models import Error, Sheet
 
 import generate_weekly_pdfs as gwp
 from pipeline import discovery, fetch, observability, retry
+from pipeline import foreman_notes as fn
 
 _CELL_LIMIT_MESSAGE = (
     "You have reached the cell limit of 500,000 cells for this sheet."
@@ -625,6 +626,89 @@ class OverCellLimitSentryEventTests(unittest.TestCase):
                 4242, "fetch")
 
         sdk.capture_message.assert_not_called()
+
+
+class StyleFetchOverCellLimitTests(unittest.TestCase):
+    """The pilot colour read uses the same unpaged call, so it needs
+    the same fallback or an over-limit sheet's rows lose their fill
+    and font colours."""
+
+    SHEET_ID = 4242
+    MAPS = {4242: {"CU": 12, "Foreman Notes": 18}}
+    YELLOW = ",,,,,,,,,21,,,,,,,"
+
+    def setUp(self):
+        fn.reset_state()
+        fn.set_state(fn.FnState(
+            scope="pilot", pilot_wrs=frozenset({"90003"})))
+
+    def tearDown(self):
+        fn.reset_state()
+
+    def _group(self, count):
+        return [
+            {"Work Request #": "90003",
+             "__source_sheet_id": self.SHEET_ID, "__row_id": rid}
+            for rid in range(1, count + 1)
+        ]
+
+    def _client(self, *, versions=None):
+        # Unpaged reads hit the cell limit. Paged reads serve the
+        # requested rows: odd ids on page 1, even ids on page 2.
+        calls = []
+
+        def _get_sheet(_sheet_id, **kwargs):
+            calls.append(kwargs)
+            if "page" not in kwargs:
+                raise _api_error(5732)
+            wanted = [int(r) for r in kwargs["row_ids"].split(",")]
+            rows = [
+                SimpleNamespace(
+                    id=rid, conditional_format=self.YELLOW,
+                    format_=None, cells=[])
+                for rid in wanted if rid % 2 == kwargs["page"] % 2
+            ]
+            version = next(versions) if versions is not None else 7
+            return SimpleNamespace(
+                rows=rows, version=version, total_row_count=4000)
+
+        client = SimpleNamespace(
+            Sheets=SimpleNamespace(get_sheet=_get_sheet))
+        return client, calls
+
+    def test_over_limit_sheet_keeps_its_colours(self):
+        client, calls = self._client()
+        rows = self._group(2)
+
+        attached = fn.attach_group_styles(client, rows, self.MAPS)
+
+        self.assertEqual(attached, 2)
+        self.assertTrue(all(fn.STYLE_KEY in row for row in rows))
+        paged = [kw for kw in calls if "page" in kw]
+        self.assertEqual([kw["page"] for kw in paged], [1, 2])
+        self.assertTrue(all(kw["include"] == "format" for kw in paged))
+
+    def test_later_chunks_skip_the_unpaged_attempt(self):
+        client, calls = self._client()
+        rows = self._group(150)  # two chunks of row ids
+
+        attached = fn.attach_group_styles(client, rows, self.MAPS)
+
+        self.assertEqual(attached, 150)
+        self.assertEqual(
+            sum(1 for kw in calls if "page" not in kw), 1)
+
+    def test_failed_paged_colour_read_leaves_rows_plain(self):
+        # Colours are presentation only: an untrustworthy paged read
+        # degrades to plain rows and never raises.
+        client, _ = self._client(versions=iter(range(100)))
+        rows = self._group(2)
+
+        with self.assertLogs(level="WARNING"):
+            attached = fn.attach_group_styles(client, rows, self.MAPS)
+
+        self.assertEqual(attached, 0)
+        self.assertTrue(all(fn.STYLE_KEY not in row for row in rows))
 
 
 if __name__ == "__main__":

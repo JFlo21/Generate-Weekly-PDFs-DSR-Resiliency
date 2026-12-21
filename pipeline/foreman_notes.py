@@ -41,6 +41,8 @@ from pipeline import config
 from pipeline.retry import (
     _api_error_code,
     _http_status_code,
+    get_sheet_paged,
+    is_cell_limit_error,
     smartsheet_call_with_retry,
 )
 
@@ -1246,17 +1248,36 @@ def attach_group_styles(client: Any, group_rows: Any, sheet_maps: dict) -> int:
                 continue
             col_to_name = {mapping[n]: n for n in names}
             column_ids = ",".join(str(mapping[n]) for n in names)
+            # Greptile review (PR #463): a sheet over Smartsheet's cell
+            # limit refuses this unpaged read too (API 5732). Read it
+            # in pages so its rows keep their colours; once a sheet is
+            # known to be over the limit, later chunks go straight to
+            # the paged read.
+            over_limit = False
             for i in range(0, len(row_ids), _CHUNK):
                 chunk = row_ids[i:i + _CHUNK]
                 try:
-                    sheet = smartsheet_call_with_retry(
-                        client.Sheets.get_sheet,
-                        sheet_id,
-                        include="format",
-                        column_ids=column_ids,
-                        row_ids=",".join(str(r) for r in chunk),
-                        label="foreman_notes.styles",
-                    )
+                    read_kwargs: dict[str, Any] = {
+                        "include": "format",
+                        "column_ids": column_ids,
+                        "row_ids": ",".join(str(r) for r in chunk),
+                        "label": "foreman_notes.styles",
+                    }
+                    sheet = None
+                    if not over_limit:
+                        try:
+                            sheet = smartsheet_call_with_retry(
+                                client.Sheets.get_sheet,
+                                sheet_id,
+                                **read_kwargs,
+                            )
+                        except Exception as limit_exc:  # noqa: BLE001
+                            if not is_cell_limit_error(limit_exc):
+                                raise
+                            over_limit = True
+                    if over_limit:
+                        sheet = get_sheet_paged(
+                            client, sheet_id, **read_kwargs)
                     for resp_row in (getattr(sheet, "rows", None) or []):
                         rid = getattr(resp_row, "id", None)
                         if rid is None:
