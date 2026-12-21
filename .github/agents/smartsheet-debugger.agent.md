@@ -8,16 +8,16 @@ You are a Smartsheet billing pipeline specialist for the Generate-Weekly-PDFs-DS
 
 - **Rate limits**: Smartsheet allows 300 req/min. The SDK handles 429 retries automatically. PARALLEL_WORKERS=8 is safe.
 - **Helper rows**: Require `helper_dept` + `helper_foreman` columns. Job # is optional. Gated behind `FILTER_DIAGNOSTICS`.
-- **Hash detection**: SHA256 per (WR, week, variant, foreman, dept, job). Hash history capped at 1000 entries. Set `RESET_HASH_HISTORY=true` for full regen.
-- **Discovery**: Folder-based auto-discovery via `SOURCE_FOLDER_IDS`. Cache persists 60 min via `generated_docs/discovery_cache.json`.
+- **Hash detection**: SHA256 per (WR, week, variant, foreman, dept, job), stored in Supabase, not a local JSON file: production (`SUPABASE_HASH_STORE_AUTHORITATIVE=1`) reads `billing_audit.group_content_hash` first and falls back to `pipeline_memory.group_state`. `RESET_HASH_HISTORY=true` bypasses the unchanged-skip for every group and first purges existing `WR_*.xlsx` attachments on `TARGET_SHEET_ID` only (narrowed by `RESET_WR_LIST`). The remote purge is skipped under `TEST_MODE` / `SKIP_UPLOAD`, leaves out WRs with a group held by the Foreman Notes token, and is skipped whole if the Foreman Notes lookup or its preflight fails. Groups in collision quarantine or held by Foreman Notes still get no file, and neither do groups without a target-sheet row on a live upload run (that check is off under `TEST_MODE` / `SKIP_UPLOAD` and when the target map is empty).
+- **Discovery**: Folder-based via `SUBCONTRACTOR_FOLDER_IDS`, `ORIGINAL_CONTRACT_FOLDER_IDS` and `VAC_CREW_FOLDER_IDS`. There is no local discovery cache; sheet identity lives in `pipeline_memory.sheet_registry`.
 - **Upload**: Parallel via ThreadPoolExecutor after group processing. Delete old attachments first, then upload new Excel.
 
 ## Key Files
 
-- `generate_weekly_pdfs.py` — Core engine (~3100 lines)
+- `generate_weekly_pdfs.py` — thin facade; the engine lives in `pipeline/` (`discovery`, `grouping`, `change_detection`, `excel`, `orchestrate`, …)
 - `audit_billing_changes.py` — Price anomaly detection
 - `.github/workflows/weekly-excel-generation.yml` — CI/CD cron
-- `generated_docs/hash_history.json` — Change detection cache
+- `pipeline_memory/` — Supabase run memory (change-detection state in `group_state`)
 
 ## Constraints
 
@@ -29,9 +29,9 @@ You are a Smartsheet billing pipeline specialist for the Generate-Weekly-PDFs-DS
 ## Approach
 
 1. Identify which pipeline phase the issue is in: discovery → fetch → filter → group → generate → upload
-2. Read the relevant code section in `generate_weekly_pdfs.py`
+2. Read the relevant code section in `pipeline/` (`generate_weekly_pdfs.py` is a thin facade)
 3. Check for env var misconfiguration (30+ env vars control behavior)
-4. Look at hash history, discovery cache, and workflow logs for clues
+4. Look at `billing_audit.group_content_hash` (read first in production), then `pipeline_memory.group_state`, the run summary, and workflow logs for clues
 5. Suggest targeted fixes with minimal blast radius
 
 ## Output Format

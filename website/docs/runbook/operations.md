@@ -37,6 +37,9 @@ python generate_weekly_pdfs.py
 
 ## Interpreting a failed run
 
+**Owned by:** Python billing pipeline (`generate_weekly_pdfs.py` + GitHub
+Actions).
+
 1. Open the failed workflow run in the Actions tab.
 2. Check the "Run system health check" / "Generate reports" step logs.
 3. Download the `Manifest-…` artifact — the JSON summary tells you how
@@ -47,6 +50,55 @@ python generate_weekly_pdfs.py
    every run (the local discovery cache was retired in PR #373). If a
    sheet still isn't found, check the folder membership and column
    mapping instead.
+6. A session-level failure fails the "Generate reports" step, so the
+   run shows red. Search the step log for `💥 Session failed` to get
+   the cause. `Source-sheet validation failed for N sheet(s)` means
+   discovery could not read a source sheet and stopped the run before
+   any purge, generation or upload; the sheet IDs are in the message.
+   Fix the sheet and re-run. No reset is needed, because nothing was
+   written.
+
+During the December 2026 incident the failed runs stopped after about
+57 seconds. Before PR #463 a failed session still exited 0, so those
+runs showed green. Duration alone does not tell you whether reports
+were generated: check `files_generated` in `run_summary.json` (a
+session that failed writes no summary) or inspect the generated
+artifacts.
+
+## Source sheet at Smartsheet's cell limit
+
+**Owned by:** Python billing pipeline for the warning; the sheet owner
+in Smartsheet for the fix.
+
+Smartsheet caps a sheet at 500,000 cells (rows × columns, empty cells
+included). Past the cap it refuses ordinary reads with API error 5732.
+
+- `🧱 Sheet near cell limit` (WARNING, discovery): the sheet is at 90%
+  or more. Nothing is broken yet. Start a new intake sheet, or archive
+  rows or delete unused columns on this one.
+- `🧱 Sheet over cell limit` (WARNING, discovery): the sheet is past
+  the cap and this run reads it in pages. At this point only a
+  validation page has been read, so the line alone does not show that
+  the full sheet was fetched. `is over Smartsheet's cell limit; reading
+  it in pages` (WARNING, fetch) marks the full paged read starting.
+  A green run then means every row of the sheet was read; a paged
+  read that fails stops the run (next item). Green does not prove every
+  report was written: one group can fail to generate or upload without
+  failing the run, so check that `groups_errored` is 0 and compare
+  `groups_generated` with `groups_uploaded` in `run_summary.json`.
+  Sentry gets one warning
+  per phase tagged `error_location=sheet_over_cell_limit` with the
+  sheet ID. Bring the sheet back under the cap.
+- `Over-cell-limit source sheet(s) could not be read in pages` (session
+  failure, red run): the paged read failed or its pages disagreed three
+  times, usually because the sheet was edited during the read. The run
+  stopped before any purge, generation or upload, so nothing was
+  written. Re-run; if it repeats, bring the sheet under the cap.
+- Never delete a column the pipeline maps (the Job # columns, the
+  helper columns) or one that another column's formula uses. An empty,
+  unreferenced column is the safe one to remove.
+- Moving rows to a sheet outside the discovery folders removes them
+  from the reports.
 
 ## Restoring from a bad run
 

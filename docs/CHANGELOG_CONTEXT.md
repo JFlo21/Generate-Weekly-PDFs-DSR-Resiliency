@@ -9,6 +9,26 @@
 > (`require_context_update_on_stop.js`) recognizes **both** this file and the Living
 > Ledger, so updating either satisfies it.
 
+## 2026-12-21 — A failed session fails the job; over-limit source sheets are read in pages (PR #463)
+
+What: (1) `main()` now ends a session-level failure with exit code 1, after the `run_ledger` `failed` row, the
+Sentry check-in and the flush. (2) A source sheet over Smartsheet's 500,000-cell limit (API 5732) is read
+page by page, in discovery validation and in the full row fetch, instead of failing the read. (3) Discovery
+logs a WARNING for every source sheet at 90% of the limit or more, and Sentry gets a warning for a sheet over
+it. Why: from 2026-12-16 23:07Z to 2026-12-21 one Intake Promax sheet sat at 5,909 rows × 85 columns
+(502,265 cells). Smartsheet refused every unpaged read of it, the INC-05 fail-closed guard aborted all 29 runs
+about 57 seconds in, and each run still showed green because the failed session exited 0. No report
+regenerated for more than four days and six manual reset runs changed nothing. How it affects operators: a run that
+cannot complete now shows red and GitHub notifies as for any failed workflow; later workflow steps still run
+(`always()`). A missing `SMARTSHEET_API_TOKEN` outside `TEST_MODE` is one of those failures and also exits 1
+now. An over-limit sheet no longer stops the run but must still be brought under the cap. If its paged read fails
+(pages disagree three times, or the API errors), the run stops red before any purge, generation or upload
+rather than continuing without that sheet's rows. No new env flag.
+The delta-read path (`RUN_MEMORY_INCREMENTAL_ENABLED`, off in production) is unchanged: it escalates to the
+full read, which has the fallback. Hashes, grouping, filenames and uploads are unchanged. Runbook:
+operations.md § "Interpreting a failed run" and § "Source sheet at Smartsheet's cell limit". Ledger
+`[2026-12-21 06:45]`.
+
 ## 2026-11-04 — Foreman Notes: the RESET_* purge spares a token-held pilot WR (PR #450)
 
 What: before the `RESET_HASH_HISTORY` / `RESET_WR_LIST` purge, the run now checks the notes digest of every

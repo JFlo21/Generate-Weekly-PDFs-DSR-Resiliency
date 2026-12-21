@@ -10,17 +10,19 @@ logic to "fix" a number — surface the root cause and the correct upstream data
 
 ## Tools
 ```bash
-python audit_billing_changes.py        # price anomaly / risk-level detection (LOW/MEDIUM/HIGH + deltas)
 python diagnose_pricing_issues.py      # pricing-specific diagnostics
 ```
-- `audit_billing_changes.py` is imported by the main engine and assigns risk levels
-  with delta tracking; it can optionally enrich from Smartsheet cell history.
+- `audit_billing_changes.py` has no command-line entry point. The main engine imports it and
+  runs the audit during a pipeline run; it assigns LOW/MEDIUM/HIGH risk levels with delta
+  tracking and can optionally enrich from Smartsheet cell history.
 - `SKIP_CELL_HISTORY=true` skips the (slower) cell-history enrichment when you only
   need the delta/risk pass.
 
 ## Method
-1. Reproduce read-only with `SKIP_UPLOAD=true WR_FILTER=<WR>` to regenerate the
-   affected file without touching Smartsheet.
+1. Reproduce without uploading: `TEST_MODE=true SKIP_UPLOAD=true WR_FILTER=<bare WR number>
+   python generate_weekly_pdfs.py`. It needs `SMARTSHEET_API_TOKEN` and reads Smartsheet live;
+   without a token `TEST_MODE` builds synthetic data and runs no audit. `WR_FILTER` only
+   applies under `TEST_MODE`.
 2. Run the audit; read the LOW/MEDIUM/HIGH classification and the delta vs. prior.
 3. Distinguish a **data** problem (wrong rate/unit upstream in Smartsheet) from a
    **logic** path (subcontractor vs original-contract pricing, VAC-crew attribution).

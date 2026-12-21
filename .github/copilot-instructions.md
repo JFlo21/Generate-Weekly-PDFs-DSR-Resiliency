@@ -1,6 +1,6 @@
 # Project Guidelines
 
-<!-- Generated from CLAUDE.md on 2026-11-03 (branch docs/claudeos-doc-alignment) by the
+<!-- Generated from CLAUDE.md on 2026-12-21 (branch claude/amazing-rubin-6znp1w) by the
      align-instruction-files skill. Do not hand-edit; regenerate from CLAUDE.md when it changes. -->
 
 ## Overview

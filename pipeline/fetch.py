@@ -42,7 +42,11 @@ from pipeline.config import (
 from pipeline import foreman_notes as _fn
 from pipeline import reporting_corrections as _rc
 from pipeline.types import normalize_helper_value
-from pipeline.retry import smartsheet_call_with_retry
+from pipeline.retry import (
+    get_sheet_paged,
+    is_cell_limit_error,
+    smartsheet_call_with_retry,
+)
 from pipeline.pricing import (
     OLD_RATES_CSV,
     RATE_RECALC_WEEKLY_FALLBACK,
@@ -62,6 +66,7 @@ from pipeline.utils import (
 from pipeline.observability import (
     _redact_exception_message,
     sentry_add_breadcrumb,
+    sentry_capture_sheet_over_cell_limit,
     sentry_capture_with_context,
 )
 
@@ -481,6 +486,10 @@ def get_all_source_rows(client, source_sheets):
     # cleanly (auth or not, whole-sheet or mid-sheet). Same GIL-atomic
     # list.append sharing as auth_error_sheet_ids above.
     failed_sheet_ids = []
+    # Greptile P1 (PR #463): over-cell-limit sheets whose PAGED read
+    # failed. Unlike an ordinary failed sheet these abort the whole
+    # call after the pool drains (see the raise below).
+    over_limit_failed_sheet_ids = []
     with _LAST_FULL_READ_FAILED_LOCK:
         _LAST_FULL_READ_FAILED_SHEET_IDS.clear()
     global_row_counter = 0
@@ -588,16 +597,70 @@ def get_all_source_rows(client, source_sheets):
                     # timeouts, network drops) before the existing per-sheet
                     # handler drops the sheet. Bounded total backoff respects
                     # PARALLEL_WORKERS / TIME_BUDGET (see pipeline.retry).
-                    sheet = smartsheet_call_with_retry(
-                        client.Sheets.get_sheet,
-                        source['id'],
-                        column_ids=column_ids_param,
-                        label=f"fetch sheet {source['name']}",
-                    )
-                    api_span.set_data("sheet_id", source['id'])
-                    api_span.set_data("sheet_name", source['name'])
-                    api_span.set_data("row_count", len(sheet.rows) if sheet.rows else 0)
-                    api_span.set_data("column_count", len(required_column_ids))
+                    try:
+                        sheet = smartsheet_call_with_retry(
+                            client.Sheets.get_sheet,
+                            source['id'],
+                            column_ids=column_ids_param,
+                            label=f"fetch sheet {source['name']}",
+                        )
+                    except Exception as _limit_exc:
+                        # 2026-12 outage: a sheet over Smartsheet's
+                        # cell limit refuses every unpaged read (API
+                        # 5732) but serves the same rows page by page.
+                        # get_sheet_paged fails closed if the pages
+                        # disagree, so a failed read is never a short
+                        # one, and a failed paged read aborts the run
+                        # (over_limit_failed_sheet_ids, raised below).
+                        if not is_cell_limit_error(_limit_exc):
+                            raise
+                        logging.warning(
+                            f"🧱 {source['name']} (ID: {source['id']}) is "
+                            "over Smartsheet's cell limit; reading it in "
+                            "pages. Archive rows or delete unused columns "
+                            "on the sheet."
+                        )
+                        try:
+                            sheet = get_sheet_paged(
+                                client,
+                                source['id'],
+                                column_ids=column_ids_param,
+                                label=f"fetch sheet {source['name']}",
+                            )
+                        except Exception:
+                            over_limit_failed_sheet_ids.append(
+                                source['id'])
+                            raise
+                        try:
+                            sentry_capture_sheet_over_cell_limit(
+                                source['id'], "fetch")
+                            api_span.set_data(
+                                "paged_over_cell_limit", True)
+                        except Exception as _telemetry_exc:
+                            # Copilot review (PR #463): the paged read
+                            # succeeded; a telemetry error must not
+                            # drop the sheet through the handler below.
+                            logging.warning(
+                                "⚠️ Over-cell-limit telemetry failed for "
+                                f"sheet ID {source['id']} "
+                                f"({type(_telemetry_exc).__name__}); "
+                                "its rows are kept."
+                            )
+                    try:
+                        api_span.set_data("sheet_id", source['id'])
+                        api_span.set_data("sheet_name", source['name'])
+                        api_span.set_data("row_count", len(sheet.rows) if sheet.rows else 0)
+                        api_span.set_data("column_count", len(required_column_ids))
+                    except Exception as _span_exc:
+                        # Copilot review (PR #463): the sheet is
+                        # already read; a span annotation error must
+                        # not drop it through the handler below.
+                        logging.warning(
+                            "⚠️ Fetch span annotation failed for "
+                            f"sheet ID {source['id']} "
+                            f"({type(_span_exc).__name__}); "
+                            "its rows are kept."
+                        )
 
                 # Phase 10 (MEM-01): capture this sheet's own Sheet.version
                 # watermark -- getattr-defensive, None on absence. See the
@@ -1382,6 +1445,22 @@ def get_all_source_rows(client, source_sheets):
             f"⚠️ {len(set(failed_sheet_ids))} source sheet(s) did not read "
             "cleanly this call (partial or failed) -- excluded from any "
             "deletion reconciliation this run."
+        )
+    # Greptile P1 (PR #463): before the paged fallback an over-limit
+    # sheet stopped the run in discovery. Dropping it here instead
+    # would let a Work Request shared with other sheets be regenerated
+    # (or purged) without that sheet's billing rows, so a failed paged
+    # read stops the run before the caller reaches purge / generation.
+    if over_limit_failed_sheet_ids:
+        _over_limit_ids = ", ".join(
+            str(sid) for sid in sorted(
+                set(over_limit_failed_sheet_ids), key=str))
+        raise RuntimeError(
+            "Over-cell-limit source sheet(s) could not be read in pages "
+            f"(sheet ID {_over_limit_ids}); aborting instead of "
+            "continuing with incomplete billing input. Re-run, or bring "
+            "the sheet under Smartsheet's cell limit (archive rows or "
+            "delete unused columns)."
         )
     _fetch_elapsed = (datetime.datetime.now() - _fetch_start).total_seconds()
     logging.info(f"⚡ Data fetch complete: {len(merged_rows)} valid rows in {_fetch_elapsed:.1f}s (parallel w/{PARALLEL_WORKERS} workers)")

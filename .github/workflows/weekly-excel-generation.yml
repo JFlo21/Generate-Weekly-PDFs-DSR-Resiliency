@@ -6,7 +6,7 @@ permissions:
 # Serialize runs per-ref. With timeout-minutes: 180 and a cron every ~2h
 # (120min), a slow run could overlap with the next fire. cancel-in-progress:
 # false (queue mode) is the safer choice for billing: a near-complete run
-# must NEVER be cancelled right before hash_history.save / attachment
+# must NEVER be cancelled right before a group_state flush / attachment
 # upload finishes — overlapping fires queue instead. The bulk attribution
 # prefetch (Phase 2 Plan 02) resolves all claimers in one RPC round-trip,
 # keeping runs well under the cron interval. The 180min hard ceiling bounds
@@ -678,7 +678,6 @@ jobs:
           path: |
             generated_docs/**/WR_*.xlsx
             generated_docs/artifact_manifest.json
-            generated_docs/hash_history.json
             generated_docs/audit_state.json
             generated_docs/run_summary.json
           retention-days: ${{ github.event.inputs.test_mode == 'true' && '30' || '90' }}

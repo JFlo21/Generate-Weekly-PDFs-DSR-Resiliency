@@ -10112,3 +10112,117 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   Observed on Node 20.19.0: lint exits 0; 6 tests in `useDownloadArtifact.test.ts` fail
   (`HTMLDocument is not defined`). No `engines.node` was added: Vercel treats that field as
   an override of the project's Node setting (24.x), so declaring it is an owner decision.
+
+## [2026-12-21 03:15] Instruction-file audit: skills, agents and Copilot guides corrected against code.
+
+- Root cause: skills, subagents and Copilot guides kept describing retired mechanics after the
+  code moved on (local `hash_history.json` / `discovery_cache.json`, the monolithic
+  `generate_weekly_pdfs.py`, the six `memory-bank/` pages), and three reproduce-a-bug recipes
+  were wrong against `pipeline/config.py` and `pipeline/grouping.py`.
+- Fix (docs only, 16 files): `.claude/skills/` (`force-week-regeneration`,
+  `investigate-price-anomaly`, `run-billing-pipeline-locally`, `align-instruction-files`),
+  `.claude/agents/` (`billing-audit-analyst`, `smartsheet-pipeline-debugger`,
+  `excel-output-verifier`), `.claude/rules/billing-pipeline-guardrails.md` (dead `CLAUDE.md`
+  section names now `§ Guardrails`), `.github/agents/smartsheet-debugger.agent.md`, four
+  `.github/instructions/` guides (`memory-bank` is now a pointer), one `.github/prompts/` guide,
+  `replit.md`, and the `CLAUDE.md` Role sentence (still 150 lines). The Copilot mirror was
+  regenerated; its text did not change.
+- Facts the files now state, each checked in code:
+  - `WR_FILTER` applies only under `TEST_MODE` and matches bare WR numbers exactly (no `WR_`
+    prefix); without `TEST_MODE` it is ignored and every group processes.
+  - `TEST_MODE` is synthetic only while `SMARTSHEET_API_TOKEN` is blank; with a token it reads
+    every sheet live.
+  - `RESET_HASH_HISTORY=true` bypasses the unchanged-skip for every group and first purges
+    existing `WR_*.xlsx` attachments on `TARGET_SHEET_ID` only (every WR, or only
+    `RESET_WR_LIST`). The remote purge is skipped under `TEST_MODE` / `SKIP_UPLOAD`, leaves out
+    WRs with a group held by the Foreman Notes token, and is skipped whole if the Foreman Notes
+    lookup or its preflight fails. Groups in collision quarantine or held by Foreman Notes still
+    get no file, and neither do groups without a target-sheet row on a live upload run (that
+    check is off under `TEST_MODE` / `SKIP_UPLOAD` and when the target map is empty); the purge
+    does not spare a quarantined WR's old attachments. It is not needed on routine CI runs because change detection persists in
+    `group_state`.
+  - `KEEP_HISTORICAL_WEEKS` is a boolean, not a week count.
+  - `audit_billing_changes.py` has no command-line entry point; the audit runs inside a pipeline run.
+  - Excel generation, `safe_merge_cells()` and the filename forms live in `pipeline/excel.py`.
+- Rule: when a flag, cache or module is retired or moved, grep `.claude/skills/`,
+  `.claude/agents/`, `.github/agents/`, `.github/instructions/` and `.github/prompts/` for its
+  name in the same PR. A skill or agent that names a retired mechanic sends a session to
+  debug something that no longer exists.
+- Not done here: the audit's decision items (`weekly-release.prompt.md` offering a push to
+  `master`, `AGENTS.md` ownership, stale PR list in `.claude/project-state.md`, retired caches in
+  six more Copilot guides, `portal-v2/README.md` Express-backend text, tracked
+  `Copilot-Processing.md`) are left for the owner.
+
+## [2026-12-21 03:25] portal-v2 declares `engines.node` (owner decision, follow-up to PR #462).
+
+- Decision (Juan, 2026-12-21): declare the Node range that PR #462 left open.
+  `portal-v2/package.json` now has `"engines": { "node": "^22.18.0 || ^24.0.0" }`.
+- Why this range: `>=22.18` is the strictest floor in the lockfile (`hashery`, `hookified`, via
+  ESLint 10). The upper bound is deliberate. Vercel treats `engines.node` as an override of the
+  project's Node.js setting and resolves a range to the newest major it offers, so an open
+  `>=` range could move production builds off 24.x without a change to the Vercel project.
+- Rule: raising the portal to a new Node major is a two-place change — this range and the
+  Vercel project setting — made together, with the preview build log checked for the Node
+  version before merge.
+- Lockfiles: `package-lock.json` records the range on the root package; `pnpm-lock.yaml` does not
+  record engines and is unchanged.
+
+## [2026-12-21 06:45] Silent four-day outage: over-limit source sheet + failed session exiting 0 (PR #463).
+
+- Incident: weekly-excel runs #3486 (2026-12-16 23:07Z) to #3514 all aborted about 57 s in and
+  all showed green. One Intake Promax source sheet had grown to 5,909 rows x 85 columns =
+  502,265 cells. Smartsheet answers every UNPAGED `get_sheet` on a sheet over 500,000 cells with
+  API 5732 (HTTP 400, `shouldRetry` false), including `row_numbers`, `column_ids` and
+  `rows_modified_since` reads. Discovery's validation read failed, the INC-05 fail-closed guard
+  raised, and nothing was purged, generated or uploaded. Six manual `RESET_HASH_HISTORY` runs
+  aborted the same way before the purge.
+- Root cause 1 (visibility): `main()`'s general `except Exception` handler (and the
+  `FileNotFoundError` one) logged, captured to Sentry and wrote `run_ledger` `failed`, then
+  returned, so the process exited 0. Fix: both end with `raise SystemExit(1) from None`; the
+  `finally` still runs first. `tests/test_session_failure_exit_code.py`.
+- Root cause 2 (availability): no read path survived 5732. Fix: `pipeline/retry.py` gains
+  `is_cell_limit_error` and `get_sheet_paged`; discovery validation retries as
+  `page_size=3, page=1`, the full fetch retries through `get_sheet_paged`. Both only on 5732;
+  every other error keeps its old path. `tests/test_cell_limit_paged_read.py`.
+- Verified against the live sheet (read-only, 2026-12-21) before any change to it:
+  - unpaged reads return 5732; `pageSize` + `page` reads return 200 with the same rows;
+  - one paged read returned 5,909 of 5,909 unique rows in 3 pages (7.7 s);
+  - every page carries the sheet `version` and `totalRowCount`;
+  - Smartsheet pages by row POSITION and filters inside the page: a `rowsModifiedSince`
+    read returned 0 rows on page 1 and 20 on page 2.
+- RULE - a failed session must exit non-zero. Any new `except` clause on `main()`'s outer `try`
+  ends in `raise SystemExit(1) from None` (pinned by an AST test). Recording a failure in logs,
+  Sentry and `run_ledger` is not enough: operators watch the Actions colour.
+- RULE - paged reads never stop at a short or empty page. Read `ceil(total_row_count /
+  page_size)` pages. Fail closed when page versions differ or an unfiltered read does not add
+  up to `total_row_count`: `get_sheet_paged` re-reads up to 3 times, then raises, so the
+  caller sees a failed read and never a short row set. A page 1 without `total_row_count`
+  is the same failure, except on an `if_version_after` probe, whose unchanged answer is
+  abbreviated by design. A page 1 without a sheet `version` fails too: two missing versions
+  would compare equal and hide an edit between pages.
+- RULE - a failed paged read of an over-limit sheet aborts the run (Greptile P1, PR #463).
+  `get_all_source_rows` raises after the pool drains, before the caller reaches purge or
+  generation. The legacy per-sheet handler would otherwise drop the sheet and let a Work
+  Request shared with other sheets regenerate without its billing rows; before the paged
+  fallback such a sheet stopped the run in discovery, and that outcome is kept. Other
+  per-sheet fetch failures keep the legacy drop-and-continue contract (pre-existing).
+- RULE - cells are rows x columns, empty cells included. Adding template columns to a large
+  sheet can push it over the cap without a single new row. Discovery now warns at 90%
+  (`🧱 Sheet near cell limit`). On 2026-12-21 three source sheets were at 97% or more.
+- RULE - every unpaged `get_sheet` on a source sheet needs the 5732 fallback, not only the
+  row fetch (Greptile P2, PR #463). The pilot colour read (`attach_group_styles`) made the
+  same unpaged call, so an over-limit sheet's rows would have lost their fill and font
+  colours; it now falls back to `get_sheet_paged`, once per sheet with no row filter
+  (a filtered paged read still walks every page, so paging per row-id chunk multiplies calls). Colours stay presentation-only: a failed
+  paged colour read leaves the rows plain and never fails the run.
+- RULE - a green run proves the sheets were read, not that every report was written. A group
+  can fail to generate or upload without failing the session: check `groups_errored` and the
+  generated/uploaded counts in `run_summary.json`.
+- Operator-visible: a missing `SMARTSHEET_API_TOKEN` outside `TEST_MODE` is a session failure
+  and now exits 1 too. Four `RunLedgerFailurePathTests` asserted the old "main() swallows the
+  exception" behaviour and now assert `SystemExit(1)`; their ledger assertions are unchanged.
+- Not changed: the INC-05 guard (a sheet that cannot be read at all still aborts the run), the
+  delta-read path (off in production; it escalates to the full read), hashing, grouping,
+  filenames, uploads. Skipping an over-limit sheet was rejected: it would upload short billing
+  files for every group that sheet feeds.
+
