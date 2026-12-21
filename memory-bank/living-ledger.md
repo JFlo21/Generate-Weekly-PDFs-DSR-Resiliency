@@ -10166,3 +10166,45 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   version before merge.
 - Lockfiles: `package-lock.json` records the range on the root package; `pnpm-lock.yaml` does not
   record engines and is unchanged.
+
+## [2026-12-21 06:45] Silent four-day outage: over-limit source sheet + failed session exiting 0 (PR #463).
+
+- Incident: weekly-excel runs #3486 (2026-12-16 23:07Z) to #3514 all aborted about 57 s in and
+  all showed green. One Intake Promax source sheet had grown to 5,909 rows x 85 columns =
+  502,265 cells. Smartsheet answers every UNPAGED `get_sheet` on a sheet over 500,000 cells with
+  API 5732 (HTTP 400, `shouldRetry` false), including `row_numbers`, `column_ids` and
+  `rows_modified_since` reads. Discovery's validation read failed, the INC-05 fail-closed guard
+  raised, and nothing was purged, generated or uploaded. Six manual `RESET_HASH_HISTORY` runs
+  aborted the same way before the purge.
+- Root cause 1 (visibility): `main()`'s general `except Exception` handler (and the
+  `FileNotFoundError` one) logged, captured to Sentry and wrote `run_ledger` `failed`, then
+  returned, so the process exited 0. Fix: both end with `raise SystemExit(1) from None`; the
+  `finally` still runs first. `tests/test_session_failure_exit_code.py`.
+- Root cause 2 (availability): no read path survived 5732. Fix: `pipeline/retry.py` gains
+  `is_cell_limit_error` and `get_sheet_paged`; discovery validation retries as
+  `page_size=3, page=1`, the full fetch retries through `get_sheet_paged`. Both only on 5732;
+  every other error keeps its old path. `tests/test_cell_limit_paged_read.py`.
+- Verified against the live sheet (read-only, 2026-12-21) before any change to it:
+  - unpaged reads return 5732; `pageSize` + `page` reads return 200 with the same rows;
+  - one paged read returned 5,909 of 5,909 unique rows in 3 pages (7.7 s);
+  - every page carries the sheet `version` and `totalRowCount`;
+  - Smartsheet pages by row POSITION and filters inside the page: a `rowsModifiedSince`
+    read returned 0 rows on page 1 and 20 on page 2.
+- RULE - a failed session must exit non-zero. Any new `except` clause on `main()`'s outer `try`
+  ends in `raise SystemExit(1) from None` (pinned by an AST test). Recording a failure in logs,
+  Sentry and `run_ledger` is not enough: operators watch the Actions colour.
+- RULE - paged reads never stop at a short or empty page. Read `ceil(total_row_count /
+  page_size)` pages. Fail closed when page versions differ or an unfiltered read does not add
+  up to `total_row_count`: `get_sheet_paged` re-reads up to 3 times, then raises, so the
+  caller sees a failed read and never a short row set.
+- RULE - cells are rows x columns, empty cells included. Adding template columns to a large
+  sheet can push it over the cap without a single new row. Discovery now warns at 90%
+  (`🧱 Sheet near cell limit`). On 2026-12-21 three source sheets were at 97% or more.
+- Operator-visible: a missing `SMARTSHEET_API_TOKEN` outside `TEST_MODE` is a session failure
+  and now exits 1 too. Four `RunLedgerFailurePathTests` asserted the old "main() swallows the
+  exception" behaviour and now assert `SystemExit(1)`; their ledger assertions are unchanged.
+- Not changed: the INC-05 guard (a sheet that cannot be read at all still aborts the run), the
+  delta-read path (off in production; it escalates to the full read), hashing, grouping,
+  filenames, uploads. Skipping an over-limit sheet was rejected: it would upload short billing
+  files for every group that sheet feeds.
+

@@ -37,6 +37,9 @@ python generate_weekly_pdfs.py
 
 ## Interpreting a failed run
 
+**Owned by:** Python billing pipeline (`generate_weekly_pdfs.py` + GitHub
+Actions).
+
 1. Open the failed workflow run in the Actions tab.
 2. Check the "Run system health check" / "Generate reports" step logs.
 3. Download the `Manifest-…` artifact — the JSON summary tells you how
@@ -47,6 +50,38 @@ python generate_weekly_pdfs.py
    every run (the local discovery cache was retired in PR #373). If a
    sheet still isn't found, check the folder membership and column
    mapping instead.
+6. A session-level failure fails the "Generate reports" step, so the
+   run shows red. Search the step log for `💥 Session failed` to get
+   the cause. `Source-sheet validation failed for N sheet(s)` means
+   discovery could not read a source sheet and stopped the run before
+   any purge, generation or upload; the sheet IDs are in the message.
+   Fix the sheet and re-run. No reset is needed, because nothing was
+   written.
+
+A run that finishes in under two minutes did not generate reports,
+whatever colour it shows. Before PR #463 a failed session still exited
+0, so such runs showed green.
+
+## Source sheet at Smartsheet's cell limit
+
+**Owned by:** Python billing pipeline for the warning; the sheet owner
+in Smartsheet for the fix.
+
+Smartsheet caps a sheet at 500,000 cells (rows × columns, empty cells
+included). Past the cap it refuses ordinary reads with API error 5732.
+
+- `🧱 Sheet near cell limit` (WARNING, discovery): the sheet is at 90%
+  or more. Nothing is broken yet. Start a new intake sheet, or archive
+  rows or delete unused columns on this one.
+- `🧱 Sheet over cell limit` (WARNING, discovery and fetch): the run
+  read the sheet in pages and billing output is complete. Sentry gets
+  one warning tagged `error_location=sheet_over_cell_limit` with the
+  sheet ID. Bring the sheet back under the cap.
+- Never delete a column the pipeline maps (the Job # columns, the
+  helper columns) or one that another column's formula uses. An empty,
+  unreferenced column is the safe one to remove.
+- Moving rows to a sheet outside the discovery folders removes them
+  from the reports.
 
 ## Restoring from a bad run
 
