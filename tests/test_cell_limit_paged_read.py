@@ -316,7 +316,9 @@ class DiscoveryOverCellLimitTests(_DiscoveryHarness):
             line for line in logs.output if "over cell limit" in line)
         self.assertIn("Intake Sheet", warning)
         self.assertIn("5,909 rows x 85 columns = 502,265 cells", warning)
-        self.assertIn("archive rows or delete unused columns", warning)
+        self.assertIn(
+            "Read in pages this run; archive rows or delete unused "
+            "columns", warning)
 
     def test_over_limit_sheet_raises_a_sentry_warning(self):
         client = self._over_limit_client(
@@ -378,6 +380,16 @@ class DiscoveryCellCapacityWarningTests(_DiscoveryHarness):
 
         self.assertEqual(len(lines), 1)
         self.assertIn("near cell limit", lines[0])
+
+    def test_over_limit_count_without_paging_never_claims_pages(self):
+        # The count says "over" but the unpaged read succeeded: the
+        # line must not tell operators the sheet was read in pages.
+        lines = self._capacity_lines(total_rows=5001, column_count=100)
+
+        self.assertEqual(len(lines), 1)
+        self.assertIn("over cell limit", lines[0])
+        self.assertNotIn("in pages", lines[0])
+        self.assertIn("delete unused columns", lines[0])
 
     def test_response_without_a_row_total_logs_nothing(self):
         sheet = self._validation_sheet()

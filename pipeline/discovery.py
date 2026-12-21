@@ -213,7 +213,9 @@ def _title(t):
 _CELL_CAPACITY_WARN_RATIO = 0.90
 
 
-def _warn_sheet_cell_capacity(sid: Any, sheet: Any) -> None:
+def _warn_sheet_cell_capacity(
+    sid: Any, sheet: Any, *, paged: bool = False,
+) -> None:
     """Log a WARNING when a source sheet nears or passes the cell limit.
 
     Cells are rows x columns, counted empty or not. Past
@@ -221,7 +223,9 @@ def _warn_sheet_cell_capacity(sid: Any, sheet: Any) -> None:
     outage), so operators need the warning before that point. Uses
     only ``total_row_count`` and the column count from the validation
     response already in hand: no extra API call, no row data. A
-    response without usable counts logs nothing.
+    response without usable counts logs nothing. ``paged`` says the
+    validation read needed the paged fallback; only then does the
+    over-limit line say the sheet is read in pages.
     """
     total_rows = getattr(sheet, 'total_row_count', None)
     try:
@@ -245,9 +249,12 @@ def _warn_sheet_cell_capacity(sid: Any, sheet: Any) -> None:
         f"{CELL_LIMIT:,}-cell limit"
     )
     if cells > CELL_LIMIT:
+        how = (
+            "Read in pages this run; archive" if paged else "Archive"
+        )
         logging.warning(
-            f"🧱 Sheet over cell limit: {detail}. Read in pages this "
-            "run; archive rows or delete unused columns on the sheet."
+            f"🧱 Sheet over cell limit: {detail}. {how} rows or "
+            "delete unused columns on the sheet."
         )
     else:
         logging.warning(
@@ -595,6 +602,7 @@ def discover_source_sheets(client):
             # RESILIENCE FIX: retry transient API errors (residual 4000, server
             # timeout, network drop) so a single blip does not silently drop a
             # whole source sheet (and its billing rows). Bounded backoff.
+            _paged_validation = False
             try:
                 sheet = smartsheet_call_with_retry(
                     client.Sheets.get_sheet, sid,
@@ -614,8 +622,10 @@ def discover_source_sheets(client):
                     client.Sheets.get_sheet, sid, page_size=3, page=1,
                     label=f"validate sheet {sid} (paged, over cell limit)",
                 )
+                _paged_validation = True
                 sentry_capture_sheet_over_cell_limit(sid, "discovery")
-            _warn_sheet_cell_capacity(sid, sheet)
+            _warn_sheet_cell_capacity(
+                sid, sheet, paged=_paged_validation)
             cols = sheet.columns
             mapping = {}
             by_title = { _title(c.title): c for c in cols }

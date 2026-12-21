@@ -316,6 +316,11 @@ def get_sheet_paged(
     ``_PAGED_READ_MAX_PASSES`` times, and then raises ``RuntimeError``
     instead of returning a row set that may be incomplete.
 
+    Each page is its own ``smartsheet_call_with_retry`` call with its
+    own ``max_total_sleep``, so a page is as resilient as an unpaged
+    read. The worst-case backoff of one paged read is therefore
+    pages x passes x ``max_total_sleep``, not a single budget.
+
     Args:
         client: Smartsheet SDK client.
         sheet_id: Sheet to read.
