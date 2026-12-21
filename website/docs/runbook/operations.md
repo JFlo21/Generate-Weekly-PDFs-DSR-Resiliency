@@ -76,9 +76,14 @@ included). Past the cap it refuses ordinary reads with API error 5732.
 - `🧱 Sheet near cell limit` (WARNING, discovery): the sheet is at 90%
   or more. Nothing is broken yet. Start a new intake sheet, or archive
   rows or delete unused columns on this one.
-- `🧱 Sheet over cell limit` (WARNING, discovery and fetch): the run
-  read the sheet in pages and billing output is complete. Sentry gets
-  one warning tagged `error_location=sheet_over_cell_limit` with the
+- `🧱 Sheet over cell limit` (WARNING, discovery): the sheet is past
+  the cap and this run reads it in pages. At this point only a
+  validation page has been read, so the line alone does not show that
+  the full sheet was fetched. `is over Smartsheet's cell limit; reading
+  it in pages` (WARNING, fetch) marks the full paged read starting.
+  Billing output is complete when the run then finishes green; a paged
+  read that fails stops the run (next item). Sentry gets one warning
+  per phase tagged `error_location=sheet_over_cell_limit` with the
   sheet ID. Bring the sheet back under the cap.
 - `Over-cell-limit source sheet(s) could not be read in pages` (session
   failure, red run): the paged read failed or its pages disagreed three

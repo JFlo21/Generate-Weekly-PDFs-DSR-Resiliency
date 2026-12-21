@@ -254,9 +254,11 @@ def sentry_capture_sheet_over_cell_limit(
 ) -> None:
     """PII-safe Sentry warning: a source sheet is over the cell limit.
 
-    The sheet is still read (paged fallback, ``pipeline.retry``), so
-    billing output is complete, but it needs an operator: archive rows
-    or delete unused columns. Tagged
+    The sheet is read through the paged fallback (``pipeline.retry``)
+    and needs an operator: archive rows or delete unused columns. The
+    event alone does not show billing output is complete: the
+    ``discovery`` phase follows a validation page only, and a paged
+    fetch that fails later aborts the session. Tagged
     ``error_location=sheet_over_cell_limit`` so ``before_send_filter``
     strips frame locals exactly as it does for a sheet drop. Sheet id
     and phase only; no sheet name and no row data.
