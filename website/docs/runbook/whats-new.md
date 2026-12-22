@@ -5,55 +5,25 @@ title: What's New
 
 # What's New
 
-_Last updated: December 21, 2026 (updated automatically)_
+_Last updated: December 22, 2026 (updated automatically)_
 
 This page explains what each of our tools does and its recent updates, in everyday language.
-
-<!-- runbook-repo: JFlo21/smartsheet-auditor -->
-## AI powered repository that will look back and check on my smartsheet to analyze for duplications of work requests line items
-
-> ℹ️ **What this system does:** Automated read-only auditor for Smartsheet data that detects duplicate rows, learns patterns over time using machine learning, and publishes a professional audit dashboard to GitHub Pages every week.
-
-### 📋 Changelog — December 21, 2026
-
-- • 📊 Audit: 2026-12-21T06:52:58Z
-- • 📊 Audit: 2026-12-14T06:57:33Z
-
-<!-- /runbook-repo -->
-
-<!-- runbook-repo: JFlo21/Generate-Weekly-PDFs-DSR-Resiliency -->
-## Weekly Billing Reports (DSR Resiliency)
-
-> ℹ️ **What this system does:** Production billing engine that turns Smartsheet field data into polished, audit-ready weekly Excel reports — automatically.
-
-### 📋 Changelog — December 21, 2026
-
-- ✅ Problem fixed: time-limit the Supabase publish step
-- ✅ Problem fixed: reserve upload time in the time budget
-- ✅ Problem fixed: add working ESLint config
-- ✅ Problem fixed: fail failed runs, page over-limit sheets; docs audit
-- 📄 Help guides updated: log d3fb838 &#91;skip ci&#93;
-- ✅ Problem fixed: time-limit the Supabase publish step ()
-- 📄 Help guides updated: automated plain-language update from Notion Worker
-- 📄 Help guides updated: log b7767ff &#91;skip ci&#93;
-
-<!-- /runbook-repo -->
 
 <!-- runbook-repo: JFlo21/linetec-inspector-manifest-generator -->
 ## linetec-inspector-manifest-generator
 
 > ℹ️ **What this system does:** Generates inspector-facing manifest Excel workbooks of ProMax claimed units for the AEP Texas Resiliency / LineTec program — one Work Request (WR) at a time — plus the review-loop variants (GF Review, priced GF, billers/DIF) that grew out of it.
 
-### 📋 Changelog — December 21, 2026
+### 📋 Changelog — December 22, 2026
 
+- • Verify GF inspector handoffs without a Requests receipt on both web rebuilds
+- ✅ Problem fixed: re-read a ProMax partition that is being edited a few more times (BUG-303)
+- ✅ Problem fixed: print no text chosen by a fork (BUG-309)
 - ✅ Problem fixed: Fix repeated GF manifest rebuilds, preserve red edits and prevent duplicate billing
+- ✅ Problem fixed: WR picker usability, and a list reply without a list (BUG-307, BUG-308)
 - • Isolate Codex Cloud instructions and check for concurrent LineTec work
 - ✅ Problem fixed: WR picker list height counts the incomplete-list notice; Pillow joins the test extra (BUG-305, BUG-306)
 - • Keep inspector pole pairs together through ProMax additions (RES-555)
-- • integrate: M009 — merge gsd-path/M009 into master
-- ✅ Problem fixed: read a ProMax partition over the 500,000-cell limit in pages (BUG-302)
-- • Separate pole groups on the inspector Excel Manifest ()
-- 📄 Help guides updated: record the 2026-12-16 Requests-sheet hand corrections and BUG-300, BUG-301
 
 <!-- /runbook-repo -->
 
@@ -63,6 +33,35 @@ This page explains what each of our tools does and its recent updates, in everyd
 > ℹ️ **What this system does:** &gt; 💡 The snake animation above is generated automatically by a GitHub Action — it eats your contribution tiles&#33;
 
 _Running steadily — no meaningful changes were detected in this period._ ✅
+
+<!-- /runbook-repo -->
+
+<!-- runbook-repo: JFlo21/Generate-Weekly-PDFs-DSR-Resiliency -->
+## Weekly Billing Reports (DSR Resiliency)
+
+> ℹ️ **What this system does:** Production billing engine that turns Smartsheet field data into polished, audit-ready weekly Excel reports — automatically.
+
+### 📋 Changelog — December 22, 2026
+
+- ✅ Problem fixed: time-limit the Supabase publish step
+- ✅ Problem fixed: reserve upload time in the time budget
+- ✅ Problem fixed: add working ESLint config
+- ✅ Problem fixed: fail failed runs, page over-limit sheets; docs audit
+- 📄 Help guides updated: automated plain-language update from Notion Worker
+- 📄 Help guides updated: log d3fb838 &#91;skip ci&#93;
+- ✅ Problem fixed: time-limit the Supabase publish step ()
+- 📄 Help guides updated: log b7767ff &#91;skip ci&#93;
+
+<!-- /runbook-repo -->
+
+<!-- runbook-repo: JFlo21/smartsheet-auditor -->
+## AI powered repository that will look back and check on my smartsheet to analyze for duplications of work requests line items
+
+> ℹ️ **What this system does:** Automated read-only auditor for Smartsheet data that detects duplicate rows, learns patterns over time using machine learning, and publishes a professional audit dashboard to GitHub Pages every week.
+
+### 📋 Changelog — December 22, 2026
+
+- • 📊 Audit: 2026-12-21T06:52:58Z
 
 <!-- /runbook-repo -->
 
@@ -476,7 +475,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Internal Docusaurus 3.x runbook + changelog for the Linetec Resiliency platform.
 
-### 📋 Changelog — December 21, 2026
+### 📋 Changelog — December 22, 2026
 
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
 
@@ -517,3 +516,4 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 _Running steadily — no meaningful changes were detected in this period._ ✅
 
 <!-- /runbook-repo -->
+
