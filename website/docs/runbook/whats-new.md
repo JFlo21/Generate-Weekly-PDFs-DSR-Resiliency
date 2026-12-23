@@ -5,7 +5,7 @@ title: What's New
 
 # What's New
 
-_Last updated: December 22, 2026 (updated automatically)_
+_Last updated: December 23, 2026 (updated automatically)_
 
 This page explains what each of our tools does and its recent updates, in everyday language.
 
@@ -14,16 +14,16 @@ This page explains what each of our tools does and its recent updates, in everyd
 
 > ℹ️ **What this system does:** Generates inspector-facing manifest Excel workbooks of ProMax claimed units for the AEP Texas Resiliency / LineTec program — one Work Request (WR) at a time — plus the review-loop variants (GF Review, priced GF, billers/DIF) that grew out of it.
 
-### 📋 Changelog — December 22, 2026
+### 📋 Changelog — December 23, 2026
 
-- • Verify GF inspector handoffs without a Requests receipt on both web rebuilds
+- ✅ Problem fixed: leave the three formula lookups out of the upsert (BUG-311)
+- 📄 Help guides updated: roll the review log up to its cap of 150 full entries, in one date order
+- 📄 Help guides updated: three learnings — ledger recount, a log in two orders, a uv-managed Python
+- 📄 Help guides updated: rotation follow-up — changelog back to 150 entries, dated corrections from the PR review
+- 📄 Help guides updated: rotate the changelog to its newest 150 entries and the resume file under 500 lines
+- 📄 Help guides updated: prompt audit 2026-12-22 — pole-spacing value in the Excel skill, stale facts and pointers
 - ✅ Problem fixed: re-read a ProMax partition that is being edited a few more times (BUG-303)
-- ✅ Problem fixed: print no text chosen by a fork (BUG-309)
-- ✅ Problem fixed: Fix repeated GF manifest rebuilds, preserve red edits and prevent duplicate billing
-- ✅ Problem fixed: WR picker usability, and a list reply without a list (BUG-307, BUG-308)
-- • Isolate Codex Cloud instructions and check for concurrent LineTec work
-- ✅ Problem fixed: WR picker list height counts the incomplete-list notice; Pillow joins the test extra (BUG-305, BUG-306)
-- • Keep inspector pole pairs together through ProMax additions (RES-555)
+- ✅ Problem fixed: reject conflicting Gen B delivery receipts (RES-571)
 
 <!-- /runbook-repo -->
 
@@ -41,7 +41,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Production billing engine that turns Smartsheet field data into polished, audit-ready weekly Excel reports — automatically.
 
-### 📋 Changelog — December 22, 2026
+### 📋 Changelog — December 23, 2026
 
 - ✅ Problem fixed: time-limit the Supabase publish step
 - ✅ Problem fixed: reserve upload time in the time budget
@@ -59,7 +59,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Automated read-only auditor for Smartsheet data that detects duplicate rows, learns patterns over time using machine learning, and publishes a professional audit dashboard to GitHub Pages every week.
 
-### 📋 Changelog — December 22, 2026
+### 📋 Changelog — December 23, 2026
 
 - • 📊 Audit: 2026-12-21T06:52:58Z
 
@@ -475,7 +475,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Internal Docusaurus 3.x runbook + changelog for the Linetec Resiliency platform.
 
-### 📋 Changelog — December 22, 2026
+### 📋 Changelog — December 23, 2026
 
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
 
