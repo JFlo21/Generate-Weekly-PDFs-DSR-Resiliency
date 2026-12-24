@@ -5,7 +5,7 @@ title: What's New
 
 # What's New
 
-_Last updated: December 23, 2026 (updated automatically)_
+_Last updated: December 24, 2026 (updated automatically)_
 
 This page explains what each of our tools does and its recent updates, in everyday language.
 
@@ -14,16 +14,25 @@ This page explains what each of our tools does and its recent updates, in everyd
 
 > ℹ️ **What this system does:** Generates inspector-facing manifest Excel workbooks of ProMax claimed units for the AEP Texas Resiliency / LineTec program — one Work Request (WR) at a time — plus the review-loop variants (GF Review, priced GF, billers/DIF) that grew out of it.
 
-### 📋 Changelog — December 23, 2026
+### 📋 Changelog — December 24, 2026
 
-- ✅ Problem fixed: leave the three formula lookups out of the upsert (BUG-311)
-- 📄 Help guides updated: roll the review log up to its cap of 150 full entries, in one date order
-- 📄 Help guides updated: three learnings — ledger recount, a log in two orders, a uv-managed Python
-- 📄 Help guides updated: rotation follow-up — changelog back to 150 entries, dated corrections from the PR review
-- 📄 Help guides updated: rotate the changelog to its newest 150 entries and the resume file under 500 lines
-- 📄 Help guides updated: prompt audit 2026-12-22 — pole-spacing value in the Excel skill, stale facts and pointers
-- ✅ Problem fixed: re-read a ProMax partition that is being edited a few more times (BUG-303)
-- ✅ Problem fixed: reject conflicting Gen B delivery receipts (RES-571)
+- • Rename notify runbook workflow file
+- 📄 Help guides updated: two comments say what the web init keeps out of an event and when tracing is on
+- 🔧 Behind-the-scenes maintenance to keep things running smoothly
+- ✅ Problem fixed: BUG-312 and BUG-313, GF Return follow-up 1 (starts from PR 's branch)
+- ✅ Problem fixed: the Output Log backfill no longer adds a second ledger row at a recorded version (BUG-314)
+- ✨ New capability: opt-in tracing for the web app and the worker, off by default
+- • Separate pole groups on the inspector Excel Manifest ()
+- ✅ Problem fixed: finish a GF Return on the approval's own Gen B mint (BUG-304)
+
+<!-- /runbook-repo -->
+
+<!-- runbook-repo: JFlo21/claudeos -->
+## ClaudeOS portable global config (skills, agents, hooks, launchers, bootstrap)
+
+> ℹ️ **What this system does:** ClaudeOS portable global config (skills, agents, hooks, launchers, bootstrap)
+
+_Running steadily — no meaningful changes were detected in this period._ ✅
 
 <!-- /runbook-repo -->
 
@@ -41,7 +50,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Production billing engine that turns Smartsheet field data into polished, audit-ready weekly Excel reports — automatically.
 
-### 📋 Changelog — December 23, 2026
+### 📋 Changelog — December 24, 2026
 
 - ✅ Problem fixed: time-limit the Supabase publish step
 - ✅ Problem fixed: reserve upload time in the time budget
@@ -59,18 +68,9 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Automated read-only auditor for Smartsheet data that detects duplicate rows, learns patterns over time using machine learning, and publishes a professional audit dashboard to GitHub Pages every week.
 
-### 📋 Changelog — December 23, 2026
+### 📋 Changelog — December 24, 2026
 
 - • 📊 Audit: 2026-12-21T06:52:58Z
-
-<!-- /runbook-repo -->
-
-<!-- runbook-repo: JFlo21/claudeos -->
-## ClaudeOS portable global config (skills, agents, hooks, launchers, bootstrap)
-
-> ℹ️ **What this system does:** ClaudeOS portable global config (skills, agents, hooks, launchers, bootstrap)
-
-_Running steadily — no meaningful changes were detected in this period._ ✅
 
 <!-- /runbook-repo -->
 
@@ -475,7 +475,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Internal Docusaurus 3.x runbook + changelog for the Linetec Resiliency platform.
 
-### 📋 Changelog — December 23, 2026
+### 📋 Changelog — December 24, 2026
 
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
 
