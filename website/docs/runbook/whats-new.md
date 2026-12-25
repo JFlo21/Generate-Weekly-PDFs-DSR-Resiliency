@@ -5,36 +5,9 @@ title: What's New
 
 # What's New
 
-_Last updated: December 24, 2026 (updated automatically)_
+_Last updated: December 25, 2026 (updated automatically)_
 
 This page explains what each of our tools does and its recent updates, in everyday language.
-
-<!-- runbook-repo: JFlo21/linetec-inspector-manifest-generator -->
-## linetec-inspector-manifest-generator
-
-> ℹ️ **What this system does:** Generates inspector-facing manifest Excel workbooks of ProMax claimed units for the AEP Texas Resiliency / LineTec program — one Work Request (WR) at a time — plus the review-loop variants (GF Review, priced GF, billers/DIF) that grew out of it.
-
-### 📋 Changelog — December 24, 2026
-
-- • Rename notify runbook workflow file
-- 📄 Help guides updated: two comments say what the web init keeps out of an event and when tracing is on
-- 🔧 Behind-the-scenes maintenance to keep things running smoothly
-- ✅ Problem fixed: BUG-312 and BUG-313, GF Return follow-up 1 (starts from PR 's branch)
-- ✅ Problem fixed: the Output Log backfill no longer adds a second ledger row at a recorded version (BUG-314)
-- ✨ New capability: opt-in tracing for the web app and the worker, off by default
-- • Separate pole groups on the inspector Excel Manifest ()
-- ✅ Problem fixed: finish a GF Return on the approval's own Gen B mint (BUG-304)
-
-<!-- /runbook-repo -->
-
-<!-- runbook-repo: JFlo21/claudeos -->
-## ClaudeOS portable global config (skills, agents, hooks, launchers, bootstrap)
-
-> ℹ️ **What this system does:** ClaudeOS portable global config (skills, agents, hooks, launchers, bootstrap)
-
-_Running steadily — no meaningful changes were detected in this period._ ✅
-
-<!-- /runbook-repo -->
 
 <!-- runbook-repo: JFlo21/JFlo21 -->
 ## JFlo21
@@ -45,12 +18,30 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 <!-- /runbook-repo -->
 
+<!-- runbook-repo: JFlo21/linetec-inspector-manifest-generator -->
+## linetec-inspector-manifest-generator
+
+> ℹ️ **What this system does:** Generates inspector-facing manifest Excel workbooks of ProMax claimed units for the AEP Texas Resiliency / LineTec program — one Work Request (WR) at a time — plus the review-loop variants (GF Review, priced GF, billers/DIF) that grew out of it.
+
+### 📋 Changelog — December 25, 2026
+
+- 📄 Help guides updated: the inspector workbook has a 16-column Manifest tab
+- 🔧 Behind-the-scenes maintenance to keep things running smoothly
+- • Use the GF quantity for matching ProMax claims across returns and refreshes
+- ✅ Problem fixed: the correction window counts only GF Returns of the same manifest (BUG-316; starts from PR 's branch)
+- 📄 Help guides updated: replace GitNexus with Graphify in the agent instructions
+- 📄 Help guides updated: check the agent-facing docs against the code
+- • Rename notify runbook workflow file
+- 📄 Help guides updated: two comments say what the web init keeps out of an event and when tracing is on
+
+<!-- /runbook-repo -->
+
 <!-- runbook-repo: JFlo21/Generate-Weekly-PDFs-DSR-Resiliency -->
 ## Weekly Billing Reports (DSR Resiliency)
 
 > ℹ️ **What this system does:** Production billing engine that turns Smartsheet field data into polished, audit-ready weekly Excel reports — automatically.
 
-### 📋 Changelog — December 24, 2026
+### 📋 Changelog — December 25, 2026
 
 - ✅ Problem fixed: time-limit the Supabase publish step
 - ✅ Problem fixed: reserve upload time in the time budget
@@ -63,12 +54,21 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 <!-- /runbook-repo -->
 
+<!-- runbook-repo: JFlo21/claudeos -->
+## ClaudeOS portable global config (skills, agents, hooks, launchers, bootstrap)
+
+> ℹ️ **What this system does:** ClaudeOS portable global config (skills, agents, hooks, launchers, bootstrap)
+
+_Running steadily — no meaningful changes were detected in this period._ ✅
+
+<!-- /runbook-repo -->
+
 <!-- runbook-repo: JFlo21/smartsheet-auditor -->
 ## AI powered repository that will look back and check on my smartsheet to analyze for duplications of work requests line items
 
 > ℹ️ **What this system does:** Automated read-only auditor for Smartsheet data that detects duplicate rows, learns patterns over time using machine learning, and publishes a professional audit dashboard to GitHub Pages every week.
 
-### 📋 Changelog — December 24, 2026
+### 📋 Changelog — December 25, 2026
 
 - • 📊 Audit: 2026-12-21T06:52:58Z
 
@@ -475,7 +475,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Internal Docusaurus 3.x runbook + changelog for the Linetec Resiliency platform.
 
-### 📋 Changelog — December 24, 2026
+### 📋 Changelog — December 25, 2026
 
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
 
