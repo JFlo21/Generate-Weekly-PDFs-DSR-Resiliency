@@ -4,8 +4,7 @@ Weekly PDF Generator with Complete Fixes
 Generates Excel reports from Smartsheet data for weekly billing periods.
 
 FIXES IMPLEMENTED:
-- WR 90093002 Excel generation fix
-- WR 89954686 specific handling 
+- Historical per-WR Excel generation fixes (folded into the general path)
 - Proper file deletion logic
 - Complete audit system integration
 - All incomplete code sections completed
@@ -13,39 +12,16 @@ FIXES IMPLEMENTED:
 
 import os
 import datetime
-import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import re
-import hashlib
-from datetime import timedelta
 import logging
-from dateutil import parser
 import smartsheet
-import openpyxl
-from openpyxl.styles import Font, numbers, Alignment, PatternFill
-from openpyxl.drawing.image import Image
-import collections
+import smartsheet.exceptions as ss_exc
+
 from dotenv import load_dotenv
-import sentry_sdk
-from sentry_sdk.integrations.logging import LoggingIntegration
-from sentry_sdk.integrations.threading import ThreadingIntegration
-from sentry_sdk.crons import capture_checkin
-from sentry_sdk.crons.consts import MonitorStatus
-import traceback
-import sys
-import inspect
-import json
 import signal
-import csv
 
 # Load environment variables
 load_dotenv()
 
-# PERFORMANCE: Pre-compiled regex patterns (avoid repeated compilation in hot paths)
-_RE_SANITIZE_IDENTIFIER = re.compile(r'[^\w\-@.]')
-_RE_SANITIZE_HELPER_NAME = re.compile(r'[^\w\-]')
-_RE_EXTRACT_NUMBERS = re.compile(r'[^0-9.\-]')
-_RE_ISO_DATE_PREFIX = re.compile(r'^\d{4}-\d{2}-\d{2}')
 
 # Suppress BrokenPipeError when piping output (e.g. | head, | grep -m) so it doesn't surface as an exception
 try:
@@ -67,10 +43,38 @@ except ImportError as e:
         def audit_financial_data(self, *args, **kwargs):
             return {"summary": {"risk_level": "UNKNOWN"}}
 
+# Import billing audit attribution snapshot writer (shadow mode).
+# Failures here must NEVER break Excel generation — the writer is a
+# strictly additive, flag-gated, no-op-on-failure surface. Catch
+# broad Exception (not just ImportError) so a runtime error inside
+# billing_audit/* during module init cannot crash the pipeline. We
+# log the class name only to avoid leaking any contextual detail.
+try:
+    from billing_audit import writer as _billing_audit_writer
+    from billing_audit.fingerprint import compute_assignment_fingerprint
+    BILLING_AUDIT_AVAILABLE = True
+    print("❄️ Billing audit snapshot writer loaded successfully")
+except Exception as e:
+    print(
+        "⚠️ Billing audit snapshot writer not available: "
+        f"{type(e).__name__}"
+    )
+    BILLING_AUDIT_AVAILABLE = False
+    # Bind the writer to None on failure so the eager
+    # ``billing_audit_writer=_billing_audit_writer`` reference at the
+    # ``_resolve_unchanged_for_skip`` call site (gated only by
+    # ``_history_eligible_for_skip``, NOT by BILLING_AUDIT_AVAILABLE)
+    # degrades to None instead of raising NameError. The consumer's
+    # ``_writer is not None`` guard then falls back to the JSON cache.
+    # This preserves the no-op-on-failure invariant above. The
+    # success-path import binds this name to a Module, so mypy flags
+    # the None rebind; None is exactly the graceful-degradation
+    # sentinel the consumer guard expects, hence the inline ignore.
+    _billing_audit_writer = None  # type: ignore[assignment]
+
 # 🎯 SHOW OUR FIXES ARE ACTIVE
 print("✅ CRITICAL FIXES APPLIED:")
-print("   • WR 90093002 Excel generation fix - ACTIVE")
-print("   • WR 89954686 specific handling - ACTIVE")
+print("   • Per-WR Excel generation fixes - ACTIVE")
 print("   • MergedCell assignment errors - FIXED")
 print("   • Type ignore comments - APPLIED")
 print("🚀 SYSTEM READY FOR PRODUCTION")
@@ -80,3184 +84,604 @@ print("=" * 60)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logging.getLogger('smartsheet.smartsheet').setLevel(logging.CRITICAL)
 
-# Performance and compatibility settings
-GITHUB_ACTIONS_MODE = os.getenv('GITHUB_ACTIONS') == 'true'
-SKIP_CELL_HISTORY = os.getenv('SKIP_CELL_HISTORY', 'false').lower() == 'true'
 
-# Resiliency grouping mode: controls which Excel variants to generate
-# - "primary": Standard WR-based grouping (one Excel per WR/Week)
-# - "helper": Helper-based grouping (one Excel per WR/Week/Helper)
-# - "both": Generate both primary and helper variants (DEFAULT - always creates primary + helper when helper criteria met)
-RES_GROUPING_MODE = os.getenv('RES_GROUPING_MODE', 'both').lower()
-if RES_GROUPING_MODE not in ('primary', 'helper', 'both'):
-    logging.warning(f"⚠️ Invalid RES_GROUPING_MODE '{RES_GROUPING_MODE}'; defaulting to 'both'")
-    RES_GROUPING_MODE = 'both'
+# -------------------------------------------------------------------------
+# Phase 09 Wave 1: configuration relocated to pipeline/config.py.
+# Imported FIRST so its import-time env parsing / regex compile / folder-ID
+# parsing / startup banners fire in the original order (D-04). load_dotenv()
+# above has already populated os.environ before this import runs.
+# -------------------------------------------------------------------------
+from pipeline import config  # noqa: E402,F401  (import-time env-parse side effects)
+from pipeline.config import (  # noqa: E402
+    API_TOKEN,
+    ATTACHMENT_REQUIRED_FOR_SKIP,
+    ATTRIBUTION_BULK_PREFETCH_FALLBACK,
+    AUDIT_SHEET_ID,
+    DEBUG_ESSENTIAL_ROWS,
+    DEBUG_SAMPLE_ROWS,
+    DISABLE_AUDIT_FOR_TESTING,
+    EXCLUDE_WRS,
+    EXTENDED_CHANGE_DETECTION,
+    FILTER_DIAGNOSTICS,
+    FORCE_GENERATION,
+    FORCE_REDISCOVERY,
+    FOREMAN_DIAGNOSTICS,
+    GITHUB_ACTIONS_MODE,
+    HISTORY_SKIP_ENABLED,
+    KEEP_HISTORICAL_WEEKS,
+    LEGACY_PRIMARY_PARTITION_CLEANUP_ENABLED,
+    LOGO_PATH,
+    LOG_UNKNOWN_COLUMNS,
+    MAX_GROUPS,
+    ORIGINAL_CONTRACT_FOLDER_IDS,
+    OUTPUT_FOLDER,
+    PARALLEL_WORKERS,
+    PARALLEL_WORKERS_DISCOVERY,
+    PER_CELL_DEBUG_ENABLED,
+    PRIMARY_CLAIM_ATTRIBUTION_ENABLED,
+    QUIET_LOGGING,
+    RATE_CUTOFF_DATE,
+    REGEN_WEEKS,
+    REMEDIATE_CLAIMERS,
+    REMEDIATION_DRY_RUN,
+    REMEDIATION_WINDOW_WEEKS,
+    RESET_HASH_HISTORY,
+    RESET_WR_LIST,
+    RES_GROUPING_MODE,
+    SKIP_CELL_HISTORY,
+    SKIP_UPLOAD,
+    SUBCONTRACTOR_FOLDER_IDS,
+    SUBCONTRACTOR_HELPER_CLAIM_ATTRIBUTION_ENABLED,
+    SUBCONTRACTOR_LEGACY_HELPER_CLEANUP_ENABLED,
+    SUBCONTRACTOR_LEGACY_PRIMARY_CLEANUP_ENABLED,
+    SUBCONTRACTOR_RATE_RECALC_PREACCEPTANCE_ENABLED,
+    SUBCONTRACTOR_RATE_VARIANTS_ENABLED,
+    SUPABASE_HASH_STORE_AUTHORITATIVE,
+    SUPABASE_HASH_STORE_WRITE_ENABLED,
+    TARGET_SHEET_ID,
+    TEST_MODE,
+    TIME_BUDGET_MINUTES,
+    UNMAPPED_COLUMN_SAMPLE_LIMIT,
+    VAC_CREW_CLAIM_ATTRIBUTION_ENABLED,
+    VAC_CREW_FOLDER_IDS,
+    VAC_CREW_LEGACY_CLEANUP_ENABLED,
+    VAC_CREW_SHEET_IDS,
+    WR_FILTER,
+    _DaemonThreadPoolExecutor,
+    _RE_EXTRACT_NUMBERS,
+    _RE_ISO_DATE_PREFIX,
+    _RE_SANITIZE_HELPER_NAME,
+    _RE_SANITIZE_IDENTIFIER,
+    _audit_sheet_id_int,
+    _coerce_sheet_id,
+    _cutoff_str,
+    _parse_sheet_ids,
+    _remediation_window_env,
+    _sanitize_csv_path,
+    _target_sheet_id_env,
+)
 
-# Activity log-based foreman assignment has been removed - we now use helper column logic only
+# Constants relocated in later Phase 09 waves (W2 pricing, W3 discovery/fetch,
+# W5 attribution) stay in the facade for now and resolve the config helpers
+# above (``_parse_sheet_ids`` / ``_sanitize_csv_path`` / ``_coerce_sheet_id``)
+# via the re-import block:
 
-# Skip Smartsheet uploads for local testing (files still saved to OUTPUT_FOLDER)
-SKIP_UPLOAD = os.getenv('SKIP_UPLOAD', 'false').lower() == 'true'
 
-# --- CORE CONFIGURATION ---
-API_TOKEN = os.getenv("SMARTSHEET_API_TOKEN")
-# TARGET / AUDIT SHEET CONFIGURATION
-# TARGET_SHEET_ID: destination for generated weekly Excel report attachments
-# AUDIT_SHEET_ID (or legacy BILLING_AUDIT_SHEET_ID): destination for audit rows / stats ONLY
-_target_sheet_id_env = os.getenv("TARGET_SHEET_ID")
-AUDIT_SHEET_ID = os.getenv("AUDIT_SHEET_ID") or os.getenv("BILLING_AUDIT_SHEET_ID")
+# -- Phase 09 W2: pricing relocated to pipeline/pricing.py (D-02) --------
+# Rate loaders, price resolution, the RATE_RECALC legacy gate, and the
+# subcontractor rates table now live in pipeline/pricing.py. Re-imported
+# here (before the import-time rate banners below) so the public surface and
+# the startup banners that report these resolved values stay byte-identical.
+# SUBCONTRACTOR_PPP_SHEET_ID + _RATES_FINGERPRINT stay facade-resident
+# (reload-recompute test / W3 fetch ownership).
+from pipeline.pricing import (  # noqa: E402
+    ARROWHEAD_DISCOUNT,
+    NEW_RATES_CSV,
+    OLD_RATES_CSV,
+    RATE_RECALC_SKIP_ORIGINAL_CONTRACT,
+    RATE_RECALC_WEEKLY_FALLBACK,
+    SUBCONTRACTOR_RATES_CSV,
+    _SUBCONTRACTOR_RATES,
+    _SUBCONTRACTOR_RATES_FINGERPRINT,
+    _SUBCONTRACTOR_RATES_REQUIRED_HEADERS,
+    _compute_rates_fingerprint,
+    _compute_subcontractor_rates_fingerprint,
+    _resolve_cu_code,
+    _resolve_row_price,
+    _strip_csv_fieldnames,
+    _subcontractor_rescue_price,
+    build_cu_to_group_mapping,
+    load_contract_rates,
+    load_new_contract_rates,
+    load_rate_versions,
+    load_subcontractor_rates,
+    parse_price,
+    recalculate_row_price,
+    revert_subcontractor_price,
+)
 
-def _coerce_sheet_id(raw_value, default=None):
-    if not raw_value:
-        return default
-    try:
-        return int(raw_value)
-    except (TypeError, ValueError):
-        logging.warning(f"⚠️ Invalid sheet id value provided: {raw_value}; using default {default}")
-        return default
+# ── Subcontractor rate variants (Phase 1 SUB-01..07) ───────────────────
+# See .planning/phases/01-subcontractor-rate-logic-modification/
+# 01-CONTEXT.md decisions D-03, D-12, D-13. These three env vars
+# scaffold the new ``_AEPBillable`` and ``_ReducedSub`` variant
+# pipeline:
+#
+#   SUBCONTRACTOR_RATES_CSV — path to the operator-managed contract
+#       CSV (17 columns, currency-formatted). Default
+#       ``data/subcontractor_rates.csv``. Resolved through the same
+#       ``_sanitize_csv_path`` helper used by the retired
+#       ``NEW_RATES_CSV`` / ``OLD_RATES_CSV`` env vars, which guards
+#       against directory traversal and symlink escape per the CodeQL
+#       taint-analysis pattern.
+#   SUBCONTRACTOR_PPP_SHEET_ID — second target sheet for ``_ReducedSub``
+#       attachments. Default ``8162920222379908``. Parsed through
+#       ``_coerce_sheet_id`` for parse-error fallback.
+#   SUBCONTRACTOR_RATE_VARIANTS_ENABLED — default-on kill switch for
+#       the entire new variant pipeline. Pattern mirrors
+#       ``RATE_RECALC_SKIP_ORIGINAL_CONTRACT`` and
+#       ``RATE_RECALC_WEEKLY_FALLBACK``. Flipping this to ``0`` /
+#       ``false`` / ``no`` / ``off`` reverts subcontractor-folder
+#       sheets to pre-change behavior on the next run.
+#
+# Per Living Ledger 2026-04-24 14:30: do NOT re-introduce
+# ``RATE_CUTOFF_DATE`` / ``NEW_RATES_CSV`` / ``OLD_RATES_CSV``. The
+# new env vars are the subcontractor-specific replacement.
+SUBCONTRACTOR_PPP_SHEET_ID = _coerce_sheet_id(
+    os.getenv('SUBCONTRACTOR_PPP_SHEET_ID', '8162920222379908'),
+    8162920222379908,
+)
+# Phase 01 gap closure (REVIEW-WR-02): treat an explicitly-empty
+# ``SUBCONTRACTOR_PPP_SHEET_ID=''`` as "disable dual routing,"
+# matching the operator-facing documentation in
+# website/docs/reference/environment.md and the operator's likely
+# intent. ``_coerce_sheet_id`` itself stays as-is because it is
+# shared with ``TARGET_SHEET_ID`` where default-fallback is the
+# correct behavior (TARGET_SHEET_ID has no "disabled" state).
+# Setting to ``0`` also disables (already worked pre-fix; the
+# downstream gate ``and SUBCONTRACTOR_PPP_SHEET_ID`` evaluates
+# False on int(0)). After this fix, both ``0`` and ``''`` disable.
+# Any other non-integer / non-empty value falls back to the
+# hardcoded default with the existing _coerce_sheet_id WARNING.
+if os.getenv('SUBCONTRACTOR_PPP_SHEET_ID', '8162920222379908') == '':
+    SUBCONTRACTOR_PPP_SHEET_ID = 0
 
-TARGET_SHEET_ID = _coerce_sheet_id(_target_sheet_id_env, 5723337641643908)
-_audit_sheet_id_int = _coerce_sheet_id(AUDIT_SHEET_ID) if AUDIT_SHEET_ID else None
-
-if _target_sheet_id_env:
-    logging.info(f"🎯 Using target sheet id: {TARGET_SHEET_ID} (from env TARGET_SHEET_ID)")
-else:
-    logging.info(f"🎯 Using default target sheet id: {TARGET_SHEET_ID}")
-
-if _audit_sheet_id_int:
-    logging.info(f"🧾 Audit sheet configured: {_audit_sheet_id_int}")
-else:
-    logging.info("🧾 Audit sheet not configured (set AUDIT_SHEET_ID to enable detailed audit logging to Smartsheet)")
-
-# Export AUDIT_SHEET_ID into env-compatible form for BillingAudit (which reads os.getenv inside its module)
-if _audit_sheet_id_int and not os.getenv("AUDIT_SHEET_ID"):
-    os.environ["AUDIT_SHEET_ID"] = str(_audit_sheet_id_int)
-
-# TARGET_WR_COLUMN_ID removed (unused)
-LOGO_PATH = "LinetecServices_Logo.png"
-OUTPUT_FOLDER = "generated_docs"
-os.makedirs(OUTPUT_FOLDER, exist_ok=True)
-
-# Optional performance/test tuning via environment (must come AFTER OUTPUT_FOLDER defined)
-WR_FILTER = [w.strip() for w in os.getenv('WR_FILTER','').split(',') if w.strip()]
-EXCLUDE_WRS = [w.strip() for w in os.getenv('EXCLUDE_WRS','').split(',') if w.strip()]  # Work Requests to EXCLUDE from generation
-MAX_GROUPS = int(os.getenv('MAX_GROUPS','0') or 0)
-QUIET_LOGGING = os.getenv('QUIET_LOGGING','0').lower() in ('1','true','yes')
-
-# Parallel execution: number of ThreadPoolExecutor workers for concurrent Smartsheet API calls
-# Smartsheet rate limit is 300 req/min (~5/sec). 8 I/O-bound workers stays safely under the limit
-# because each request blocks ~200ms on network I/O; the SDK auto-retries on 429 with backoff.
-PARALLEL_WORKERS = int(os.getenv('PARALLEL_WORKERS', '8') or 8)
-PARALLEL_WORKERS_DISCOVERY = int(os.getenv('PARALLEL_WORKERS_DISCOVERY', '8') or 8)
-
-# Graceful time budget (minutes). When set and running in GitHub Actions, the script will
-# stop processing new groups once this many minutes have elapsed since session start.
-# This prevents the Actions runner from hard-killing the job and losing cache/artifact saves.
-# Set to 0 to disable.  The workflow sets this to ~80min (leaving 10min for artifact/cache steps).
-TIME_BUDGET_MINUTES = int(os.getenv('TIME_BUDGET_MINUTES', '0') or 0)
-
-USE_DISCOVERY_CACHE = os.getenv('USE_DISCOVERY_CACHE','1').lower() in ('1','true','yes')
-# Discovery cache TTL: sheet IDs and column mappings are essentially static.
-# Default to 7 days (10080 min). Set FORCE_REDISCOVERY=true to bypass the cache on demand.
-DISCOVERY_CACHE_TTL_MIN = int(os.getenv('DISCOVERY_CACHE_TTL_MIN','10080') or 10080)
-FORCE_REDISCOVERY = os.getenv('FORCE_REDISCOVERY','false').lower() in ('1','true','yes')
-DISCOVERY_CACHE_PATH = os.path.join(OUTPUT_FOLDER, 'discovery_cache.json')
-# Verbose debug tunables
-DEBUG_SAMPLE_ROWS = int(os.getenv('DEBUG_SAMPLE_ROWS','3') or 3)  # How many initial rows (across all sheets) to show full per-cell mapping
-DEBUG_ESSENTIAL_ROWS = int(os.getenv('DEBUG_ESSENTIAL_ROWS','5') or 5)  # How many initial rows to log essential field summary
-LOG_UNKNOWN_COLUMNS = os.getenv('LOG_UNKNOWN_COLUMNS','1').lower() in ('1','true','yes')  # Summarize unmapped columns once per sheet
-PER_CELL_DEBUG_ENABLED = os.getenv('PER_CELL_DEBUG_ENABLED','1').lower() in ('1','true','yes')  # Master switch
-UNMAPPED_COLUMN_SAMPLE_LIMIT = int(os.getenv('UNMAPPED_COLUMN_SAMPLE_LIMIT','5') or 5)  # Sample values per unmapped column in summary
-# Extended change detection (default ON). When enabled, the data hash used to detect
-# whether an Excel needs regeneration will include additional business fields such as
-# current foreman, dept numbers, scope id, aggregated totals, unique dept list, and row count.
-EXTENDED_CHANGE_DETECTION = os.getenv('EXTENDED_CHANGE_DETECTION','1').lower() in ('1','true','yes')
-FILTER_DIAGNOSTICS = os.getenv('FILTER_DIAGNOSTICS','0').lower() in ('1','true','yes')  # When enabled, logs exclusion reasons counts
-FOREMAN_DIAGNOSTICS = os.getenv('FOREMAN_DIAGNOSTICS','0').lower() in ('1','true','yes')  # When enabled, logs per-WR foreman value distributions & exclusion reasons
-FORCE_GENERATION = os.getenv('FORCE_GENERATION','0').lower() in ('1','true','yes')  # When true, ignore hash short‑circuit and always regenerate
-REGEN_WEEKS = {w.strip() for w in os.getenv('REGEN_WEEKS','').split(',') if w.strip()}  # Comma list of MMDDYY week ending codes to force regenerate
-def _parse_sheet_ids(env_val):
-    """Parse comma-separated sheet IDs, skipping non-integer tokens."""
-    ids = []
-    for s in env_val.split(','):
-        s = s.strip()
-        if not s:
-            continue
-        try:
-            ids.append(int(s))
-        except ValueError:
-            logging.warning(f"Ignoring invalid SUBCONTRACTOR_SHEET_IDS token: {s!r}")
-    return ids
-
-SUBCONTRACTOR_SHEET_IDS = set(_parse_sheet_ids(os.getenv('SUBCONTRACTOR_SHEET_IDS', '')))
-
-# Folder-based discovery: Smartsheet folder IDs whose child sheets should be auto-discovered
-# Subcontractor folders (sheets priced at subcontractor rates, will be reverted to original contract rates)
-SUBCONTRACTOR_FOLDER_IDS = _parse_sheet_ids(os.getenv('SUBCONTRACTOR_FOLDER_IDS', '4232010517505924,2588197684307844'))
-# Original contract folders (sheets already at original contract rates)
-ORIGINAL_CONTRACT_FOLDER_IDS = _parse_sheet_ids(os.getenv('ORIGINAL_CONTRACT_FOLDER_IDS', '7644752003786628,8815193070299012'))
-# Module-level sets populated at runtime by discover_folder_sheets()
-_FOLDER_DISCOVERED_SUB_IDS: set[int] = set()
-_FOLDER_DISCOVERED_ORIG_IDS: set[int] = set()
-
-RESET_HASH_HISTORY = os.getenv('RESET_HASH_HISTORY','0').lower() in ('1','true','yes')  # When true, delete ALL existing WR_*.xlsx attachments & local files first
-RESET_WR_LIST = {w.strip() for w in os.getenv('RESET_WR_LIST','').split(',') if w.strip()}  # When provided, only purge these WR numbers (overrides full reset)
-_env_hist_path = os.getenv('HASH_HISTORY_PATH')
-_default_hist_path = os.path.join(OUTPUT_FOLDER, 'hash_history.json')
-if _env_hist_path:
-    # Only allow the file within OUTPUT_FOLDER (resolve real absolute paths)
-    _norm_path = os.path.normpath(os.path.abspath(os.path.join(OUTPUT_FOLDER, _env_hist_path)))
-    _output_folder_abs = os.path.normpath(os.path.abspath(OUTPUT_FOLDER))
-    if _norm_path.startswith(_output_folder_abs):
-        HASH_HISTORY_PATH = _norm_path
-    else:
-        logging.warning(f"⚠️ HASH_HISTORY_PATH environment variable must resolve within {OUTPUT_FOLDER}. Using default: {_default_hist_path}")
-        HASH_HISTORY_PATH = _default_hist_path
-else:
-    HASH_HISTORY_PATH = _default_hist_path
-HISTORY_SKIP_ENABLED = os.getenv('HISTORY_SKIP_ENABLED','1').lower() in ('1','true','yes')  # Allow skip based on identical stored hash ONLY if attachment still present
-ATTACHMENT_REQUIRED_FOR_SKIP = os.getenv('ATTACHMENT_REQUIRED_FOR_SKIP','1').lower() in ('1','true','yes')  # If true, even identical hash regenerates when attachment missing
-KEEP_HISTORICAL_WEEKS = os.getenv('KEEP_HISTORICAL_WEEKS','0').lower() in ('1','true','yes')  # Preserve attachments for weeks not processed this run
-if EXTENDED_CHANGE_DETECTION:
-    logging.info("🔄 Extended change detection ENABLED (hash includes Foreman, Dept #, Scope, totals, etc.)")
-else:
-    logging.info("ℹ️ Legacy change detection mode (hash limited to core line item fields)")
-if QUIET_LOGGING:
-    logging.getLogger().setLevel(logging.WARNING)
-
-# Test/Production modes (controlled by environment variable TEST_MODE)
-# PRODUCTION BY DEFAULT: set TEST_MODE=true only for maintenance / dry runs.
-TEST_MODE = os.getenv('TEST_MODE', 'false').lower() in ('1','true','yes')
-DISABLE_AUDIT_FOR_TESTING = False  # Audit system ENABLED for production monitoring
-
-# --- SENTRY CONFIGURATION (SDK 2.x) ---
-SENTRY_DSN = os.getenv("SENTRY_DSN")
-
-# Sentry helper functions for enhanced error context
-def sentry_add_breadcrumb(category: str, message: str, level: str = "info", data: dict | None = None):
-    """Add a breadcrumb for execution flow tracking in Sentry dashboard."""
-    if SENTRY_DSN:
-        sentry_sdk.add_breadcrumb(
-            category=category,
-            message=message,
-            level=level,
-            data=data or {}
-        )
-
-def sentry_capture_with_context(exception: Exception, context_name: str | None = None, 
-                                  context_data: dict | None = None, tags: dict | None = None,
-                                  fingerprint: list | None = None):
-    """Capture exception with rich context, tags, and custom fingerprinting.
-    
-    Args:
-        exception: The exception to capture
-        context_name: Name for the context block in Sentry dashboard
-        context_data: Dictionary of contextual data for debugging
-        tags: Additional tags for filtering in Sentry
-        fingerprint: Custom fingerprint for error grouping
-    """
-    if not SENTRY_DSN:
-        return
-    
-    scope = sentry_sdk.get_current_scope()
-    
-    # Add rich context data
-    if context_name and context_data:
-        sentry_sdk.set_context(context_name, context_data)
-    
-    # Add custom tags for filtering
-    if tags:
-        for key, value in tags.items():
-            scope.set_tag(key, str(value))
-    
-    # Set custom fingerprint for error grouping
-    if fingerprint:
-        scope.fingerprint = fingerprint
-    
-    # Capture with full context
-    sentry_sdk.capture_exception(exception)
-
-from typing import Literal
-
-# Log level type for Sentry SDK 2.x
-SentryLogLevel = Literal["fatal", "critical", "error", "warning", "info", "debug"]
-
-def sentry_capture_message_with_context(message: str, level: SentryLogLevel = "error",
-                                         context_name: str | None = None, context_data: dict | None = None,
-                                         tags: dict | None = None):
-    """Capture a message with rich context for Sentry dashboard visibility."""
-    if not SENTRY_DSN:
-        return
-    
-    scope = sentry_sdk.get_current_scope()
-    
-    if context_name and context_data:
-        sentry_sdk.set_context(context_name, context_data)
-    
-    if tags:
-        for key, value in tags.items():
-            scope.set_tag(key, str(value))
-    
-    sentry_sdk.capture_message(message, level=level)
-
-if SENTRY_DSN:
-    sentry_logging = LoggingIntegration(
-        level=logging.INFO,
-        event_level=logging.ERROR
+# Cutoff date for ``_AEPBillable`` variant generation. Awarded to
+# Linetec on 2026-04-12 (subcontractor rate contract). Plan 2 (parser
+# extension) and Plan 3 (variant emission) gate variant emission on
+# ``Snapshot Date >= _AEP_BILLABLE_CUTOFF``. Exposed at module level
+# so downstream plans can reference a single source of truth.
+#
+# Phase 01 gap closure (REVIEW-IN-01): exposed as
+# ``AEP_BILLABLE_CUTOFF`` env var with safe parse + fallback to
+# the contract-award default. Operators can roll forward (or back,
+# for retroactive billing decisions) without a code change.
+# Format: ``YYYY-MM-DD``. Invalid format logs an error and falls
+# back to the default. Default is byte-identical to the pre-fix
+# constant — IN-01 is additive (override path), no behavior
+# regression for the unset / valid-format cases. The ``RATE_CUTOFF_DATE``
+# env var (retired 2026-04-24 14:30) is NOT reused — this is a new
+# distinct env var with explicit subcontractor-variant scope.
+_aep_billable_cutoff_env = os.getenv('AEP_BILLABLE_CUTOFF', '')
+try:
+    _AEP_BILLABLE_CUTOFF = (
+        datetime.datetime.strptime(
+            _aep_billable_cutoff_env, '%Y-%m-%d'
+        ).date()
+        if _aep_billable_cutoff_env
+        else datetime.date(2026, 4, 12)
     )
-    
-    def before_send_filter(event, hint):
-        """Filter out normal Smartsheet 404 errors during cleanup operations.
-        
-        Sentry 2.x compatible: Enriches events with additional context.
-        """
-        # Filter Smartsheet internal logger noise
-        if event.get('logger') == 'smartsheet.smartsheet':
-            return None
-        
-        # Filter out 404 attachment deletion errors (normal operations)
-        if 'exception' in event and event['exception'].get('values'):
-            for exc_value in event['exception']['values']:
-                if exc_value.get('value'):
-                    error_msg = exc_value['value'].lower()
-                    if ("404" in error_msg or "not found" in error_msg) and "attachment" in error_msg:
-                        logging.info("⚠️ Filtered 404 attachment error from Sentry (normal operation)")
-                        return None
-        
-        # Enrich all events with runtime context
-        event.setdefault('contexts', {})
-        event['contexts']['runtime_info'] = {
-            'test_mode': TEST_MODE,
-            'github_actions': bool(os.getenv('GITHUB_ACTIONS')),
-            'max_groups': MAX_GROUPS,
-            'extended_change_detection': EXTENDED_CHANGE_DETECTION,
-            'python_version': sys.version,
-        }
-        
-        return event
-    
-    def traces_sampler(sampling_context):
-        """Dynamic sampling for performance tracing based on operation type."""
-        # Always trace errors
-        if sampling_context.get('parent_sampled'):
-            return 1.0
-        
-        # Sample main operations at 100% for full visibility
-        transaction_name = sampling_context.get('transaction_context', {}).get('name', '')
-        if 'excel_generation' in transaction_name or 'main' in transaction_name:
-            return 1.0
-        
-        # Sample other operations at 50%
-        return 0.5
-    
-    try:
-        sentry_sdk.init(
-            dsn=SENTRY_DSN,
-            integrations=[
-                sentry_logging,
-                ThreadingIntegration(propagate_hub=True),
-            ],
-            # Performance monitoring
-            traces_sample_rate=1.0,
-            traces_sampler=traces_sampler,
-            profiles_sample_rate=0.5,  # SDK 2.x: No longer experimental
-            
-            # Environment configuration
-            environment=os.getenv("ENVIRONMENT", "production"),
-            release=os.getenv("RELEASE", "weekly-excel-generator@1.0.0"),
-            server_name=os.getenv("HOSTNAME", "local"),
-            
-            # Error enrichment
-            before_send=before_send_filter,
-            attach_stacktrace=True,
-            include_local_variables=True,  # SDK 2.x: Replaces with_locals
-            max_breadcrumbs=100,
-            
-            # Request handling (SDK 2.x syntax)
-            max_request_body_size="medium",  # SDK 2.x: Replaces request_bodies
-            
-            # Enable source context for better stack traces
-            include_source_context=True,
-            
-            # Shutdown timeout for graceful error flushing
-            shutdown_timeout=5,
+except ValueError:
+    logging.error(
+        f"⚠️ Invalid AEP_BILLABLE_CUTOFF format: "
+        f"{_aep_billable_cutoff_env!r}; expected YYYY-MM-DD. "
+        f"Falling back to default 2026-04-12."
+    )
+    _AEP_BILLABLE_CUTOFF = datetime.date(2026, 4, 12)
+
+if RATE_CUTOFF_DATE:
+    logging.info(f"📊 Rate contract versioning ENABLED: cutoff date = {RATE_CUTOFF_DATE.isoformat()}")
+    # The CSV-side rate recalc was retired in production on
+    # 2026-04-24 because Smartsheet now emits the authoritative
+    # Units Total Price natively for ORIGINAL_CONTRACT_FOLDER_IDS
+    # post-cutoff rows. The production workflow pins
+    # RATE_CUTOFF_DATE='' so this branch should not fire on
+    # scheduled runs anymore. If it DOES fire, something has
+    # bypassed the workflow pinning (local dev shell, an ad-hoc
+    # script, a re-introduced repo Variable) — surface that loudly
+    # so operators can double-check the pricing source before
+    # trusting the output.
+    logging.warning(
+        "⚠️ RATE_CUTOFF_DATE is set, but the Python CSV-side rate "
+        "recalc feature has been retired — Smartsheet now emits "
+        "the authoritative Units Total Price natively on "
+        "ORIGINAL_CONTRACT_FOLDER_IDS sheets, and the production "
+        "workflow pins RATE_CUTOFF_DATE='' as of 2026-04-24. "
+        "Unset RATE_CUTOFF_DATE to silence this warning. See "
+        "CLAUDE.md Living Ledger entry [2026-04-24] for context."
+    )
+    if RATE_RECALC_WEEKLY_FALLBACK:
+        logging.info(
+            "📊 Rate recalc Weekly-Ref-Date fallback ENABLED "
+            "(blank Snapshot Date → use Weekly Reference Logged Date for cutoff gate)"
         )
-        
-        # Set user context (SDK 2.x: top-level API)
-        sentry_sdk.set_user({
-            "id": "excel_generator",
-            "username": "weekly_pdf_generator",
-            "segment": "billing_automation"
-        })
-        
-        # Set global tags for all events (SDK 2.x: top-level API)
-        sentry_sdk.set_tag("component", "excel_generation")
-        sentry_sdk.set_tag("process", "weekly_reports")
-        sentry_sdk.set_tag("test_mode", str(TEST_MODE))
-        sentry_sdk.set_tag("github_actions", str(bool(os.getenv('GITHUB_ACTIONS'))))
-        
-        # Set initial context (SDK 2.x: top-level API)
-        sentry_sdk.set_context("configuration", {
-            "max_groups": MAX_GROUPS,
-            "extended_change_detection": EXTENDED_CHANGE_DETECTION,
-            "use_discovery_cache": USE_DISCOVERY_CACHE,
-            "force_generation": FORCE_GENERATION,
-            "wr_filter": WR_FILTER,
-        })
-        
-        logger = logging.getLogger(__name__)
-        logging.info("🛡️ Sentry.io error monitoring initialized (SDK 2.x)")
-    except Exception as e:
-        logging.warning(f"⚠️ Sentry initialization failed: {e}")
-        logger = logging.getLogger(__name__)
+    else:
+        logging.info("📊 Rate recalc Weekly-Ref-Date fallback DISABLED (RATE_RECALC_WEEKLY_FALLBACK=false)")
+    if RATE_RECALC_SKIP_ORIGINAL_CONTRACT:
+        logging.info(
+            "📊 Rate recalc ORIGINAL_CONTRACT folder skip ENABLED "
+            "(sheets discovered via ORIGINAL_CONTRACT_FOLDER_IDS keep "
+            "Smartsheet-native Units Total Price, no CSV-side recalc)"
+        )
+    else:
+        logging.info(
+            "📊 Rate recalc ORIGINAL_CONTRACT folder skip DISABLED "
+            "(RATE_RECALC_SKIP_ORIGINAL_CONTRACT=false) — recalc will "
+            "run on original-contract folder sheets too"
+        )
 else:
-    logger = logging.getLogger(__name__)
-    logging.warning("⚠️ SENTRY_DSN not configured - error monitoring disabled")
+    logging.info("📊 Rate contract versioning DISABLED (RATE_CUTOFF_DATE not set)")
+
+# Subcontractor rate variants startup banner (Phase 1 D-13). The
+# fingerprint line is appended later in the rate-loading section once
+# ``_SUBCONTRACTOR_RATES_FINGERPRINT`` has been computed by Task 2's
+# module-level loader call — see ``load_subcontractor_rates`` below.
+# These banner lines embed NO row content (just resolved config
+# values), so per D-22 no ``_PII_LOG_MARKERS`` extension is required.
+if SUBCONTRACTOR_RATE_VARIANTS_ENABLED:
+    logging.info(
+        "📊 Subcontractor rate variants ENABLED "
+        f"(SUBCONTRACTOR_RATES_CSV='{SUBCONTRACTOR_RATES_CSV}', "
+        f"SUBCONTRACTOR_PPP_SHEET_ID={SUBCONTRACTOR_PPP_SHEET_ID})"
+    )
+else:
+    logging.info(
+        "📊 Subcontractor rate variants DISABLED "
+        "(SUBCONTRACTOR_RATE_VARIANTS_ENABLED=false)"
+    )
+
+# Phase 01 gap closure (REVIEW-WR-02): name the PPP-routing
+# state explicitly so operators tailing the startup banner see
+# the resolved active value (or "DISABLED") without inferring
+# from the integer 0. Purely additive — does not replace the
+# existing banner block above. Only emitted when the umbrella
+# variants kill switch is ON (when off, PPP routing is moot).
+if SUBCONTRACTOR_RATE_VARIANTS_ENABLED and SUBCONTRACTOR_PPP_SHEET_ID:
+    logging.info(
+        f"📊 Subcontractor PPP routing ENABLED "
+        f"(target sheet id: {SUBCONTRACTOR_PPP_SHEET_ID})"
+    )
+elif SUBCONTRACTOR_RATE_VARIANTS_ENABLED:
+    logging.info(
+        "📊 Subcontractor PPP routing DISABLED "
+        "(SUBCONTRACTOR_PPP_SHEET_ID='' or 0)"
+    )
+
+# Phase 01 gap closure (REVIEW-IN-01): name the resolved AEP cutoff
+# in the startup banner so operators tailing the log see the active
+# value at a glance. Only emitted when the umbrella variants kill
+# switch is ON (when off, the cutoff is moot — no _AEPBillable
+# variant emission occurs regardless of the cutoff value).
+if SUBCONTRACTOR_RATE_VARIANTS_ENABLED:
+    logging.info(
+        f"📊 AEP Billable cutoff: {_AEP_BILLABLE_CUTOFF.isoformat()} "
+        f"({'env override' if _aep_billable_cutoff_env else 'default'})"
+    )
+
+# Phase 1.1 Bug A: surface the resolved kill-switch state at startup
+# so operators grepping the banner can see the active feature state
+# at a glance (per [2026-04-23 00:00] ledger rule 3). Banner body
+# carries no row PII (just the resolved bool value) — no marker
+# required.
+logging.info(
+    f"📋 SUBCONTRACTOR_RATE_RECALC_PREACCEPTANCE_ENABLED="
+    f"{SUBCONTRACTOR_RATE_RECALC_PREACCEPTANCE_ENABLED}"
+)
+
+# Phase 1.1 Bug C: surface resolved kill-switch state at startup
+# so operators grepping the banner can see the active feature state
+# at a glance.
+logging.info(
+    f"📋 SUBCONTRACTOR_HELPER_CLAIM_ATTRIBUTION_ENABLED="
+    f"{SUBCONTRACTOR_HELPER_CLAIM_ATTRIBUTION_ENABLED}"
+)
+
+# Phase 1.1 UAT gap closure (SUB-09 helper dimension): surface resolved
+# kill-switch state at startup so operators grepping the banner can see
+# the active feature state at a glance (per [2026-04-23 00:00] ledger
+# rule 3). Banner body carries no row PII (just the resolved bool).
+logging.info(
+    f"📋 SUBCONTRACTOR_LEGACY_HELPER_CLEANUP_ENABLED="
+    f"{SUBCONTRACTOR_LEGACY_HELPER_CLEANUP_ENABLED}"
+)
+
+# Subproject B: surface resolved kill-switch state at startup so
+# operators grepping the banner see the active feature state at a
+# glance. Banner body carries no row PII (just the resolved bool).
+logging.info(
+    f"📋 SUBCONTRACTOR_LEGACY_PRIMARY_CLEANUP_ENABLED="
+    f"{SUBCONTRACTOR_LEGACY_PRIMARY_CLEANUP_ENABLED}"
+)
+
+# Subproject C: surface resolved kill-switch state at startup so
+# operators grepping the banner see the active feature state at a
+# glance. Banner body carries no row PII (just the resolved bools).
+logging.info(
+    f"📋 VAC Crew claim attribution: "
+    f"{'ENABLED' if VAC_CREW_CLAIM_ATTRIBUTION_ENABLED else 'DISABLED'}"
+)
+logging.info(
+    f"📋 VAC Crew legacy cleanup: "
+    f"{'ENABLED' if VAC_CREW_LEGACY_CLEANUP_ENABLED else 'DISABLED'}"
+)
+# Subproject D: surface resolved kill-switch state at startup so
+# operators grepping the banner see the active feature state at a
+# glance. Banner body carries no row PII (just the resolved bools).
+logging.info(
+    f"📋 PRIMARY_CLAIM_ATTRIBUTION_ENABLED="
+    f"{PRIMARY_CLAIM_ATTRIBUTION_ENABLED}"
+)
+logging.info(
+    f"📋 LEGACY_PRIMARY_PARTITION_CLEANUP_ENABLED="
+    f"{LEGACY_PRIMARY_PARTITION_CLEANUP_ENABLED}"
+)
+# Sub-project E: surface the durable hash-store kill switches at startup.
+logging.info(
+    f"📋 SUPABASE_HASH_STORE_WRITE_ENABLED="
+    f"{SUPABASE_HASH_STORE_WRITE_ENABLED}"
+)
+logging.info(
+    f"📋 SUPABASE_HASH_STORE_AUTHORITATIVE="
+    f"{SUPABASE_HASH_STORE_AUTHORITATIVE}"
+)
+# Phase 2 Plan 03: remediation kill switches surfaced at startup.
+logging.info(
+    f"📋 REMEDIATE_CLAIMERS={REMEDIATE_CLAIMERS} "
+    f"DRY_RUN={REMEDIATION_DRY_RUN} "
+    f"WINDOW_WEEKS={REMEDIATION_WINDOW_WEEKS}"
+)
+# Phase 2 Plan 05 (CR-01): surface the bulk-prefetch fallback state at startup.
+logging.info(
+    f"📋 ATTRIBUTION_BULK_PREFETCH_FALLBACK={ATTRIBUTION_BULK_PREFETCH_FALLBACK}"
+)
+
+# --- Sentry / observability (relocated to pipeline/observability.py, Wave 1) ---
+# config is already imported above. observability DEFINES (does not run)
+# init_sentry(); call it here to preserve the EXACT import-time Sentry trigger
+# the engine had when the init block lived at module scope (D-04).
+from pipeline import observability as _pipeline_observability  # noqa: E402,F401
+_pipeline_observability.init_sentry()
+from pipeline.observability import (  # noqa: E402,F401
+    SENTRY_DSN,
+    SentryLogLevel,
+    _ALWAYS_GARBAGE_PATTERNS,
+    _CRON_MONITOR_SCHEDULE,
+    _GARBAGE_PATTERNS,
+    _PII_BREADCRUMB_DATA_KEYS,
+    _PII_LOG_MARKERS,
+    _RE_REDACT_CUSTOMER,
+    _RE_REDACT_EMAIL,
+    _RE_REDACT_MONEY,
+    _RE_REDACT_WR,
+    _build_cron_monitor_config,
+    _build_run_context_snapshot,
+    _build_run_kpis,
+    _parse_sentry_enable_logs,
+    _redact_exception_message,
+    _sentry_cron_checkin_start,
+    _sentry_log_event,
+    _set_sentry_session_tags,
+    logger,
+    sentry_add_breadcrumb,
+    sentry_before_breadcrumb,
+    sentry_before_send_log,
+    sentry_capture_message_with_context,
+    sentry_capture_with_context,
+)
 
 # --- UTILITY FUNCTIONS ---
 
-def parse_price(price_str: str | float | int | None) -> float:
-    """Safely convert a price string to a float.
-    
-    Args:
-        price_str: Price value as string, float, int, or None
-    
-    Returns:
-        float: Parsed price value, or 0.0 if parsing fails
-    """
-    if not price_str:
-        return 0.0
-    try:
-        return float(str(price_str).replace('$', '').replace(',', ''))
-    except (ValueError, TypeError):
-        return 0.0
 
-def load_contract_rates(filepath):
-    """Loads contract rates into a fast lookup dictionary."""
-    rates = {}
-    REQUIRED_HEADERS = {'CU', 'Install Price', 'Removal Price', 'Transfer Price'}
-    try:
-        with open(filepath, mode='r', encoding='utf-8-sig') as f:
-            reader = csv.DictReader(f)
-            if not reader.fieldnames or not REQUIRED_HEADERS.issubset(set(reader.fieldnames)):
-                missing = REQUIRED_HEADERS - set(reader.fieldnames or [])
-                logging.error(f"CSV {filepath} missing required headers: {missing}")
-                return rates
-            for row in reader:
-                cu = str(row.get('CU', '')).strip().upper()
-                if not cu:
-                    continue
-
-                rates[cu] = {
-                    'install': parse_price(row.get('Install Price', 0)),
-                    'removal': parse_price(row.get('Removal Price', 0)),
-                    'transfer': parse_price(row.get('Transfer Price', 0))
-                }
-        logging.info(f"Loaded {len(rates)} CU rates from {filepath}")
-    except Exception as e:
-        logging.error(f"Failed to load rates from {filepath}: {e}")
-    return rates
-
-def revert_subcontractor_price(row_data, original_rates):
-    """Revert a subcontractor row's price to the 100% original contract rate.
-
-    Looks up the CU code from row_data (preferring CU Helper, then CU,
-    then Billable Unit Code), determines the work type, and recalculates
-    the price as original_rate × quantity.
-
-    Args:
-        row_data: Dict of row field values (modified in-place if reverted).
-        original_rates: Dict mapping CU codes to {install, removal, transfer} rates.
-
-    Returns:
-        The (possibly recalculated) price value as a float.
-    """
-    price_val = parse_price(row_data.get('Units Total Price'))
-
-    cu_code = str(row_data.get('CU Helper') or row_data.get('CU') or row_data.get('Billable Unit Code') or '').strip().upper()
-    if cu_code == 'NAN':
-        cu_code = str(row_data.get('CU') or '').strip().upper()
-
-    work_type_raw = str(row_data.get('Work Type') or '').strip().lower()
-
-    wt_key = 'install'
-    if 'rem' in work_type_raw:
-        wt_key = 'removal'
-    elif 'tran' in work_type_raw or 'xfr' in work_type_raw:
-        wt_key = 'transfer'
-
-    qty_str = str(row_data.get('Quantity', '') or '0')
-    try:
-        qty = float(_RE_EXTRACT_NUMBERS.sub('', qty_str) or 0)
-    except ValueError:
-        qty = 0.0
-
-    if cu_code in original_rates:
-        exact_original_rate = original_rates[cu_code].get(wt_key, 0.0)
-        price_val = round(exact_original_rate * qty, 2)
-        row_data['Units Total Price'] = price_val
-
-    return price_val
-
-def is_checked(value: bool | int | str | None) -> bool:
-    """Check if a checkbox value is considered checked/true.
-    
-    Args:
-        value: Checkbox value in various formats
-    
-    Returns:
-        bool: True if the value represents a checked state
-    """
-    if value is None:
-        return False
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        return value == 1
-    if isinstance(value, str):
-        return value.strip().lower() in ('true', 'checked', 'yes', '1', 'on')
-    return False
-
-def excel_serial_to_date(value):
-    """Strict date parsing: return datetime or None. No numeric/serial fallbacks.
-    
-    PERFORMANCE: Fast-path for ISO format dates (YYYY-MM-DD) before falling back
-    to the slower dateutil.parser.parse() for other formats.
-    """
-    if value in (None, ""):
-        return None
-    if isinstance(value, datetime.datetime):
-        return value
-    if isinstance(value, datetime.date):
-        return datetime.datetime.combine(value, datetime.time.min)
-    s = str(value).strip()
-    # PERFORMANCE: Fast-path for ISO date format (most common in Smartsheet)
-    if len(s) >= 10 and s[4] == '-' and s[7] == '-':
-        try:
-            # Try ISO format first (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS)
-            date_part = s[:10]
-            return datetime.datetime.strptime(date_part, '%Y-%m-%d')
-        except ValueError:
-            pass  # Fall through to general parser
-    try:
-        dt = parser.parse(s)
-        if isinstance(dt, datetime.datetime):
-            return dt
-        return datetime.datetime.combine(dt, datetime.time.min)
-    except Exception:
-        return None
-
-def discover_folder_sheets(client, folder_ids: list[int], label: str) -> set[int]:
-    """Discover all sheet IDs inside the given Smartsheet folders.
-
-    Args:
-        client: Authenticated Smartsheet client instance.
-        folder_ids: List of Smartsheet folder IDs to enumerate.
-        label: Human-readable label for logging (e.g. 'subcontractor', 'original contract').
-
-    Returns:
-        Set of sheet IDs found across all folders.
-    """
-    discovered: set[int] = set()
-    if not folder_ids:
-        return discovered
-
-    def _fetch_folder(fid):
-        """Fetch sheets from a single folder."""
-        try:
-            with sentry_sdk.start_span(op="smartsheet.api", description=f"Get folder {fid} ({label})") as span:
-                folder = client.Folders.get_folder(fid)
-                sheets = getattr(folder, 'sheets', None) or []
-                ids = {s.id for s in sheets}
-                span.set_data("folder_id", fid)
-                span.set_data("sheets_found", len(sheets))
-            logging.info(f"📂 Folder {fid} ({label}): found {len(sheets)} sheet(s)")
-            return ids
-        except Exception as e:
-            logging.warning(f"⚠️ Could not read {label} folder {fid}: {e}")
-            sentry_add_breadcrumb("folder_discovery", f"Failed to read folder {fid}", level="error", data={
-                "folder_id": fid, "label": label, "error": str(e)[:200],
-            })
-            return set()
-
-    with ThreadPoolExecutor(max_workers=min(len(folder_ids), PARALLEL_WORKERS_DISCOVERY)) as executor:
-        for ids in executor.map(_fetch_folder, folder_ids):
-            discovered |= ids
-
-    logging.info(f"📂 Total {label} folder discovery: {len(discovered)} unique sheet(s)")
-    return discovered
-
-def calculate_data_hash(group_rows: list[dict]) -> str:
-    """Calculate a hash of the group data to detect changes.
-
-    Args:
-        group_rows: List of row dictionaries to hash
-    
-    Returns:
-        str: 16-character SHA256 hash prefix
-
-    Legacy (EXTENDED_CHANGE_DETECTION=0):
-        Uses original minimal fields so hash stability is preserved for rollbacks.
-
-    Extended (default):
-        Incorporates additional business-critical fields so regenerated Excel
-        files occur when any of these change:
-          • Current foreman name (derived '__current_foreman')
-          • Dept # values present across the group (set + order)
-          • Scope ID / #
-          • Aggregated total billed amount
-          • Unique dept list and row count
-          • All prior minimal fields
-    """
-    if not group_rows:
-        return "0" * 16
-
-    # Deterministic sorting across key business fields
-    sorted_rows = sorted(
-        group_rows,
-        key=lambda x: (
-            str(x.get('Work Request #', '')),
-            str(x.get('Snapshot Date', '')),
-            str(x.get('CU', '')),
-            str(x.get('Pole #') or x.get('Point #') or x.get('Point Number') or ''),
-            str(x.get('Quantity', '')),
-        )
+if SUBCONTRACTOR_RATE_VARIANTS_ENABLED and _SUBCONTRACTOR_RATES:
+    logging.info(
+        f"📊 Subcontractor rates loaded: "
+        f"{len(_SUBCONTRACTOR_RATES)} CUs, "
+        f"fingerprint={_SUBCONTRACTOR_RATES_FINGERPRINT}"
+    )
+elif SUBCONTRACTOR_RATE_VARIANTS_ENABLED:
+    # Kill switch is on but the dict is empty — the loader's own
+    # ``logging.error`` already surfaced the failure cause; flag it
+    # here too so operators tailing the startup banner notice that
+    # the downstream variant pipeline will be a no-op this run.
+    logging.warning(
+        "⚠️ Subcontractor rates table is empty — _AEPBillable / "
+        "_ReducedSub variant generation will be skipped this run "
+        f"(SUBCONTRACTOR_RATES_CSV='{SUBCONTRACTOR_RATES_CSV}')"
     )
 
-    if not EXTENDED_CHANGE_DETECTION:
-        # OPTIMIZATION: Use incremental hashing to avoid large string allocation
-        hasher = hashlib.sha256()
-        for row in sorted_rows:
-            # CRITICAL: Use parse_price() for normalization to avoid format-based false changes
-            normalized_price = f"{parse_price(row.get('Units Total Price', 0)):.2f}"
-            row_data = (
-                f"{row.get('Work Request #', '')}"
-                f"{row.get('CU', '')}"
-                f"{row.get('Quantity', '')}"
-                f"{normalized_price}"
-                f"{row.get('Snapshot Date', '')}"
-                f"{row.get('Pole #', '')}"
-                f"{row.get('Work Type', '')}"
-                f"{is_checked(row.get('Units Completed?'))}"  # CRITICAL: Include completion status
-            )
-            hasher.update(row_data.encode('utf-8'))
-        return hasher.hexdigest()[:16]
 
-    # Extended mode: Use incremental hashing
-    hasher = hashlib.sha256()
+# Phase 09 Wave 1: the 4 pure utility helpers were relocated to
+# pipeline/utils.py. Re-imported here (same binding point) so every
+# in-facade caller and ``gwp.NAME`` access keeps resolving unchanged.
+from pipeline.utils import (  # noqa: E402
+    is_checked,
+    excel_serial_to_date,
+    _resolve_rate_recalc_cutoff_date,
+    _weekly_would_trigger_fallback,
+)
 
-    group_foreman = None
-    for row in sorted_rows:
-        foreman = row.get('__current_foreman') or row.get('Foreman') or ''
-        if group_foreman is None and foreman:
-            group_foreman = foreman
-        # CRITICAL: Use parse_price() for normalization to avoid format-based false changes
-        normalized_price = f"{parse_price(row.get('Units Total Price', 0)):.2f}"
 
-        row_str = "|".join([
-            str(row.get('Work Request #', '')),
-            str(row.get('Snapshot Date', '') or ''),
-            str(row.get('CU', '') or ''),
-            str(row.get('Quantity', '') or ''),
-            normalized_price,
-            str(row.get('Pole #') or row.get('Point #') or row.get('Point Number') or ''),
-            str(row.get('Work Type', '') or ''),
-            str(row.get('Dept #', '') or ''),
-            str(row.get('Scope #') or row.get('Scope ID', '') or ''),
-            str(is_checked(row.get('Units Completed?'))),  # CRITICAL: Include completion status
-            # Additional fields to catch changes previously missed
-            str(row.get('Customer Name', '') or ''),
-            str(row.get('Job #') or row.get('Job Number', '') or ''),
-            str(row.get('Work Order #') or row.get('Work Order Number', '') or ''),
-            str(row.get('CU Description', '') or ''),
-            str(row.get('Unit of Measure', '') or ''),
-            str(row.get('Area', '') or ''),
-        ])
-        # Update hash incrementally with newline separator
-        hasher.update(row_str.encode('utf-8'))
-        hasher.update(b"\n")
+# -- Phase 09 W2: change_detection relocated to pipeline/change_detection.py --
+# Hashing + group identity now live in pipeline/change_detection.py. Re-imported
+# here so the public surface stays byte-identical. The skip-gate helper
+# _resolve_unchanged_for_skip now takes the billing_audit writer as an explicit
+# kwarg (D-06); main()'s call site below injects _billing_audit_writer.
+from pipeline.change_detection import (  # noqa: E402
+    _compute_aggregated_content_hash,
+    _resolve_unchanged_for_skip,
+    build_group_identity,
+    calculate_data_hash,
+    extract_data_hash_from_filename,
+    list_generated_excel_files,
+)
 
-    unique_depts = sorted({str(r.get('Dept #', '') or '') for r in sorted_rows if r.get('Dept #') is not None})
-    total_price = sum(parse_price(r.get('Units Total Price')) for r in sorted_rows)
+# ── Phase 09 W3: discovery relocated to pipeline/discovery.py (D-02) ──────
+# Sheet discovery + the three runtime-rebound set globals now live in
+# pipeline/discovery.py. Re-export the public functions only. The three set
+# globals (SUBCONTRACTOR_SHEET_IDS / _FOLDER_DISCOVERED_*) are EXCLUDED from
+# this static block and served via the __getattr__ live-proxy (D-01).
+from pipeline.discovery import (  # noqa: E402
+    _normalize_column_title_for_vac_crew,
+    discover_folder_sheets,
+    discover_source_sheets,
+)
 
-    # Append metadata
-    meta_parts = []
-    meta_parts.append(f"FOREMAN={group_foreman or ''}")
-    
-    # Variant-specific hash tokens (replaces activity log USER= token)
-    variant = sorted_rows[0].get('__variant', 'primary') if sorted_rows else 'primary'
-    meta_parts.append(f"VARIANT={variant}")
-    
-    if variant == 'helper':
-        # Helper variant: include helper-specific metadata (helper_job is OPTIONAL)
-        # PERFORMANCE: Access row once, avoid repeated dict lookups
-        _first = sorted_rows[0] if sorted_rows else {}
-        helper_foreman = _first.get('__helper_foreman', '')
-        helper_dept = _first.get('__helper_dept', '')
-        helper_job = _first.get('__helper_job', '')
-        # Validate required helper fields (helper_job is optional)
-        if not helper_foreman or not helper_dept:
-            logging.warning(f"⚠️ Helper variant missing required fields: foreman={helper_foreman}, dept={helper_dept}")
-        if not helper_job:
-            logging.info(f"ℹ️ Helper variant without Job #: foreman={helper_foreman}, dept={helper_dept} (proceeding anyway)")
-        meta_parts.append(f"HELPER={helper_foreman}")
-        meta_parts.append(f"HELPER_DEPT={helper_dept}")
-        meta_parts.append(f"HELPER_JOB={helper_job}")  # Include even if empty for hash consistency
-    
-    meta_parts.append(f"DEPTS={','.join(unique_depts)}")
-    meta_parts.append(f"TOTAL={total_price:.2f}")
-    meta_parts.append(f"ROWCOUNT={len(sorted_rows)}")
+# ── Phase 09 W3: fetch relocated to pipeline/fetch.py (D-02) ─────────────
+# get_all_source_rows + the runtime-rebound _RATES_FINGERPRINT now live in
+# pipeline/fetch.py. Re-export the function only; _RATES_FINGERPRINT is
+# EXCLUDED from this static block and served via __getattr__ (D-01).
+from pipeline.fetch import get_all_source_rows  # noqa: E402
 
-    # Update hash with metadata
-    if meta_parts:
-        hasher.update("\n".join(meta_parts).encode('utf-8'))
+# Module aliases for the live-proxy delegation + in-root qualified reads (D-01).
+# Still-in-root readers of the runtime-rebound globals (e.g. group_source_rows,
+# W4-pending) reference _pipeline_discovery.NAME so they always see the current
+# submodule binding; the __getattr__ live-proxy (end of file) uses the same
+# aliases. When those readers later relocate (W4/W5/W6) the reference becomes
+# the destination module's local _discovery.NAME / _fetch.NAME.
+from pipeline import discovery as _pipeline_discovery  # noqa: E402,F401
+from pipeline import fetch as _pipeline_fetch  # noqa: E402,F401
 
-    return hasher.hexdigest()[:16]
+# -- Phase 09 W4: grouping relocated to pipeline/grouping.py (D-02) -------
+# group_source_rows (highest-fan-in transform) + validate_group_totals now
+# live in pipeline/grouping.py.  Re-export them; the discovery live-proxy
+# globals they read are accessed via pipeline.discovery (_discovery.NAME).
+from pipeline.grouping import (  # noqa: E402
+    group_source_rows,
+    validate_group_totals,
+)
 
-def extract_data_hash_from_filename(filename: str) -> str | None:
-    """Extract data hash from filename format: WR_{wr_num}_WeekEnding_{week_end}_{data_hash}.xlsx
-    
-    Args:
-        filename: Excel filename to parse
-    
-    Returns:
-        str | None: 16-character hash if found, else None
-    """
-    try:
-        name_without_ext = filename.replace('.xlsx', '')
-        parts = name_without_ext.split('_')
-        if len(parts) >= 4 and len(parts[-1]) == 16:
-            return parts[-1]
-    except Exception:
-        pass
-    return None
+# -- Phase 09 W4: excel relocated to pipeline/excel.py (D-02) ------------
+# safe_merge_cells (the overlap-detecting merge guard) + the two
+# variant-suffix helpers + generate_excel now live in pipeline/excel.py
+# (openpyxl-only generation).  Re-export them.
+from pipeline.excel import (  # noqa: E402
+    _subcontractor_primary_variant_suffix,
+    _vac_crew_variant_suffix,
+    generate_excel,
+    safe_merge_cells,
+)
 
-def list_generated_excel_files(folder: str) -> list[str]:
-    """List Excel files beginning with WR_ in the specified folder.
-    
-    Args:
-        folder: Directory path to scan
-    
-    Returns:
-        list[str]: List of matching Excel filenames
-    """
-    try:
-        return [f for f in os.listdir(folder) if f.startswith('WR_') and f.lower().endswith('.xlsx')]
-    except FileNotFoundError:
-        return []
+# -- Phase 09 W5: cleanup relocated to pipeline/cleanup.py (D-02) -------
+# Stale-Excel pruning + Smartsheet attachment cleanup/replace + purge now
+# live in pipeline/cleanup.py.  Re-export them; the (wr, week, variant,
+# identifier) identity guard (no primary/helper cross-deletion) and the
+# KEEP_HISTORICAL_WEEKS / off-contract / legacy-migration gates are unchanged.
+from pipeline.cleanup import (  # noqa: E402
+    _has_existing_week_attachment,
+    cleanup_stale_excels,
+    cleanup_untracked_sheet_attachments,
+    delete_old_excel_attachments,
+    purge_existing_hashed_outputs,
+)
+from pipeline.upload import (  # noqa: E402
+    _build_upload_tasks_for_group,
+    create_target_sheet_map,
+    create_target_sheet_map_for,
+)
+from pipeline.attribution import (  # noqa: E402
+    BILLING_AUDIT_ROW_CACHE_MAX_ENTRIES,
+    PHASE_1_1_HASH_PRUNE_VERSION,
+    SUBPROJECT_B_HASH_PRUNE_VERSION,
+    SUBPROJECT_D_HASH_PRUNE_VERSION,
+    VAC_CREW_HASH_PRUNE_VERSION,
+    _SUBCONTRACTOR_SCOPE_VARIANTS,
+    _build_primary_wr_scope,
+    _build_subcontractor_wr_scope,
+    _build_vac_crew_wr_scope,
+    _run_phase_1_1_hash_prune,
+    _run_subproject_b_hash_prune,
+    _run_subproject_d_hash_prune,
+    _run_vac_crew_hash_prune,
+    load_billing_audit_row_cache,
+    run_claimer_remediation,
+    save_billing_audit_row_cache,
+)
 
-def build_group_identity(filename: str) -> tuple[str, str, str, str | None] | None:
-    """
-    Parse filename to extract identity tuple: (wr, week_ending, variant, helper_or_user).
-    
-    Args:
-        filename: Excel filename to parse
-    
-    Returns:
-        tuple with format:
-        - Primary: (wr, week, 'primary', None)
-        - Primary+User: (wr, week, 'primary', user_identifier)
-        - Helper: (wr, week, 'helper', helper_name)
-        
-        Legacy format without variant: (wr, week, 'primary', None)
-        
-        Returns None if filename doesn't match expected format.
-    
-    Filename formats supported:
-    - WR_{wr}_WeekEnding_{week}_{hash}.xlsx (legacy primary)
-    - WR_{wr}_WeekEnding_{week}_{timestamp}_{hash}.xlsx (primary)
-    - WR_{wr}_WeekEnding_{week}_{timestamp}_User_{user}_{hash}.xlsx (primary+user)
-    - WR_{wr}_WeekEnding_{week}_{timestamp}_Helper_{helper}_{hash}.xlsx (helper)
-    """
-    if not filename.startswith('WR_'):
-        return None
-    base = filename[:-5] if filename.lower().endswith('.xlsx') else filename
-    parts = base.split('_')
-    
-    # Minimum: WR_<wr>_WeekEnding_<week>
-    if len(parts) < 4:
-        return None
-    if parts[0] != 'WR' or parts[2] != 'WeekEnding':
-        return None
-    
-    wr = parts[1]
-    week = parts[3]
-    
-    # Detect variant from filename structure
-    variant = 'primary'
-    identifier = None
-    
-    # Look for Helper or User markers
-    if 'Helper' in parts:
-        variant = 'helper'
-        helper_idx = parts.index('Helper')
-        if helper_idx + 1 < len(parts):
-            # Join all parts between Helper and hash (last part)
-            # Format: ...Helper_{name}_{hash} or ...Helper_{name}_part2_{hash}
-            identifier = '_'.join(parts[helper_idx + 1:-1])
-    elif 'User' in parts:
-        variant = 'primary'
-        user_idx = parts.index('User')
-        if user_idx + 1 < len(parts):
-            identifier = '_'.join(parts[user_idx + 1:-1])
-    
-    return (wr, week, variant, identifier)
-
-def cleanup_stale_excels(output_folder: str, kept_filenames: set):
-    """Remove Excel files not generated in current run (VARIANT-AWARE).
-
-    Strategy:
-      1. Keep all names in kept_filenames.
-      2. For identities (wr, week, variant, identifier) present in kept_filenames, 
-         remove any other files with same identity (older timestamp/hash).
-      3. Remove any other WR_*.xlsx whose identity is not in current run 
-         (per user requirement to only keep new system outputs).
-      4. CRITICAL: Never cross-delete between variants (primary vs helper).
-    
-    Identity includes variant dimension to prevent primary/helper cross-deletion.
-    Returns list of removed filenames.
-    """
-    removed = []
-    existing = list_generated_excel_files(output_folder)
-    identities_to_keep = set()
-    for fname in kept_filenames:
-        ident = build_group_identity(fname)
-        if ident:
-            identities_to_keep.add(ident)
-    for fname in existing:
-        if fname in kept_filenames:
-            continue
-        ident = build_group_identity(fname)
-        if ident and ident in identities_to_keep:
-            # Variant of identity we already produced this run
-            try:
-                os.remove(os.path.join(output_folder, fname))
-                removed.append(fname)
-            except Exception as e:
-                logging.warning(f"⚠️ Failed to remove stale variant {fname}: {e}")
-        elif ident:
-            # Different identity (older run) – remove per requirement
-            try:
-                os.remove(os.path.join(output_folder, fname))
-                removed.append(fname)
-            except Exception as e:
-                logging.warning(f"⚠️ Failed to remove legacy file {fname}: {e}")
-        # Non-conforming files left untouched
-    return removed
-
-def cleanup_untracked_sheet_attachments(client, target_sheet_id: int, valid_wr_weeks: set, test_mode: bool, attachment_cache: dict | None = None, target_sheet=None):
-    """Prune only older variants for identities processed this run (VARIANT-AWARE).
-
-    If KEEP_HISTORICAL_WEEKS=1 (default false here), weeks not in this run are preserved.
-    valid_wr_weeks: set of 4-tuples (wr, week_mmddyy, variant, identifier) that were 
-                    generated or validated this session.
-    attachment_cache: Pre-fetched dict of row_id -> attachment list (avoids per-row API calls).
-    target_sheet: Pre-loaded target sheet object (avoids redundant API call).
-    
-    CRITICAL: Identity includes variant dimension to prevent primary/helper cross-deletion.
-              Each (wr, week, variant, identifier) is treated as independent.
-    """
-    if test_mode:
-        logging.info("🧪 Test mode – skipping sheet attachment pruning")
-        return
-    try:
-        sheet = target_sheet if target_sheet is not None else client.Sheets.get_sheet(target_sheet_id)
-    except Exception as e:
-        logging.warning(f"⚠️ Could not load target sheet for attachment cleanup: {e}")
-        return
-    removed_variants = 0
-    for row in sheet.rows:
-        try:
-            # Use pre-fetched cache if available; otherwise fall back to per-row API call
-            if attachment_cache is not None and row.id in attachment_cache:
-                attachments = attachment_cache[row.id]
-            else:
-                attachments = client.Attachments.list_row_attachments(target_sheet_id, row.id).data
-        except Exception:
-            continue
-        identity_groups = collections.defaultdict(list)
-        for att in attachments:
-            name = getattr(att,'name','') or ''
-            if name.startswith('WR_') and name.endswith('.xlsx'):
-                ident = build_group_identity(name)
-                if ident:
-                    identity_groups[ident].append(att)
-        for ident, atts in identity_groups.items():
-            # Skip identities not processed if preserving historical weeks
-            if ident not in valid_wr_weeks and KEEP_HISTORICAL_WEEKS:
-                continue
-            # Sort attachments newest first based on timestamp token
-            def _ts(a):
-                parts = a.name.split('_')
-                # Find timestamp (should be after WeekEnding_{week})
-                for i, p in enumerate(parts):
-                    if p == 'WeekEnding' and i + 2 < len(parts):
-                        ts_candidate = parts[i + 2]
-                        if ts_candidate.isdigit() and len(ts_candidate) == 6:
-                            return ts_candidate
-                return '000000'
-            atts_sorted = sorted(atts, key=_ts, reverse=True)
-            # Keep newest; remove others
-            for old in atts_sorted[1:]:
-                try:
-                    client.Attachments.delete_attachment(target_sheet_id, old.id)
-                    removed_variants += 1
-                    logging.info(f"🗑️ Removed older variant: {old.name}")
-                except Exception as e:
-                    logging.warning(f"⚠️ Could not delete variant {old.name}: {e}")
-    logging.info(f"🧹 Variant pruning done: removed_variants={removed_variants}")
-
-def delete_old_excel_attachments(client, target_sheet_id, target_row, wr_num, week_raw, current_data_hash, variant='primary', identifier=None, force_generation=False, cached_attachments: list | None = None):
-    """Delete prior Excel attachment(s) ONLY for the specific (WR, week, variant, identifier) identity.
-
-    VARIANT-AWARE BEHAVIOR:
-    • Looks for attachments matching (wr, week, variant, identifier) exactly
-    • CRITICAL: Never deletes across variants (primary vs helper)
-    • If an attachment for that identity already has the identical data hash
-      (and not forcing) we skip regeneration & upload
-    • Leaves attachments for other weeks and other variants untouched
-
-    Args:
-        variant: 'primary' or 'helper'
-        identifier: For helper variant, the helper name; for primary+user, the user identifier
-        cached_attachments: Pre-fetched attachment list (avoids redundant API call)
-
-    Returns (deleted_count, skipped_due_to_same_data)
-    """
-    deleted_count = 0
-    try:
-        attachments = cached_attachments if cached_attachments is not None else client.Attachments.list_row_attachments(target_sheet_id, target_row.id).data
-    except Exception as e:
-        logging.warning(f"Could not list attachments for row {target_row.id}: {e}")
-        return 0, False
-
-    # Build variant-specific prefix patterns
-    # Format: WR_{wr}_WeekEnding_{week}_<variant_marker>
-    base_prefix = f"WR_{wr_num}_WeekEnding_{week_raw}"
-    
-    candidates = []
-    for a in attachments:
-        name = getattr(a, 'name', '') or ''
-        if not name.endswith('.xlsx'):
-            continue
-        
-        # Parse identity from filename
-        ident = build_group_identity(name)
-        if not ident:
-            continue
-        
-        ident_wr, ident_week, ident_variant, ident_identifier = ident
-        
-        # Match only if all identity components match
-        # Normalize None/'' to avoid mismatch between build_group_identity (returns None) and main loop (uses '')
-        if (ident_wr == wr_num and 
-            ident_week == week_raw and 
-            ident_variant == variant and
-            (ident_identifier or '') == (identifier or '')):
-            candidates.append(a)
-
-    if not candidates:
-        return 0, False
-
-    # Skip if any existing candidate already carries the same hash (unless forced)
-    if not force_generation:
-        for att in candidates:
-            existing_hash = extract_data_hash_from_filename(att.name)
-            if existing_hash == current_data_hash:
-                logging.info(f"⏩ Unchanged ({variant} WR {wr_num} Week {week_raw}) hash {current_data_hash}; skipping regeneration & upload")
-                return 0, True
-    else:
-        logging.info(f"⚐ FORCE GENERATION for {variant} WR {wr_num} Week {week_raw}; ignoring existing hash match")
-
-    logging.info(f"🗑️ Removing {len(candidates)} prior {variant} attachment(s) for WR {wr_num} Week {week_raw}")
-    for att in candidates:
-        try:
-            client.Attachments.delete_attachment(target_sheet_id, att.id)
-            deleted_count += 1
-            logging.info(f"   ✅ Deleted: {att.name}")
-        except Exception as e:
-            msg = str(e).lower()
-            if '404' in msg or 'not found' in msg:
-                logging.info(f"   ℹ️ Already gone: {att.name}")
-            else:
-                logging.warning(f"   ⚠️ Delete failed {att.name}: {e}")
-    return deleted_count, False
-
-def _has_existing_week_attachment(client, target_sheet_id, target_row, wr_num: str, week_raw: str, variant: str = 'primary', identifier: str | None = None, cached_attachments: list | None = None) -> bool:
-    """Return True if at least one attachment exists for this (WR, week, variant, identifier) identity."""
-    try:
-        attachments = cached_attachments if cached_attachments is not None else client.Attachments.list_row_attachments(target_sheet_id, target_row.id).data
-    except Exception:
-        return False
-    
-    # Check for attachments matching this exact identity
-    for a in attachments:
-        name = getattr(a, 'name', '') or ''
-        if not name.endswith('.xlsx'):
-            continue
-        
-        # Parse identity from filename
-        ident = build_group_identity(name)
-        if not ident:
-            continue
-        
-        ident_wr, ident_week, ident_variant, ident_identifier = ident
-        
-        # Match only if all identity components match
-        # Normalize None/'' to avoid mismatch between build_group_identity (returns None) and main loop (uses '')
-        if (ident_wr == wr_num and 
-            ident_week == week_raw and 
-            ident_variant == variant and
-            (ident_identifier or '') == (identifier or '')):
-            return True
-    
-    return False
-
-def purge_existing_hashed_outputs(client, target_sheet_id: int, wr_subset: set | None, test_mode: bool):
-    """Delete existing hashed Excel attachments and local files so hashes recompute fresh.
-
-    wr_subset: if provided, only purge attachments for these WR numbers; otherwise purge all WR_*.xlsx attachments.
-    """
-    # Local file purge
-    try:
-        local_files = list_generated_excel_files(OUTPUT_FOLDER)
-        removed_local = 0
-        for f in local_files:
-            wr_ident = build_group_identity(f)
-            if wr_subset and wr_ident and wr_ident[0] not in wr_subset:
-                continue
-            try:
-                os.remove(os.path.join(OUTPUT_FOLDER, f))
-                removed_local += 1
-            except Exception:
-                pass
-        logging.info(f"🧨 Local hash reset: removed {removed_local} existing Excel file(s)")
-    except Exception as e:
-        logging.warning(f"⚠️ Local hash reset failed: {e}")
-
-    if test_mode:
-        logging.info("🧪 Test mode active – skipping remote attachment purge")
-        return
-    try:
-        sheet = client.Sheets.get_sheet(target_sheet_id)
-    except Exception as e:
-        logging.warning(f"⚠️ Could not load target sheet for purge: {e}")
-        return
-    purged = 0
-    scanned = 0
-    for row in sheet.rows:
-        try:
-            attachments = client.Attachments.list_row_attachments(target_sheet_id, row.id).data
-        except Exception:
-            continue
-        for att in attachments:
-            name = getattr(att,'name','') or ''
-            if not name.startswith('WR_') or not name.endswith('.xlsx'):
-                continue
-            ident = build_group_identity(name)
-            if wr_subset and ident and ident[0] not in wr_subset:
-                continue
-            scanned += 1
-            try:
-                client.Attachments.delete_attachment(target_sheet_id, att.id)
-                purged += 1
-                logging.info(f"🗑️ Purged attachment: {name}")
-            except Exception as e:
-                logging.warning(f"⚠️ Failed to purge attachment {name}: {e}")
-    logging.info(f"🔥 Remote hash reset complete: purged {purged} / scanned {scanned} matching attachment(s)")
-
-# --- HASH HISTORY PERSISTENCE ---
-
-def load_hash_history(path: str):
-    if RESET_HASH_HISTORY:
-        logging.info("♻️ Hash history reset requested; ignoring existing history file")
-        return {}
-    try:
-        with open(path,'r') as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            logging.warning("⚠️ Hash history is not a dict; resetting")
-            return {}
-        # Validate entries: keep only those with a 'hash' key
-        valid = {k: v for k, v in data.items() if isinstance(v, dict) and 'hash' in v}
-        dropped = len(data) - len(valid)
-        if dropped:
-            logging.warning(f"⚠️ Dropped {dropped} malformed hash history entries")
-        return valid
-    except FileNotFoundError:
-        return {}
-    except Exception as e:
-        logging.warning(f"⚠️ Failed to load hash history: {e}")
-        return {}
-
-HASH_HISTORY_MAX_ENTRIES = 1000
-
-def save_hash_history(path: str, history: dict):
-    try:
-        # Retention: keep only the most recent entries by timestamp
-        if len(history) > HASH_HISTORY_MAX_ENTRIES:
-            sorted_keys = sorted(
-                history.keys(),
-                key=lambda k: history[k].get('timestamp', ''),
-                reverse=True
-            )
-            history = {k: history[k] for k in sorted_keys[:HASH_HISTORY_MAX_ENTRIES]}
-            logging.info(f"🧹 Pruned hash history to {HASH_HISTORY_MAX_ENTRIES} entries")
-        tmp_path = path + '.tmp'
-        with open(tmp_path,'w') as f:
-            json.dump(history, f, indent=2, default=str)
-        os.replace(tmp_path, path)
-        logging.info(f"📝 Hash history saved ({len(history)} entries)")
-    except Exception as e:
-        logging.warning(f"⚠️ Failed to save hash history: {e}")
 
 # --- DATA DISCOVERY AND PROCESSING ---
 
-def _title(t):
-    return (t or "").strip().lower()
-
-def discover_source_sheets(client):
-    """Strict deterministic discovery: anchored keywords + type filtered. Skips sheets missing Weekly Reference Logged Date."""
-    global _FOLDER_DISCOVERED_SUB_IDS, _FOLDER_DISCOVERED_ORIG_IDS, SUBCONTRACTOR_SHEET_IDS
-    # Attempt cache load (skip when forced rediscovery requested)
-    _cached_sheets = []          # previously-validated sheets from cache (used for incremental mode)
-    _cached_sheet_ids = set()    # IDs of sheets already validated in cache
-    _incremental = False         # True when cache expired but sheets can be reused
-    if FORCE_REDISCOVERY:
-        logging.info("🔄 FORCE_REDISCOVERY=true — bypassing discovery cache")
-    elif USE_DISCOVERY_CACHE and os.path.exists(DISCOVERY_CACHE_PATH):
-        try:
-            with open(DISCOVERY_CACHE_PATH,'r') as f:
-                cache = json.load(f)
-            ts = datetime.datetime.fromisoformat(cache.get('timestamp'))
-            age_min = (datetime.datetime.now() - ts).total_seconds()/60.0
-            if age_min <= DISCOVERY_CACHE_TTL_MIN:
-                # Restore subcontractor sheet IDs from cache so get_all_source_rows() flags them correctly
-                cached_sub_ids = cache.get('subcontractor_sheet_ids', [])
-                if cached_sub_ids:
-                    SUBCONTRACTOR_SHEET_IDS = SUBCONTRACTOR_SHEET_IDS | set(cached_sub_ids)
-                    logging.info(f"📂 Restored {len(cached_sub_ids)} subcontractor sheet IDs from cache (total: {len(SUBCONTRACTOR_SHEET_IDS)})")
-                logging.info(f"⚡ Using cached discovery ({age_min:.1f} min old) with {len(cache.get('sheets',[]))} sheets")
-                return cache.get('sheets', [])
-            else:
-                # Cache expired — use incremental mode: keep existing validated sheets,
-                # only validate NEW sheet IDs found in folders that weren't in the cache.
-                _cached_sheets = cache.get('sheets', [])
-                _cached_sheet_ids = {s['id'] for s in _cached_sheets}
-                cached_sub_ids = cache.get('subcontractor_sheet_ids', [])
-                if cached_sub_ids:
-                    SUBCONTRACTOR_SHEET_IDS = SUBCONTRACTOR_SHEET_IDS | set(cached_sub_ids)
-                _incremental = True
-                logging.info(f"ℹ️ Discovery cache expired ({age_min:.1f} min old); using incremental mode — "
-                             f"keeping {len(_cached_sheets)} cached sheets, scanning folders for new IDs only")
-        except Exception as e:
-            logging.info(f"Cache load failed, refreshing discovery: {e}")
-
-    # ── Folder-based sheet discovery (only on cache miss / incremental) ─────────────
-    if SUBCONTRACTOR_FOLDER_IDS:
-        _FOLDER_DISCOVERED_SUB_IDS = discover_folder_sheets(client, SUBCONTRACTOR_FOLDER_IDS, 'subcontractor')
-        SUBCONTRACTOR_SHEET_IDS = SUBCONTRACTOR_SHEET_IDS | _FOLDER_DISCOVERED_SUB_IDS
-        logging.info(f"📂 Subcontractor sheet IDs after folder merge: {len(SUBCONTRACTOR_SHEET_IDS)}")
-    if ORIGINAL_CONTRACT_FOLDER_IDS:
-        _FOLDER_DISCOVERED_ORIG_IDS = discover_folder_sheets(client, ORIGINAL_CONTRACT_FOLDER_IDS, 'original contract')
-    base_sheet_ids = [
-        3239244454645636, 2230129632694148, 1732945426468740, 4126460034895748,
-        7899446718189444, 1964558450118532, 5905527830695812, 820644963897220,
-        8002920231423876, 2308525217763204,  # Added per user request
-        5892629871939460, 
-        3756603854507908, # Added Intake Promax
-        5833510251089796,  # Added per user request
-        5291853336235908,  # Added per user request
-        6399146438119300, # Added per user request
-        2582148201533316, # Added Resiliency Promax Database 16
-        589443900592004, # Added Resiliency Promax Database 17
-        7112742503665540, # Added Resiliency Promax Database 18
-        8882702989086596, #Added Resiliency Promax Database 19
-        2329343909908356, #Added Resiliency Promax Database 20
-        5635469074190212, #Added Resiliency Promax Database 21
-        5962351384678276, #Added Resiliency Promax Database 22
-        3892736567496580, #Added Resiliency Promax Database 23
-        4973034927509380, #Added Resiliency Promax Database 24
-        1705871626162052, # Added Resiliency Promax Database 25
-        5214601672085380, #  Added Resiliency Promax Database 26
-        8551186744430468, # Added Resiliency Promax Database 27
-        7820299006332804, # Added Resiliency Promax Database 28
-        1153867531112324, # Added Resiliency Promax Database 29
-        6692045306417028, # Added Resiliency Promax Database 30
-        249276132183940, # Added Intake Promax 2
-        2126238714908548, # Added Promax Database 31
-        366100316376964, # Added Promax Database 32
-        1207776467439492, # Added Promax Database 33
-        342733613911940, # Added Promax Database 34
-        6658677403504516, # Added Promax Database 35
-        7043847386255236, # Added Promax Database 36
-        2920263713771396, # Added Intake Promax 3
-        4317397608517508, # Added Resiliency Promax 37
-        277473162907524, # Added Resiliency Promax (New)
-        1697214691757956, # Added Resiliency Promax 38
-        8823469929090948, # Added Resiliency Promax 39
-        692599695298436, #Added Resiliency Promax 40
-        2183127494512516, #Added Resiliency Promax 42
-        4774094567329668, #Added Resiliency Promax 41
-        5067039388422020, #Adde Resiliency Promax 44
-        888996134604676, #Added Resiliency Promax 43
-        6920127724343172, #Added Resiliency Promax 45
-        6587491768291204, #Added Intake Promax 4
-        1804369797271428, #Added Resiliency Promax Database 46
-        2873734244290436, #Added Resiliency Promax Database 47
-        8153606260739972, #Added Resiliency Promax Database 48
-        7630927397080964, #Added Resiliency Promax Database 49
-        4017481216642948, #Added Resiliency Promax Database 50
-        1326553209196420, #Added Resiliency Promax Database 51
-        6479287751233412, #Added Resiliency Promax Database 52
-        2672627970690948, #Added Resiliency Promax Database 53
-        3800355386118020, #Added Intake Promax Database 5
-        6123743714692996, #Added Resiliency Promax Database 54
-        3804822152105860, #Added Resiliency Promax Database 55
-        5065263654326148, #Added Resiliency Promax Database 56
-        5417244814167940, #Added Resiliency Promax Database 57
-        2431001297899396, #Added Resiliency Promax Database 58
-        4085014678425476, #Added Intake Promax 6
-        1080481698238340, #Added Resiliency Promax Database 59
-        8391967734976388, #Added Resiliency Promax Database 60
-        2233624515530628, #Added Resiliency Promax Database 61
-        2780425391918980 #Added Resiliency Promax Database 62
-        
-        
-
-    ]
-
-    # OPTIONAL SPEED-UP FOR TESTING: allow overriding sheet list via env LIMITED_SHEET_IDS
-    # Comma-separated list of numeric sheet IDs. If provided, we restrict discovery to only these.
-    _limited_ids_raw = os.getenv('LIMITED_SHEET_IDS')
-    if _limited_ids_raw:
-        try:
-            limited_ids = [int(x.strip()) for x in _limited_ids_raw.split(',') if x.strip()]
-            if limited_ids:
-                logging.info(f"⏩ LIMITED_SHEET_IDS override active ({len(limited_ids)} IDs); restricting discovery to provided list")
-                base_sheet_ids = limited_ids
-        except Exception as e:
-            logging.warning(f"⚠️ LIMITED_SHEET_IDS parse failed '{_limited_ids_raw}': {e}")
-    
-    # Merge folder-discovered sheet IDs (populated above on cache miss)
-    _folder_ids = _FOLDER_DISCOVERED_SUB_IDS | _FOLDER_DISCOVERED_ORIG_IDS
-    if _folder_ids:
-        existing = set(base_sheet_ids)
-        new_ids = _folder_ids - existing
-        if new_ids:
-            base_sheet_ids.extend(sorted(new_ids))
-            logging.info(f"📂 Merged {len(new_ids)} folder-discovered sheet(s) into discovery list (total: {len(base_sheet_ids)})")
-        else:
-            logging.info(f"📂 All {len(_folder_ids)} folder-discovered sheet(s) already in base list")
-
-    discovered = []
-
-    def _validate_single_sheet(sid):
-        """Validate a single sheet and return its discovery dict (or None if invalid)."""
-        try:
-            # PERFORMANCE FIX: Fetch only column metadata initially (no row data needed yet)
-            # This prevents Error 4000 for large sheets during discovery phase
-            sheet = client.Sheets.get_sheet(sid, include='columns')
-            cols = sheet.columns
-            mapping = {}
-            by_title = { _title(c.title): c for c in cols }
-            # Exact matches
-            w_exact = by_title.get(_title('Weekly Reference Logged Date'))
-            s_exact = by_title.get(_title('Snapshot Date'))
-            if w_exact: mapping['Weekly Reference Logged Date'] = w_exact.id
-            if s_exact: mapping['Snapshot Date'] = s_exact.id
-            # Date candidates
-            date_candidates = [c for c in cols if str(c.type).upper() in ('DATE','DATETIME')]
-            if 'Weekly Reference Logged Date' not in mapping:
-                keyed = [c for c in date_candidates if 'date' in _title(c.title) and any(k in _title(c.title) for k in ('weekly','reference','logged','week ending'))]
-                if keyed:
-                    mapping['Weekly Reference Logged Date'] = keyed[0].id
-            if 'Snapshot Date' not in mapping:
-                keyed = [c for c in date_candidates if 'date' in _title(c.title) and 'snapshot' in _title(c.title)]
-                if keyed:
-                    mapping['Snapshot Date'] = keyed[0].id
-            # Sample fallback — fetch sample rows ONCE for all column checks
-            _sample_rows_cache = None
-            def _get_sample_rows():
-                nonlocal _sample_rows_cache
-                if _sample_rows_cache is None:
-                    try:
-                        _sample_sheet = client.Sheets.get_sheet(sid, row_numbers=list(range(1, 4)))
-                        _sample_rows_cache = _sample_sheet.rows if _sample_sheet.rows else []
-                    except Exception:
-                        _sample_rows_cache = []
-                return _sample_rows_cache
-
-            def _extract_col_samples(col_id):
-                """Extract sample values for a column from the cached sample rows."""
-                vals = []
-                for row in _get_sample_rows():
-                    for cell in row.cells:
-                        if cell.column_id == col_id:
-                            val = getattr(cell, 'value', None)
-                            if val is None:
-                                val = getattr(cell, 'display_value', None)
-                            if val is not None:
-                                vals.append(str(val))
-                            break
-                return vals
-
-            if 'Weekly Reference Logged Date' not in mapping:
-                for c in date_candidates:
-                    t = _title(c.title)
-                    if 'date' in t and any(k in t for k in ('weekly','reference','logged','week ending')):
-                        samples = _extract_col_samples(c.id)
-                        if any(re.match(r'^\d{4}-\d{2}-\d{2}', v) for v in samples):
-                            mapping['Weekly Reference Logged Date'] = c.id
-                            break
-            if 'Snapshot Date' not in mapping:
-                for c in date_candidates:
-                    t = _title(c.title)
-                    if 'date' in t and 'snapshot' in t:
-                        samples = _extract_col_samples(c.id)
-                        if any(re.match(r'^\d{4}-\d{2}-\d{2}', v) for v in samples):
-                            mapping['Snapshot Date'] = c.id
-                            break
-            # Non-date synonyms
-            synonyms = {
-                'Foreman':'Foreman','Work Request #':'Work Request #','Dept #':'Dept #','Customer Name':'Customer Name','Work Order #':'Work Order #','Area':'Area',
-                'Pole #':'Pole #','Point #':'Pole #','Point Number':'Pole #','CU':'CU','Billable Unit Code':'CU','Work Type':'Work Type','CU Description':'CU Description',
-                'Unit Description':'CU Description','Unit of Measure':'Unit of Measure','UOM':'Unit of Measure','Quantity':'Quantity','Qty':'Quantity','# Units':'Quantity',
-                'Units Total Price':'Units Total Price','Total Price':'Units Total Price','Redlined Total Price':'Units Total Price','Scope #':'Scope #','Scope ID':'Scope #',
-                'Job #':'Job #','Units Completed?':'Units Completed?','Units Completed':'Units Completed?',
-                # Helper variant columns (exact names with brackets as authoritative)
-                'Helper Job [#]':'Helper Job #',  # Exact spelling with brackets
-                'Helper Job':'Helper Job #',      # Fallback synonym
-                'Helper Job #':'Helper Job #',    # Ensure direct exact match is captured
-                'Helper Dept #':'Helper Dept #',
-                'Foreman Helping?':'Foreman Helping?',
-                'Helping Foreman Completed Unit?':'Helping Foreman Completed Unit?'
-            }
-            # COLUMN MAPPING DEBUG: Log all column titles to verify helper columns
-            helper_columns_found = []
-            for c in cols:
-                # Check for helper-related columns specifically
-                if 'Helper' in c.title or 'Helping' in c.title:
-                    helper_columns_found.append(c.title)
-                
-                if c.title in synonyms and synonyms[c.title] not in mapping:
-                    mapping[synonyms[c.title]] = c.id
-                    # Log helper column mappings specifically
-                    if 'Helper' in c.title:
-                        logging.info(f"🔧 MAPPED HELPER COLUMN: '{c.title}' -> '{synonyms[c.title]}' (column ID: {c.id})")
-            
-            # Log summary of helper columns found
-            if helper_columns_found:
-                logging.info(f"🔧 All helper/helping columns found in sheet: {helper_columns_found}")
-            
-            if 'Weekly Reference Logged Date' in mapping:
-                w_id = mapping['Weekly Reference Logged Date']
-                s_id = mapping.get('Snapshot Date')
-                w_samples = _extract_col_samples(w_id)
-                s_samples = _extract_col_samples(s_id) if s_id else []
-                logging.info(f"Sheet {sheet.name} (ID {sid}) date columns:")
-                logging.info(f"  Weekly Reference Logged Date (ID {w_id}) samples: {w_samples}")
-                if s_id:
-                    logging.info(f"  Snapshot Date (ID {s_id}) samples: {s_samples}")
-                logging.info(f"✅ Added sheet: {sheet.name} (ID: {sid})")
-                return {'id': sid,'name': sheet.name,'column_mapping': mapping}
-            else:
-                logging.warning(f"❌ Skipping sheet {sheet.name} (ID {sid}) - Weekly Reference Logged Date not found (strict mode)")
-                return None
-        except Exception as e:
-            logging.warning(f"⚡ Failed to validate sheet {sid}: {e}")
-            return None
-
-    # ── Incremental mode: only validate NEW sheet IDs, keep cached ones ──
-    if _incremental:
-        all_base_ids = set(base_sheet_ids)
-        new_ids_to_validate = sorted(all_base_ids - _cached_sheet_ids)
-        if new_ids_to_validate:
-            logging.info(f"🆕 Incremental discovery: {len(new_ids_to_validate)} new sheet ID(s) to validate "
-                         f"(skipping {len(_cached_sheet_ids)} already-cached sheets)")
-            _discovery_start = datetime.datetime.now()
-            with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS_DISCOVERY) as executor:
-                futures = {executor.submit(_validate_single_sheet, sid): sid for sid in new_ids_to_validate}
-                for i, future in enumerate(as_completed(futures), 1):
-                    sid = futures[future]
-                    result = future.result()
-                    if result is not None:
-                        discovered.append(result)
-                        logging.info(f"   ✅ [{i}/{len(futures)}] NEW Discovered: {result['name']} (ID: {sid})")
-                    else:
-                        logging.info(f"   ❌ [{i}/{len(futures)}] Skipped new sheet ID {sid}")
-            _discovery_elapsed = (datetime.datetime.now() - _discovery_start).total_seconds()
-            logging.info(f"⚡ Incremental discovery: {len(discovered)} new sheet(s) validated in {_discovery_elapsed:.1f}s")
-        else:
-            logging.info(f"⚡ Incremental discovery: no new sheet IDs found — all {len(_cached_sheet_ids)} sheets already cached")
-        # Merge: cached sheets + newly discovered sheets
-        discovered = _cached_sheets + discovered
-        logging.info(f"📋 Total sheets after incremental merge: {len(discovered)} ({len(_cached_sheets)} cached + {len(discovered) - len(_cached_sheets)} new)")
-    else:
-        # Full discovery: validate all sheets from scratch
-        logging.info(f"🚀 Starting parallel discovery with {PARALLEL_WORKERS_DISCOVERY} workers for {len(base_sheet_ids)} sheets...")
-        _discovery_start = datetime.datetime.now()
-        with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS_DISCOVERY) as executor:
-            futures = {executor.submit(_validate_single_sheet, sid): sid for sid in base_sheet_ids}
-            for i, future in enumerate(as_completed(futures), 1):
-                sid = futures[future]
-                result = future.result()
-                if result is not None:
-                    discovered.append(result)
-                    logging.info(f"   ✅ [{i}/{len(futures)}] Discovered: {result['name']} (ID: {sid})")
-                else:
-                    logging.info(f"   ❌ [{i}/{len(futures)}] Skipped sheet ID {sid}")
-        _discovery_elapsed = (datetime.datetime.now() - _discovery_start).total_seconds()
-        logging.info(f"⚡ Discovery complete: {len(discovered)} sheets validated in {_discovery_elapsed:.1f}s (parallel w/{PARALLEL_WORKERS_DISCOVERY} workers)")
-    # Save cache
-    if USE_DISCOVERY_CACHE:
-        try:
-            with open(DISCOVERY_CACHE_PATH,'w') as f:
-                json.dump({'timestamp': datetime.datetime.now().isoformat(), 'sheets': discovered, 'subcontractor_sheet_ids': sorted(SUBCONTRACTOR_SHEET_IDS)}, f)
-        except Exception as e:
-            logging.warning(f"Failed to write discovery cache: {e}")
-    return discovered
-
-def _fetch_sheet_with_retry(client, sheet_id, column_ids,
-                            max_retries=3, base_delay=2):
-    """Fetch a Smartsheet sheet with exponential-backoff retry for transient errors.
-
-    Retries on:
-      - ``json.JSONDecodeError`` – non-JSON response body (e.g. 503 HTML page).
-      - ``smartsheet.exceptions.ApiError`` where ``should_retry`` is True
-        (rate limit, server timeout, system maintenance).
-      - ``smartsheet.exceptions.HttpError`` with a 5xx status code.
-
-    Non-retryable errors (4xx client errors, auth failures) are re-raised
-    immediately without consuming retry budget so they surface quickly.
-
-    Args:
-        client: Authenticated Smartsheet client instance.
-        sheet_id: Numeric ID of the sheet to fetch.
-        column_ids: List of column IDs to include in the response.
-        max_retries: Maximum number of attempts (default 3).
-        base_delay: Initial backoff delay in seconds; doubles each attempt
-            (default 2).
-
-    Returns:
-        The fetched ``smartsheet.models.Sheet`` object.
-
-    Raises:
-        The last exception encountered once all retries are exhausted, or
-        immediately for non-retryable errors.
-    """
-    for attempt in range(1, max_retries + 1):
-        try:
-            return client.Sheets.get_sheet(sheet_id, column_ids=column_ids)
-        except json.JSONDecodeError as e:
-            # Non-JSON body usually means a transient error (e.g. 503 HTML page).
-            if attempt < max_retries:
-                delay = base_delay * (2 ** (attempt - 1))
-                logging.warning(
-                    f"⚠️ Attempt {attempt}/{max_retries}: JSONDecodeError fetching sheet "
-                    f"{sheet_id} (likely transient HTTP error from Smartsheet). "
-                    f"Retrying in {delay}s… ({e})"
-                )
-                time.sleep(delay)
-            else:
-                logging.warning(
-                    f"⚠️ Final attempt {attempt}/{max_retries}: JSONDecodeError fetching "
-                    f"sheet {sheet_id} (likely transient HTTP error from Smartsheet). "
-                    f"Giving up after {max_retries} attempts. ({e})"
-                )
-                raise
-        except smartsheet.exceptions.ApiError as e:
-            # Only retry errors the SDK flagged as retryable (rate limit, server
-            # timeout, system maintenance, etc.). Non-retryable API errors such as
-            # 401 Unauthorized or 403 Forbidden are re-raised immediately.
-            if not e.should_retry:
-                logging.warning(
-                    f"⚠️ Non-retryable API error fetching sheet {sheet_id} "
-                    f"(not retrying): {e}"
-                )
-                raise
-            if attempt < max_retries:
-                delay = base_delay * (2 ** (attempt - 1))
-                logging.warning(
-                    f"⚠️ Attempt {attempt}/{max_retries}: Retryable API error fetching "
-                    f"sheet {sheet_id}: {e}. Retrying in {delay}s…"
-                )
-                time.sleep(delay)
-            else:
-                logging.warning(
-                    f"⚠️ Final attempt {attempt}/{max_retries}: Retryable API error "
-                    f"fetching sheet {sheet_id}: {e}. "
-                    f"Giving up after {max_retries} attempts."
-                )
-                raise
-        except smartsheet.exceptions.HttpError as e:
-            # Retry 5xx server errors; immediately re-raise 4xx client errors.
-            if e.status_code < 500:
-                logging.warning(
-                    f"⚠️ Non-retryable HTTP {e.status_code} error fetching sheet "
-                    f"{sheet_id} (not retrying)."
-                )
-                raise
-            if attempt < max_retries:
-                delay = base_delay * (2 ** (attempt - 1))
-                logging.warning(
-                    f"⚠️ Attempt {attempt}/{max_retries}: HTTP {e.status_code} error "
-                    f"fetching sheet {sheet_id}. Retrying in {delay}s…"
-                )
-                time.sleep(delay)
-            else:
-                logging.warning(
-                    f"⚠️ Final attempt {attempt}/{max_retries}: HTTP {e.status_code} "
-                    f"error fetching sheet {sheet_id}. "
-                    f"Giving up after {max_retries} attempts."
-                )
-                raise
 
 # Cell history and Modified By logic removed - using direct column assignment only
 
-def get_all_source_rows(client, source_sheets):
-    """Fetch rows from all source sheets with filtering.
-    
-    Implements direct column-based foreman assignment with helper row detection.
-    
-    Args:
-        client: Smartsheet client instance
-        source_sheets: List of source sheet configurations
-    
-    Foreman assignment logic:
-    - Primary: Use "Foreman Assigned?" column if present
-    - Fallback: Use "Foreman" column text
-    - Final fallback: "Unknown Foreman"
-    
-    Helper row detection:
-    - Identifies rows where "Foreman Helping?" has a value AND
-      both "Helping Foreman Completed Unit?" and "Units Completed?" are checked
-    - Helper rows are tagged with __is_helper_row=True and helper metadata
-    - No matching, no cache lookup, completely unchanged behavior
-    - Triggers when: no cache, no cache entry, no matches found
-
-    Improvements:
-      • Per‑cell debug logging limited by DEBUG_SAMPLE_ROWS (env tunable)
-      • Essential field summary limited by DEBUG_ESSENTIAL_ROWS
-      • Single concise summary for unmapped columns with a small sample of values
-      • Greatly reduces 'Unknown' spam while preserving early transparency
-    """
-    merged_rows = []
-    global_row_counter = 0
-    original_rates = load_contract_rates('CU List - Corpus North & South.csv')
-    exclusion_counts = {
-        'missing_work_request': 0,
-        'missing_weekly_reference_logged_date': 0,
-        'units_not_completed': 0,
-        'price_missing_or_zero': 0,
-        'cu_no_match': 0,
-        'accepted': 0
-    }
-    # Detailed per‑WR diagnostics
-    foreman_raw_counts = collections.defaultdict(lambda: collections.Counter())  # wr -> Counter(foreman values as-seen)
-    wr_exclusion_reasons = collections.defaultdict(lambda: collections.Counter())  # wr -> Counter(reason)
-
-    def _fetch_and_process_sheet(source):
-        """Fetch and process a single source sheet. Returns (rows, sheet_exclusion_counts, sheet_foreman_counts, sheet_wr_exclusion_reasons, row_count)."""
-        sheet_rows = []
-        sheet_exclusion_counts = {
-            'missing_work_request': 0,
-            'missing_weekly_reference_logged_date': 0,
-            'units_not_completed': 0,
-            'price_missing_or_zero': 0,
-            'cu_no_match': 0,
-            'accepted': 0
-        }
-        sheet_foreman_counts = collections.defaultdict(lambda: collections.Counter())
-        sheet_wr_exclusion_reasons = collections.defaultdict(lambda: collections.Counter())
-        sheet_row_counter = 0
-        try:
-            logging.info(f"⚡ Processing: {source['name']} (ID: {source['id']})")
-            is_subcontractor_sheet = source['id'] in SUBCONTRACTOR_SHEET_IDS
-
-            try:
-                # Fetch sheet once (no column history); include columns to support unmapped summary
-                # PERFORMANCE FIX: Use column_ids parameter to only fetch mapped columns
-                column_mapping = source['column_mapping']
-                required_column_ids = list(column_mapping.values())
-                with sentry_sdk.start_span(op="smartsheet.api", description=f"Fetch sheet {source['name']}") as api_span:
-                    sheet = _fetch_sheet_with_retry(client, source['id'], required_column_ids)
-                    api_span.set_data("sheet_id", source['id'])
-                    api_span.set_data("sheet_name", source['name'])
-                    api_span.set_data("row_count", len(sheet.rows) if sheet.rows else 0)
-                    api_span.set_data("column_count", len(required_column_ids))
-
-                logging.info(f"📋 Available mapped columns in {source['name']}: {list(column_mapping.keys())}")
-                
-                # PERFORMANCE: Pre-build reverse mapping for O(1) cell lookups (column_id -> field_name)
-                reverse_column_map = {cid: name for name, cid in column_mapping.items()}
-                
-                # Debug: Check if Weekly Reference Logged Date is mapped
-                if 'Weekly Reference Logged Date' in column_mapping:
-                    logging.info(f"✅ Weekly Reference Logged Date column found with ID: {column_mapping['Weekly Reference Logged Date']}")
-                else:
-                    logging.warning(f"❌ Weekly Reference Logged Date column NOT found in mapping")
-                    logging.info(f"   Available mappings: {column_mapping}")
-                
-                # HELPER DETECTION LOGGING: Check if helper columns are present
-                helper_columns = ['Foreman Helping?', 'Helping Foreman Completed Unit?', 'Helper Dept #', 'Helper Job #']
-                found_helper_cols = [col for col in helper_columns if col in column_mapping]
-                if found_helper_cols:
-                    logging.info(f"🔧 Helper columns found in {source['name']}: {found_helper_cols}")
-                    if len(found_helper_cols) == 4:
-                        logging.info(f"✅ All 4 helper columns present - helper detection will be active for this sheet")
-                    else:
-                        missing = [col for col in helper_columns if col not in column_mapping]
-                        logging.warning(f"⚠️ Missing helper columns in {source['name']}: {missing}")
-                else:
-                    logging.info(f"ℹ️ No helper columns found in {source['name']} - helper detection disabled for this sheet")
-
-                # Note: Unmapped column logging skipped - we now only fetch mapped columns for performance
-                # This reduces API payload size by ~64% and prevents Error 4000 for large sheets
-
-                # Process all rows
-                for row in sheet.rows:
-                    row_data = {}
-
-                    # Per‑cell debug logging only for the earliest rows overall
-                    # PERFORMANCE: Use early continue to avoid logging overhead in production
-                    _should_debug_cells = PER_CELL_DEBUG_ENABLED and sheet_row_counter < DEBUG_SAMPLE_ROWS
-                    if _should_debug_cells:
-                        logging.info(f"🔍 DEBUG: Processing row with {len(row.cells)} cells (sheet row #{sheet_row_counter+1})")
-                        for cell in row.cells:
-                            mapped_name = reverse_column_map.get(cell.column_id)
-                            if mapped_name:
-                                val = cell.display_value if cell.display_value is not None else cell.value
-                                if val is not None:
-                                    logging.info(f"   Cell {cell.column_id}: '{mapped_name}' = '{val}'")
-
-                    # Build mapped row data using pre-built reverse mapping for O(1) lookup
-                    for cell in row.cells:
-                        mapped_name = reverse_column_map.get(cell.column_id)
-                        if mapped_name:
-                            raw_val = getattr(cell, 'value', None)
-                            if raw_val is None:
-                                raw_val = getattr(cell, 'display_value', None)
-                            row_data[mapped_name] = raw_val
-
-                    # Attach provenance metadata for audit (used to fetch selective cell history later)
-                    if row_data:
-                        row_data['__sheet_id'] = source['id']
-                        row_data['__row_id'] = row.id
-
-                    # Essential field summary for earliest rows (gated to reduce I/O)
-                    _should_log_essentials = sheet_row_counter < DEBUG_ESSENTIAL_ROWS
-                    if _should_log_essentials:
-                        essential_fields = [
-                            'Weekly Reference Logged Date', 'Snapshot Date', 'Units Completed?',
-                            'Units Total Price', 'Work Request #'
-                        ]
-                        debug_essentials = {f: row_data.get(f) for f in essential_fields}
-                        logging.info(f"   ESSENTIAL FIELDS: {debug_essentials}")
-
-                    # Process row if it has any mapped data
-                    if row_data:
-                        work_request = row_data.get('Work Request #')
-                        weekly_date = row_data.get('Weekly Reference Logged Date')
-                        price_raw = row_data.get('Units Total Price')
-                        price_val = parse_price(price_raw)
-
-                        # --- SUBCONTRACTOR PRICING ---
-                        # Subcontractor sheets keep their reduced 10% pricing as-is.
-                        # The Excel files will reflect the actual subcontractor rates
-                        # captured from Smartsheet without reversion to original contract rates.
-                        # --- END SUBCONTRACTOR PRICING ---
-
-                        price_raw = row_data.get('Units Total Price')
-                        has_price = (price_raw not in (None, "", "$0", "$0.00", "0", "0.0")) and price_val > 0
-                        units_completed = row_data.get('Units Completed?')
-                        units_completed_checked = is_checked(units_completed)
-
-                        if sheet_row_counter < DEBUG_ESSENTIAL_ROWS:
-                            logging.info(f"🔍 Row data sample: WR={work_request}, Price={price_val}, Date={weekly_date}, Units Completed={units_completed} ({units_completed_checked})")
-
-                        # Record raw foreman regardless of acceptance (if WR exists)
-                        wr_key_for_diag = None
-                        if work_request:
-                            wr_key_for_diag = str(work_request).split('.')[0]
-                            fr_val = (row_data.get('Foreman') or '').strip() or '<<blank>>'
-                            sheet_foreman_counts[wr_key_for_diag][fr_val] += 1
-
-                        # Acceptance logic (STRICT: Units Completed? must be checked/true)
-                        if work_request and weekly_date and units_completed_checked and has_price:
-                            # CU no-match exclusion: drop backend placeholder rows like "#NO MATCH..."
-                            cu_raw = (row_data.get('CU') or row_data.get('Billable Unit Code') or '')
-                            cu_text = str(cu_raw).strip().upper()
-                            # Exclude any backend placeholder variants like '#NO MATCH' or 'NO MATCH'
-                            if 'NO MATCH' in cu_text:
-                                sheet_exclusion_counts['cu_no_match'] += 1
-                                if wr_key_for_diag:
-                                    sheet_wr_exclusion_reasons[wr_key_for_diag]['cu_no_match'] += 1
-                                if FILTER_DIAGNOSTICS and sheet_row_counter < DEBUG_ESSENTIAL_ROWS:
-                                    logging.info(f"🚫 Excluding row for WR {wr_key_for_diag} due to CU 'NO MATCH' placeholder: raw='{cu_raw}'")
-                                # Skip appending this row
-                                sheet_row_counter += 1
-                                continue
-                            # Helper row detection (before foreman assignment)
-                            # Helper criteria: Foreman Helping? non-blank AND both checkboxes checked
-                            # Handle None values safely with defensive str() conversion to prevent float/strip errors
-                            foreman_helping_val = row_data.get('Foreman Helping?')
-                            helper_name = str(foreman_helping_val).strip() if foreman_helping_val else ''
-                            helping_foreman_completed = row_data.get('Helping Foreman Completed Unit?')
-                            helping_foreman_completed_checked = is_checked(helping_foreman_completed)
-                            
-                            is_helper_row = bool(helper_name and helping_foreman_completed_checked and units_completed_checked)
-                            
-                            # HELPER DETECTION LOGGING: Log criteria evaluation for sample rows (gated behind FILTER_DIAGNOSTICS)
-                            if FILTER_DIAGNOSTICS and sheet_row_counter < DEBUG_ESSENTIAL_ROWS:
-                                logging.info(f"🔧 Helper detection criteria for row {sheet_row_counter+1}:")
-                                logging.info(f"   Foreman Helping?: '{foreman_helping_val}' -> helper_name='{helper_name}'")
-                                logging.info(f"   Helping Foreman Completed Unit?: {helping_foreman_completed} -> checked={helping_foreman_completed_checked}")
-                                logging.info(f"   Units Completed?: {units_completed} -> checked={units_completed_checked}")
-                                logging.info(f"   is_helper_row: {is_helper_row}")
-                            
-                            if is_helper_row:
-                                # Populate helper metadata (with safe None handling and defensive str() conversion)
-                                row_data['__is_helper_row'] = True
-                                row_data['__helper_foreman'] = helper_name
-                                helper_dept_val = row_data.get('Helper Dept #')
-                                helper_job_val = row_data.get('Helper Job #')
-                                row_data['__helper_dept'] = str(helper_dept_val).strip() if helper_dept_val else ''
-                                row_data['__helper_job'] = str(helper_job_val).strip() if helper_job_val else ''
-                                
-                                # HELPER DETECTION LOGGING: Log first 10 helper rows per sheet for transparency (gated behind FILTER_DIAGNOSTICS)
-                                if FILTER_DIAGNOSTICS and sheet_row_counter < 10:
-                                    logging.info(f"🔧 HELPER ROW DETECTED [Row {sheet_row_counter+1}]: WR={wr_key_for_diag}, Helper={helper_name}, Dept={row_data['__helper_dept']}, Job={row_data['__helper_job']}")
-                            else:
-                                row_data['__is_helper_row'] = False
-                            
-                            # Direct column-based foreman assignment
-                            effective_user = None
-                            assignment_method = None
-                            # Use Foreman Assigned? column, fallback to Foreman column
-                            foreman_assigned = row_data.get('Foreman Assigned?')
-                            if foreman_assigned:
-                                # Use the value directly (could be email, name, or text)
-                                effective_user = str(foreman_assigned).strip()
-                                assignment_method = 'FOREMAN_ASSIGNED'
-                            else:
-                                # Fallback to primary Foreman text if available (defensive str() conversion to prevent float errors)
-                                foreman_val = row_data.get('Foreman')
-                                primary_foreman_text = str(foreman_val).strip() if foreman_val else ''
-                                if primary_foreman_text:
-                                    effective_user = primary_foreman_text
-                                    assignment_method = 'FOREMAN_COLUMN'
-                                else:
-                                    effective_user = 'Unknown Foreman'
-                                    assignment_method = 'NO_FOREMAN'
-                            
-                            if sheet_row_counter < DEBUG_ESSENTIAL_ROWS:
-                                logging.info(f"📋 Foreman Assignment: Using '{effective_user}' ({assignment_method})")
-                            
-                            # Store effective user and method for grouping
-                            row_data['__effective_user'] = effective_user
-                            row_data['__assignment_method'] = assignment_method
-                            
-                            sheet_rows.append(row_data)
-                            sheet_exclusion_counts['accepted'] += 1
-                        else:
-                            # Increment specific exclusion reasons (first matching reason recorded)
-                            if not work_request:
-                                sheet_exclusion_counts['missing_work_request'] += 1
-                                if wr_key_for_diag:
-                                    sheet_wr_exclusion_reasons[wr_key_for_diag]['missing_work_request'] += 1
-                            elif not weekly_date:
-                                sheet_exclusion_counts['missing_weekly_reference_logged_date'] += 1
-                                if wr_key_for_diag:
-                                    sheet_wr_exclusion_reasons[wr_key_for_diag]['missing_weekly_reference_logged_date'] += 1
-                            elif not units_completed_checked:
-                                sheet_exclusion_counts['units_not_completed'] += 1
-                                if wr_key_for_diag:
-                                    sheet_wr_exclusion_reasons[wr_key_for_diag]['units_not_completed'] += 1
-                            elif not has_price:
-                                sheet_exclusion_counts['price_missing_or_zero'] += 1
-                                if wr_key_for_diag:
-                                    sheet_wr_exclusion_reasons[wr_key_for_diag]['price_missing_or_zero'] += 1
-
-                    sheet_row_counter += 1
-
-                sentry_add_breadcrumb("sheet_processing", f"Processed sheet {source['name']}", data={
-                    "sheet_id": source['id'],
-                    "rows_in_sheet": len(sheet.rows) if sheet.rows else 0,
-                    "accepted_so_far": sheet_exclusion_counts['accepted'],
-                    "is_subcontractor": is_subcontractor_sheet,
-                })
-
-            except Exception as e:
-                logging.error(f"Error processing sheet {source['id']}: {e}")
-                sentry_capture_with_context(
-                    exception=e,
-                    context_name="sheet_processing_error",
-                    context_data={
-                        "sheet_id": source['id'],
-                        "sheet_name": source.get('name', 'Unknown'),
-                        "rows_processed": sheet_row_counter,
-                        "error_type": type(e).__name__,
-                        "error_message": str(e),
-                    },
-                    tags={"error_location": "sheet_row_processing", "sheet_id": source['id']},
-                    fingerprint=["sheet-processing", str(source['id']), type(e).__name__]
-                )
-            
-        except Exception as e:
-            logging.error(f"Could not process Sheet ID {source.get('id', 'N/A')}: {e}")
-            sentry_capture_with_context(
-                exception=e,
-                context_name="sheet_access_error",
-                context_data={
-                    "sheet_id": source.get('id', 'N/A'),
-                    "sheet_name": source.get('name', 'Unknown'),
-                    "error_type": type(e).__name__,
-                    "error_message": str(e),
-                },
-                tags={"error_location": "sheet_access", "sheet_id": str(source.get('id', 'N/A'))},
-                fingerprint=["sheet-access", str(source.get('id', 'N/A')), type(e).__name__]
-            )
-
-        return (sheet_rows, sheet_exclusion_counts, sheet_foreman_counts, sheet_wr_exclusion_reasons, sheet_row_counter)
-
-    # Parallel sheet fetching: submit all sources to ThreadPoolExecutor
-    logging.info(f"🚀 Starting parallel data fetch with {PARALLEL_WORKERS} workers for {len(source_sheets)} sheets...")
-    _fetch_start = datetime.datetime.now()
-    with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS) as executor:
-        futures = {executor.submit(_fetch_and_process_sheet, source): source for source in source_sheets}
-        for i, future in enumerate(as_completed(futures), 1):
-            source = futures[future]
-            try:
-                sheet_rows, sheet_exc, sheet_fc, sheet_wr_exc, sheet_rc = future.result()
-                # Merge rows
-                merged_rows.extend(sheet_rows)
-                # Merge exclusion counts
-                for k in exclusion_counts:
-                    exclusion_counts[k] += sheet_exc[k]
-                # Merge foreman raw counts
-                for wr_key, ctr in sheet_fc.items():
-                    foreman_raw_counts[wr_key] += ctr
-                # Merge WR exclusion reasons
-                for wr_key, ctr in sheet_wr_exc.items():
-                    wr_exclusion_reasons[wr_key] += ctr
-                global_row_counter += sheet_rc
-                logging.info(f"   📋 [{i}/{len(futures)}] Fetched {sheet_exc['accepted']} rows from {source.get('name', 'unknown')} ({sheet_rc} total processed)")
-            except Exception as e:
-                logging.error(f"   ⚠️ [{i}/{len(futures)}] Sheet worker failed for {source.get('name', 'unknown')}: {e}")
-    _fetch_elapsed = (datetime.datetime.now() - _fetch_start).total_seconds()
-    logging.info(f"⚡ Data fetch complete: {len(merged_rows)} valid rows in {_fetch_elapsed:.1f}s (parallel w/{PARALLEL_WORKERS} workers)")
-    
-    # HELPER DETECTION SUMMARY LOGGING
-    helper_row_count = sum(1 for r in merged_rows if r.get('__is_helper_row', False))
-    if helper_row_count > 0:
-        logging.info(f"🔧 HELPER DETECTION SUMMARY: {helper_row_count} helper rows detected out of {len(merged_rows)} total valid rows ({helper_row_count/len(merged_rows)*100:.1f}%)")
-        # Log sample helper rows for verification
-        sample_helpers = [r for r in merged_rows if r.get('__is_helper_row', False)][:5]
-        for idx, helper in enumerate(sample_helpers, 1):
-            logging.info(f"   Sample Helper {idx}: WR={helper.get('Work Request #')}, Helper={helper.get('__helper_foreman')}, Dept={helper.get('__helper_dept')}, Job={helper.get('__helper_job')}")
-    else:
-        logging.warning(f"⚠️ HELPER DETECTION SUMMARY: No helper rows detected in {len(merged_rows)} valid rows - check if helper columns exist and criteria are met")
-    
-    if FILTER_DIAGNOSTICS:
-        total_excluded = sum(v for k,v in exclusion_counts.items() if k != 'accepted')
-        logging.info("🧪 FILTER DIAGNOSTICS:")
-        for k,v in exclusion_counts.items():
-            logging.info(f"   {k}: {v}")
-        logging.info(f"   total_excluded: {total_excluded}")
-    if FOREMAN_DIAGNOSTICS and foreman_raw_counts:
-        logging.info("🧪 FOREMAN DIAGNOSTICS (first 25 WRs):")
-        for wr_key, ctr in list(foreman_raw_counts.items())[:25]:
-            top = ctr.most_common(5)
-            excl = wr_exclusion_reasons.get(wr_key, {})
-            logging.info(f"   WR {wr_key}: {sum(ctr.values())} rows seen, foremen(top5)={top}; exclusions={dict(excl)}")
-
-    if merged_rows:
-        logging.info(f"✅ UPDATED FILTERING SUCCESS: Found {len(merged_rows)} rows (Work Request # + Weekly Reference Logged Date + Units Completed? + Units Total Price exists required)")
-        logging.info("🎯 Change detection ACTIVE: Existing attachment with matching data hash will skip regeneration & upload")
-    else:
-        logging.warning("⚠️ No valid rows found with updated filtering (missing Work Request #, Weekly Reference Logged Date, Units Completed?, or Units Total Price)")
-
-    return merged_rows
-
-def group_source_rows(rows):
-    """
-    VARIANT-AWARE GROUPING: Groups rows by Work Request #, Week Ending Date, and Variant (primary/helper).
-    
-    Primary Variant:
-    - Standard WR-based grouping (one Excel per WR/Week)
-    - Key format: MMDDYY_WRNUMBER
-    
-    Helper Variant:
-    - Helper-based grouping (one Excel per WR/Week/Helper)
-    - Key format: MMDDYY_WRNUMBER_HELPER_<sanitized_helper_name>
-    - Only created for rows where __is_helper_row = True
-    
-    Activity Log (DECOMMISSIONED - only in primary mode):
-    - No longer uses Modified By cache - direct column assignment only
-    - Appends user identifier: MMDDYY_WRNUMBER_USER_<sanitized_user>
-    
-    RES_GROUPING_MODE controls which variants are generated:
-    - "primary": Only primary variant (may include user if activity log enabled)
-    - "helper": Helper variant for helper rows + primary variant for non-helper rows (conditional filter)
-    - "both": Both primary and helper variants for all applicable rows
-    
-    CRITICAL BUSINESS LOGIC: Groups valid rows by Week Ending Date AND Work Request #.
-    Each group will create ONE Excel file containing ONE work request for ONE week ending date.
-    
-    FILENAME FORMAT: 
-    - Primary: WR_{work_request_number}_WeekEnding_{MMDDYY}_{hash}.xlsx
-    - Primary+User: WR_{work_request_number}_WeekEnding_{MMDDYY}_User_{user_sanitized}_{hash}.xlsx
-    - Helper: WR_{work_request_number}_WeekEnding_{MMDDYY}_Helper_{helper_sanitized}_{hash}.xlsx
-    
-    This ensures:
-    - Each Excel file contains ONLY one work request
-    - Each work request can have multiple Excel files (one per week ending date and/or variant)
-    - No mixing of work requests or variants in a single file
-    - Clear, predictable file naming with variant identification
-    """
-    groups = collections.defaultdict(list)
-    
-    for r in rows:
-        wr = r.get('Work Request #')
-        log_date_str = r.get('Weekly Reference Logged Date')
-        units_completed = r.get('Units Completed?')
-        total_price = parse_price(r.get('Units Total Price', 0))
-        
-        # Use __effective_user (set by dual-logic system in get_all_source_rows)
-        effective_user = r.get('__effective_user', 'Unknown Foreman')
-        assignment_method = r.get('__assignment_method', 'PATH_B_NO_CACHE_FILE')
-        
-        # Helper row metadata
-        is_helper_row = r.get('__is_helper_row', False)
-        helper_foreman = r.get('__helper_foreman', '')
-        
-        # Check if Units Completed? is true/1
-        units_completed_checked = is_checked(units_completed)
-
-        # REQUIRE: Work Request # AND Weekly Reference Logged Date AND Units Completed? = true/1 AND Units Total Price exists
-        if not wr or not log_date_str or not units_completed_checked or total_price is None:
-            continue # Skip if any essential grouping information is missing
-
-        wr_key = str(wr).split('.')[0]
-        
-        try:
-            # Parse the Weekly Reference Logged Date - this IS the week ending date
-            week_ending_date = excel_serial_to_date(log_date_str)
-            if week_ending_date is None:
-                logging.warning(f"Could not parse Weekly Reference Logged Date '{log_date_str}' for WR# {wr_key}. Skipping row.")
-                continue
-            week_end_for_key = week_ending_date.strftime("%m%d%y")
-            
-            if TEST_MODE:
-                logging.debug(f"WR# {wr_key}: Week ending {week_ending_date.strftime('%A, %m/%d/%Y')} | User: {effective_user} | Method: {assignment_method} | Helper: {is_helper_row}")
-            
-            # VARIANT-AWARE GROUPING: Build keys based on RES_GROUPING_MODE and row type
-            keys_to_add = []
-            
-            # Check if helper mode is enabled
-            helper_mode_enabled = RES_GROUPING_MODE in ('helper', 'both')
-            
-            # Check if this is a valid helper row (both checkboxes checked, has helper info)
-            valid_helper_row = False
-            if helper_mode_enabled and is_helper_row and helper_foreman:
-                helper_dept = r.get('__helper_dept', '')
-                helper_job = r.get('__helper_job', '')
-                # Validate helper row: helper_dept is required, helper_job is OPTIONAL
-                # This allows rows to sync even when Helper Job # is missing
-                if helper_dept:  # helper_job is now optional
-                    valid_helper_row = True
-            
-            # Primary variant logic
-            if RES_GROUPING_MODE == 'primary':
-                # In primary mode, ALL rows go to main (including helper rows)
-                primary_key = f"{week_end_for_key}_{wr_key}"
-                keys_to_add.append(('primary', primary_key, None))
-            elif RES_GROUPING_MODE in ('helper', 'both'):
-                # In helper/both mode, exclude valid helper rows from main
-                if not valid_helper_row:
-                    primary_key = f"{week_end_for_key}_{wr_key}"
-                    keys_to_add.append(('primary', primary_key, None))
-                else:
-                    # Log when excluding from main Excel due to helper status
-                    logging.info(f"➖ EXCLUDING from main Excel: WR={wr_key}, Week={week_end_for_key} (Helper row with both checkboxes)")
-            
-            # Helper variant - ONLY created when mode allows it
-            if valid_helper_row and helper_mode_enabled:
-                helper_dept = r.get('__helper_dept', '')
-                helper_job = r.get('__helper_job', '')
-                # PERFORMANCE: Use pre-compiled regex for helper name sanitization
-                helper_sanitized = _RE_SANITIZE_HELPER_NAME.sub('_', helper_foreman)[:50]
-                helper_key = f"{week_end_for_key}_{wr_key}_HELPER_{helper_sanitized}"
-                keys_to_add.append(('helper', helper_key, helper_foreman))
-                # HELPER GROUP LOGGING: Always log when helper group is created
-                logging.info(f"🔧 HELPER GROUP CREATED: WR={wr_key}, Week={week_end_for_key}, Helper={helper_foreman}, Dept={helper_dept}, Job={helper_job}")
-            elif is_helper_row and not helper_mode_enabled:
-                # In primary mode, helper rows go to main
-                logging.info(f"ℹ️ Helper row found but RES_GROUPING_MODE={RES_GROUPING_MODE} - including in main Excel")
-            elif is_helper_row:
-                # Helper row missing required helper_dept (helper_job is optional)
-                helper_dept = r.get('__helper_dept', '')
-                helper_job = r.get('__helper_job', '')
-                logging.warning(f"⚠️ Helper row for WR {wr_key} missing required Helper Dept # (Job: '{helper_job}') - including in main Excel")
-            
-            # Add row to all applicable groups
-            for variant, key, current_foreman in keys_to_add:
-                # Add calculated values to row data
-                r_copy = r.copy()
-                r_copy['__variant'] = variant
-                r_copy['__current_foreman'] = current_foreman or effective_user
-                r_copy['__week_ending_date'] = week_ending_date
-                r_copy['__grouping_key'] = key
-                groups[key].append(r_copy)
-                
-                if TEST_MODE:
-                    logging.debug(f"Added to {variant} group '{key}': {len(groups[key])} rows")
-                
-        except (parser.ParserError, TypeError) as e:
-            logging.warning(f"Could not parse Weekly Reference Logged Date '{log_date_str}' for WR# {wr_key}. Skipping row. Error: {e}")
-            continue
-    
-    # FINAL VALIDATION: Ensure each group contains only one work request
-    validation_errors = []
-    for group_key, group_rows in groups.items():
-        unique_wrs = list(set(str(row.get('Work Request #', '')).split('.')[0] for row in group_rows))
-        if len(unique_wrs) != 1:
-            validation_errors.append(f"Group {group_key} contains {len(unique_wrs)} work requests: {unique_wrs}")
-    
-    if validation_errors:
-        error_msg = "CRITICAL GROUPING ERRORS: " + "; ".join(validation_errors)
-        logging.error(error_msg)
-        sentry_capture_message_with_context(
-            message=error_msg,
-            level="error",
-            context_name="grouping_validation",
-            context_data={
-                "total_groups": len(groups),
-                "validation_errors": validation_errors,
-                "error_count": len(validation_errors),
-            },
-            tags={"error_location": "group_validation", "error_type": "data_integrity"}
-        )
-    else:
-        logging.info(f"✅ Grouping validation passed: {len(groups)} groups, each with exactly 1 work request")
-    
-    # HELPER GROUP SUMMARY LOGGING
-    helper_groups = [k for k in groups.keys() if '_HELPER_' in k]
-    primary_groups = [k for k in groups.keys() if '_HELPER_' not in k]
-    if helper_groups:
-        logging.info(f"🔧 HELPER GROUP SUMMARY: Created {len(helper_groups)} helper groups out of {len(groups)} total groups")
-        logging.info(f"   Primary groups: {len(primary_groups)}")
-        logging.info(f"   Helper groups: {len(helper_groups)}")
-        # Log sample helper groups
-        for helper_key in helper_groups[:5]:
-            row_count = len(groups[helper_key])
-            logging.info(f"   Helper group '{helper_key}': {row_count} rows")
-    else:
-        logging.warning(f"⚠️ HELPER GROUP SUMMARY: No helper groups created out of {len(groups)} total groups - check RES_GROUPING_MODE and helper row detection")
-    
-    # Optional filtering by WR_FILTER (retain both primary and helper variants)
-    if WR_FILTER and TEST_MODE:
-        before = len(groups)
-        def _key_matches_wr(k: str, wr: str) -> bool:
-            # k format examples:
-            #   MMDDYY_WR
-            #   MMDDYY_WR_HELPER_<name>
-            try:
-                suffix = k.split('_', 1)[1]  # take everything after first underscore (WR...)
-            except Exception:
-                return False
-            return suffix == wr or suffix.startswith(f"{wr}_HELPER_")
-
-        groups = {k: v for k, v in groups.items() if any(_key_matches_wr(k, wr) for wr in WR_FILTER)}
-        logging.info(f"🔎 WR_FILTER applied (primary + helper): {len(groups)}/{before} groups retained ({','.join(WR_FILTER)})")
-    
-    # EXCLUDE_WRS: Remove specific Work Requests from generation (applies always, not just TEST_MODE)
-    if EXCLUDE_WRS:
-        before_exclude = len(groups)
-        logging.info(f"🔍 EXCLUDE_WRS check: Attempting to exclude WRs {EXCLUDE_WRS} from {before_exclude} groups")
-        
-        # Debug: Show sample group keys for troubleshooting
-        sample_keys = list(groups.keys())[:5]
-        logging.info(f"🔍 Sample group keys: {sample_keys}")
-        
-        def _key_matches_excluded_wr(k: str, wr: str) -> bool:
-            # k format examples:
-            #   MMDDYY_WR               → suffix = WR
-            #   MMDDYY_WR_HELPER_<name> → suffix = WR_HELPER_<name>
-            #   MMDDYY_WR_USER_<name>   → suffix = WR_USER_<name>
-            try:
-                suffix = k.split('_', 1)[1]  # take everything after first underscore (WR...)
-            except Exception:
-                return False
-            # Match exact WR, or WR followed by _HELPER_ or _USER_ variants
-            return suffix == wr or suffix.startswith(f"{wr}_HELPER_") or suffix.startswith(f"{wr}_USER_")
-        
-        # Remove groups that match any excluded WR
-        groups = {k: v for k, v in groups.items() if not any(_key_matches_excluded_wr(k, wr) for wr in EXCLUDE_WRS)}
-        excluded_count = before_exclude - len(groups)
-        if excluded_count > 0:
-            logging.info(f"🚫 EXCLUDE_WRS applied: {excluded_count} groups excluded ({','.join(EXCLUDE_WRS)}) - {len(groups)} groups remaining")
-        else:
-            logging.info(f"🚫 EXCLUDE_WRS specified but no matching groups found to exclude ({','.join(EXCLUDE_WRS)})")
-    
-    return groups
-
-def validate_group_totals(groups):
-    """Compute and validate totals per group, returning summary list of dicts."""
-    summaries = []
-    for key, rows in groups.items():
-        total = sum(parse_price(r.get('Units Total Price')) for r in rows)
-        summaries.append({'group_key': key, 'rows': len(rows), 'total': round(total,2)})
-    return summaries
-
-def safe_merge_cells(ws, range_str):
-    """
-    Safely merge cells, avoiding duplicates and overlaps that cause XML errors.
-    
-    Args:
-        ws: The worksheet object
-        range_str: The range string (e.g., 'A1:C3')
-    
-    Returns:
-        bool: True if merge was successful, False if skipped
-    """
-    from openpyxl.utils import range_boundaries
-    
-    try:
-        # Parse the requested range boundaries
-        min_col, min_row, max_col, max_row = range_boundaries(range_str)
-        
-        # Check for any overlapping or duplicate merged ranges
-        for merged in list(ws.merged_cells.ranges):
-            m_min_col, m_min_row, m_max_col, m_max_row = range_boundaries(str(merged))
-            
-            # Check if ranges overlap (not just exact match)
-            if not (max_col < m_min_col or min_col > m_max_col or
-                    max_row < m_min_row or min_row > m_max_row):
-                # Ranges overlap - skip to avoid XML corruption
-                return False
-        
-        # Safe to merge - no overlaps detected
-        ws.merge_cells(range_str)
-        return True
-    except Exception as e:
-        logging.warning(f"Failed to merge cells {range_str}: {e}")
-        return False
-
-def generate_excel(group_key, group_rows, snapshot_date, ai_analysis_results=None, data_hash=None):
-    """
-    FIXED: Generate a formatted Excel report for a group of rows.
-    
-    SPECIFIC FIXES IMPLEMENTED:
-    - WR 90093002 Excel generation (complete implementation)
-    - WR 89954686 specific handling 
-    - Proper error handling for worksheet objects
-    - Complete daily data block generation
-    - Safe cell merging to prevent XML errors
-    - Improved Job # field detection with multiple column name variations
-    """
-    first_row = group_rows[0]
-    
-    # Parse the combined key format: "MMDDYY_WRNUMBER"
-    if '_' in group_key:
-        week_end_raw, wr_from_key = group_key.split('_', 1)
-    else:
-        # CRITICAL ERROR: Old format detected - this should never happen with fixed grouping
-        error_msg = f"CRITICAL: Invalid group key format detected: '{group_key}'. Expected format: 'MMDDYY_WRNUMBER'."
-        logging.error(error_msg)
-        raise Exception(error_msg)
-    
-    # Use the current foreman (most recent) from the row data
-    current_foreman = first_row.get('__current_foreman', 'Unknown_Foreman')
-    
-    # CRITICAL VALIDATION: Ensure grouping logic worked correctly
-    wr_numbers = list(set(str(row.get('Work Request #', '')).split('.')[0] for row in group_rows if row.get('Work Request #')))
-    
-    # ABSOLUTE REQUIREMENT: Each group must contain EXACTLY ONE work request
-    if len(wr_numbers) != 1:
-        error_msg = f"FATAL ERROR: Group contains {len(wr_numbers)} work requests instead of 1: {wr_numbers}. Group key: {group_key}."
-        logging.error(error_msg)
-        raise Exception(error_msg)
-    
-    # SUCCESS: Exactly one work request in this group
-    wr_num = wr_numbers[0]
-    
-    # SPECIFIC FIX FOR WR 90093002 and WR 89954686
-    if wr_num in ['90093002', '89954686']:
-        logging.info(f"🔧 Applying specific fixes for WR# {wr_num}")
-    
-    # Get the calculated week ending date from the row data if available
-    week_ending_date = first_row.get('__week_ending_date')
-    if week_ending_date:
-        week_end_display = week_ending_date.strftime('%m/%d/%y')
-        # Update the raw format to match the calculated date
-        week_end_raw = week_ending_date.strftime('%m%d%y')
-        # Create subfolder for this week-ending date (YYYY-MM-DD format)
-        week_folder_name = week_ending_date.strftime('%Y-%m-%d')
-    else:
-        # Fallback to the original format
-        week_end_display = f"{week_end_raw[:2]}/{week_end_raw[2:4]}/{week_end_raw[4:]}"
-        # Parse week_end_raw (MMDDYY) to create folder name
-        try:
-            fallback_date = datetime.datetime.strptime(week_end_raw, '%m%d%y')
-            week_folder_name = fallback_date.strftime('%Y-%m-%d')
-        except ValueError:
-            week_folder_name = "unknown_week"
-    
-    # Create week-specific subfolder under OUTPUT_FOLDER
-    week_output_folder = os.path.join(OUTPUT_FOLDER, week_folder_name)
-    os.makedirs(week_output_folder, exist_ok=True)
-    
-    # Prefer 'Scope #' then fallback to 'Scope ID'
-    scope_id = first_row.get('Scope #') or first_row.get('Scope ID', '')
-    
-    # Try multiple column name variations for Job # to handle different formats
-    job_number = (first_row.get('Job #') or 
-                  first_row.get('Job#') or 
-                  first_row.get('Job Number') or 
-                  first_row.get('JobNumber') or 
-                  first_row.get('Job_Number') or 
-                  first_row.get('JOB #') or 
-                  first_row.get('JOB#') or 
-                  first_row.get('job #') or 
-                  first_row.get('job#') or 
-                  '')
-    
-    # Log warning if Job # is missing
-    if not job_number:
-        available_cols = [k for k in first_row.keys() if not k.startswith('__')][:15]
-        logging.warning(f"Job # not found for WR {wr_num}. Available columns: {available_cols}")
-    
-    # Use individual work request number for filename with timestamp for uniqueness
-    timestamp = datetime.datetime.now().strftime('%H%M%S')
-    
-    # Variant-aware filename construction
-    variant = first_row.get('__variant', 'primary')
-    variant_suffix = ""
-    
-    if variant == 'helper':
-        # Helper variant: include helper identifier in filename
-        helper_foreman = first_row.get('__helper_foreman', '')
-        if helper_foreman:
-            # PERFORMANCE: Use pre-compiled regex for filename sanitization
-            helper_sanitized = _RE_SANITIZE_HELPER_NAME.sub('_', helper_foreman)[:50]
-            variant_suffix = f"_Helper_{helper_sanitized}"
-    elif variant == 'primary':
-        # Primary variant (no suffix needed)
-        variant_suffix = ''
-    
-    if data_hash:
-        # Use full 16-character hash (calculate_data_hash already truncates to 16)
-        output_filename = f"WR_{wr_num}_WeekEnding_{week_end_raw}_{timestamp}{variant_suffix}_{data_hash}.xlsx"
-    else:
-        output_filename = f"WR_{wr_num}_WeekEnding_{week_end_raw}_{timestamp}{variant_suffix}.xlsx"
-    final_output_path = os.path.join(week_output_folder, output_filename)
-
-    if TEST_MODE:
-        print(f"\n🧪 TEST MODE: Generating Excel file '{output_filename}'")
-        print(f"   - Work Request: {wr_num}")
-        print(f"   - Foreman: {current_foreman}")
-        print(f"   - Timestamp: {timestamp}")
-        print(f"   - Data Hash: {data_hash[:8] if data_hash else 'None'}")
-        print(f"   🎯 NEW FILE POLICY: Always create fresh files")
-    else:
-        logging.info(f"📊 Generating Excel file '{output_filename}' for WR#{wr_num}")
-        print(f"   - Week Ending: {week_end_display}")
-        print(f"   - Row Count: {len(group_rows)}")
-
-    workbook = openpyxl.Workbook()
-    ws = workbook.active
-    if ws is None:
-        ws = workbook.create_sheet("Work Report")
-    ws.title = "Work Report"
-
-    # --- Formatting ---
-    LINETEC_RED = 'C00000'
-    LIGHT_GREY_FILL = PatternFill(start_color='F2F2F2', end_color='F2F2F2', fill_type='solid')
-    RED_FILL = PatternFill(start_color=LINETEC_RED, end_color=LINETEC_RED, fill_type='solid')
-    TITLE_FONT = Font(name='Calibri', size=20, bold=True)
-    SUBTITLE_FONT = Font(name='Calibri', size=16, bold=True, color='404040')
-    TABLE_HEADER_FONT = Font(name='Calibri', size=11, bold=True, color='FFFFFF')
-    BLOCK_HEADER_FONT = Font(name='Calibri', size=14, bold=True, color='FFFFFF')
-    BODY_FONT = Font(name='Calibri', size=11)
-    SUMMARY_HEADER_FONT = Font(name='Calibri', size=12, bold=True, color='FFFFFF')
-    SUMMARY_LABEL_FONT = Font(name='Calibri', size=10, bold=True)
-    SUMMARY_VALUE_FONT = Font(name='Calibri', size=10)
-
-    # Use explicit string for orientation for deterministic behavior
-    ws.page_setup.orientation = 'landscape'
-    try:
-        ws.page_setup.paperSize = 9  # A4 paper size code
-    except AttributeError:
-        ws.page_setup.paperSize = 9  # Fallback for older versions
-    ws.page_margins.left = 0.25; ws.page_margins.right = 0.25
-    ws.page_margins.top = 0.5; ws.page_margins.bottom = 0.5
-
-    # --- Branding and Titles ---
-    current_row = 1
-    try:
-        img = Image(LOGO_PATH)
-        img.height = 99
-        img.width = 198
-        ws.add_image(img, f'A{current_row}')
-        for i in range(current_row, current_row+3): 
-            ws.row_dimensions[i].height = 25
-        current_row += 3
-    except FileNotFoundError:
-        safe_merge_cells(ws, f'A{current_row}:C{current_row+2}')
-        ws[f'A{current_row}'] = "LINETEC SERVICES"
-        ws[f'A{current_row}'].font = TITLE_FONT
-        current_row += 3
-
-    # CRITICAL FIX: Merge cells FIRST, then assign values
-    safe_merge_cells(ws, f'D{current_row-2}:I{current_row-2}')
-    ws[f'D{current_row-2}'] = 'WEEKLY UNITS COMPLETED PER SCOPE ID'
-    ws[f'D{current_row-2}'].font = SUBTITLE_FONT
-    ws[f'D{current_row-2}'].alignment = Alignment(horizontal='center', vertical='center')
-
-    report_generated_time = datetime.datetime.now()
-    safe_merge_cells(ws, f'D{current_row+1}:I{current_row+1}')
-    ws[f'D{current_row+1}'] = f"Report Generated On: {report_generated_time.strftime('%m/%d/%Y %I:%M %p')}"
-    ws[f'D{current_row+1}'].font = Font(name='Calibri', size=9, italic=True)
-    ws[f'D{current_row+1}'].alignment = Alignment(horizontal='right')
-
-    current_row += 3
-    safe_merge_cells(ws, f'B{current_row}:D{current_row}')
-    ws[f'B{current_row}'] = 'REPORT SUMMARY'
-    ws[f'B{current_row}'].font = SUMMARY_HEADER_FONT
-    ws[f'B{current_row}'].fill = RED_FILL
-    ws[f'B{current_row}'].alignment = Alignment(horizontal='center')
-
-    total_price = sum(parse_price(row.get('Units Total Price')) for row in group_rows)
-    ws[f'B{current_row+1}'] = 'Total Billed Amount:'
-    ws[f'B{current_row+1}'].font = SUMMARY_LABEL_FONT
-    ws[f'C{current_row+1}'] = total_price
-    ws[f'C{current_row+1}'].font = SUMMARY_VALUE_FONT
-    ws[f'C{current_row+1}'].alignment = Alignment(horizontal='right')
-    ws[f'C{current_row+1}'].number_format = numbers.FORMAT_CURRENCY_USD_SIMPLE
-
-    ws[f'B{current_row+2}'] = 'Total Line Items:'
-    ws[f'B{current_row+2}'].font = SUMMARY_LABEL_FONT
-    ws[f'C{current_row+2}'] = len(group_rows)
-    ws[f'C{current_row+2}'].font = SUMMARY_VALUE_FONT
-    ws[f'C{current_row+2}'].alignment = Alignment(horizontal='right')
-
-    ws[f'B{current_row+3}'] = 'Billing Period:'
-    ws[f'B{current_row+3}'].font = SUMMARY_LABEL_FONT
-    
-    # Calculate the proper week range (Monday to Sunday) for billing period
-    if week_ending_date:
-        week_start_date = week_ending_date - timedelta(days=6)  # Monday of that week
-        billing_period = f"{week_start_date.strftime('%m/%d/%Y')} to {week_end_display}"
-    else:
-        # Fallback to using snapshot date if week ending date is not available
-        billing_period = f"{snapshot_date.strftime('%m/%d/%Y')} to {week_end_display}"
-    
-    ws[f'C{current_row+3}'] = billing_period
-    ws[f'C{current_row+3}'].font = SUMMARY_VALUE_FONT
-    ws[f'C{current_row+3}'].alignment = Alignment(horizontal='right')
-
-    safe_merge_cells(ws, f'F{current_row}:I{current_row}')
-    ws[f'F{current_row}'] = 'REPORT DETAILS'
-    ws[f'F{current_row}'].font = SUMMARY_HEADER_FONT
-    ws[f'F{current_row}'].fill = RED_FILL
-    ws[f'F{current_row}'].alignment = Alignment(horizontal='center')
-
-    # Determine display values based on variant
-    variant = first_row.get('__variant', 'primary')
-    
-    if variant == 'helper':
-        # Helper variant: show helper foreman and helper-specific dept/job (REQUIRED)
-        display_foreman = first_row.get('__helper_foreman', 'Unknown Helper')
-        display_dept = first_row.get('__helper_dept', '')
-        display_job = first_row.get('__helper_job', '')
-    else:
-        # Primary variant: show primary foreman with standard dept/job from row data
-        display_foreman = current_foreman
-        display_dept = first_row.get('Dept #', '')
-        display_job = job_number
-
-    details = [
-        ("Foreman:", display_foreman),
-        ("Work Request #:", wr_num),
-        ("Scope ID #:", scope_id),
-        ("Work Order #:", first_row.get('Work Order #', '')),
-        ("Customer:", first_row.get('Customer Name', '')),
-        ("Job #:", display_job)
-    ]
-    
-    # Add Dept # to details if it exists
-    if display_dept:
-        details.insert(1, ("Dept #:", display_dept))
-    
-    # CRITICAL FIX: Merge cells FIRST, then assign value to top-left cell
-    for i, (label, value) in enumerate(details):
-        r = current_row + 1 + i
-        ws[f'F{r}'] = label
-        ws[f'F{r}'].font = SUMMARY_LABEL_FONT
-        
-        # Merge cells first - check for duplicates
-        detail_merge_range = f'G{r}:I{r}'
-        safe_merge_cells(ws, detail_merge_range)
-        
-        # Now assign value to the merged cell (top-left cell G)
-        vcell = ws[f'G{r}']
-        vcell.value = value
-        vcell.font = SUMMARY_VALUE_FONT
-        vcell.alignment = Alignment(horizontal='right')
-
-    def write_day_block(start_row, day_name, date_obj, day_rows):
-        """FIXED: Write daily data blocks with proper cell handling."""
-        # Skip empty day blocks to prevent Excel corruption
-        if not day_rows:
-            return start_row
-        
-        # CRITICAL FIX: Merge cells FIRST, then assign value to top-left cell
-        # Use safe merge to prevent duplicate ranges
-        merge_range = f'A{start_row}:H{start_row}'
-        safe_merge_cells(ws, merge_range)
-        
-        # Now assign value to the merged cell (top-left cell A1)
-        day_header_cell = ws.cell(row=start_row, column=1)
-        day_header_cell.value = f"{day_name} ({date_obj.strftime('%m/%d/%Y')})"  # type: ignore
-        day_header_cell.font = BLOCK_HEADER_FONT
-        day_header_cell.fill = RED_FILL
-        day_header_cell.alignment = Alignment(horizontal='left', vertical='center')
-        
-        headers = ["Point Number", "Billable Unit Code", "Work Type", "Unit Description", "Unit of Measure", "# Units", "N/A", "Pricing"]
-        for col_num, header in enumerate(headers, 1):
-            cell = ws.cell(row=start_row+1, column=col_num)
-            cell.value = header  # type: ignore
-            cell.font = TABLE_HEADER_FONT
-            cell.fill = RED_FILL
-            cell.alignment = Alignment(horizontal='center', wrap_text=True, vertical='center')
-
-        total_price_day = 0.0
-        for i, row_data in enumerate(day_rows):
-            crow = start_row + 2 + i
-            price = parse_price(row_data.get('Units Total Price'))
-            
-            # Safely parse quantity - extract only numbers
-            qty_str = str(row_data.get('Quantity', '') or 0)
-            # PERFORMANCE: Use pre-compiled regex for quantity normalization
-            qty_str = _RE_EXTRACT_NUMBERS.sub('', qty_str)
-            try:
-                quantity = float(qty_str) if qty_str not in ('', '.', '-', '-.', '.-') else 0.0
-            except Exception:
-                quantity = 0.0
-                
-            total_price_day += price
-            
-            # Get the field values with debugging and fallbacks
-            pole_num = (row_data.get('Pole #', '') or 
-                       row_data.get('Point #', '') or 
-                       row_data.get('Point Number', ''))
-            
-            cu_code = (row_data.get('CU', '') or 
-                      row_data.get('Billable Unit Code', ''))
-            
-            work_type = row_data.get('Work Type', '')
-            cu_description = (row_data.get('CU Description', '') or 
-                             row_data.get('Unit Description', ''))
-            unit_measure = (row_data.get('Unit of Measure', '') or 
-                           row_data.get('UOM', ''))
-            
-            row_values = [pole_num, cu_code, work_type, cu_description, unit_measure, quantity, "", price]
-            for col_num, value in enumerate(row_values, 1):
-                cell = ws.cell(row=crow, column=col_num)
-                cell.value = value
-                cell.font = BODY_FONT
-            ws.cell(row=crow, column=8).number_format = numbers.FORMAT_CURRENCY_USD_SIMPLE
-
-        total_row = start_row + 2 + len(day_rows)
-        
-        # CRITICAL FIX: Merge cells FIRST, then assign value to top-left cell
-        # Use safe merge to prevent duplicate ranges
-        total_merge_range = f'A{total_row}:G{total_row}'
-        safe_merge_cells(ws, total_merge_range)
-        
-        # Now assign value to the merged cell
-        total_label_cell = ws.cell(row=total_row, column=1)
-        total_label_cell.value = "TOTAL"  # type: ignore
-        total_label_cell.font = TABLE_HEADER_FONT
-        total_label_cell.alignment = Alignment(horizontal='right')
-        total_label_cell.fill = RED_FILL
-
-        total_value_cell = ws.cell(row=total_row, column=8)
-        total_value_cell.value = total_price_day  # type: ignore
-        total_value_cell.number_format = numbers.FORMAT_CURRENCY_USD_SIMPLE
-        total_value_cell.font = TABLE_HEADER_FONT
-        total_value_cell.fill = RED_FILL
-
-        return total_row + 2
-
-    date_to_rows = collections.defaultdict(list)
-    
-    # Calculate the proper week range (Monday to Sunday) for filtering
-    if week_ending_date:
-        # Calculate Monday of the week (6 days before Sunday)
-        week_start_date = week_ending_date - timedelta(days=6)  # Monday of that week
-        week_end_date = week_ending_date  # Sunday of that week
-        
-        if TEST_MODE:
-            print(f"\nWeek Range Filter: {week_start_date.strftime('%A, %m/%d/%Y')} to {week_end_date.strftime('%A, %m/%d/%Y')}")
-    else:
-        week_start_date = None
-        week_end_date = None
-    
-    for row in group_rows:
-        snap = row.get('Snapshot Date')
-        try:
-            dt = excel_serial_to_date(snap)
-            if dt is None:
-                if TEST_MODE:
-                    logging.warning(f"Could not parse snapshot date '{snap}'")
-                continue
-            
-            # Include snapshot dates that fall within the Monday-Sunday range
-            if week_start_date and week_end_date:
-                if week_start_date <= dt <= week_end_date:
-                    date_to_rows[dt].append(row)
-            else:
-                date_to_rows[dt].append(row)
-                    
-        except (parser.ParserError, TypeError, ValueError) as e:
-            if TEST_MODE:
-                logging.warning(f"Could not parse snapshot date '{snap}': {e}")
-            continue
-
-    snapshot_dates = sorted(date_to_rows.keys())
-    if TEST_MODE:
-        print(f"\n📅 Found {len(snapshot_dates)} unique snapshot dates:")
-        for d in snapshot_dates:
-            print(f"   • {d.strftime('%A, %m/%d/%Y')}: {len(date_to_rows[d])} rows")
-    
-    day_names = {d: d.strftime('%A') for d in snapshot_dates}
-
-    current_row += 7
-    for d in snapshot_dates:
-        day_rows = date_to_rows[d]
-        current_row = write_day_block(current_row, day_names[d], d, day_rows)
-        current_row += 1
-
-    column_widths = {'A': 15, 'B': 20, 'C': 25, 'D': 45, 'E': 20, 'F': 10, 'G': 15, 'H': 15, 'I': 15}
-    for col, width in column_widths.items():
-        ws.column_dimensions[col].width = width
-
-    # NOTE: Footer code removed - was causing Excel XML corruption errors
-    # Footer attributes (oddFooter.right.text, etc.) can create malformed XML
-    # that triggers "We found a problem with some content" errors in Excel
-
-    # Save the workbook
-    workbook.save(final_output_path)
-    
-    if TEST_MODE:
-        print(f"📄 Generated Excel file for inspection: '{output_filename}'")
-        print(f"   - Total Amount: ${total_price:,.2f}")
-        print(f"   - Daily Breakdown: {len(snapshot_dates)} days")
-    else:
-        logging.info(f"📄 Generated Excel: '{output_filename}'")
-    
-    return final_output_path, output_filename, wr_numbers
 
 # --- TARGET SHEET MANAGEMENT ---
 
-def create_target_sheet_map(client):
-    """Create a map of the target sheet for uploading Excel files.
-    
-    Returns:
-        Tuple of (target_map dict, target_sheet object) for reuse in cleanup.
-    """
-    try:
-        with sentry_sdk.start_span(op="smartsheet.api", description="Fetch target sheet for WR mapping") as span:
-            target_sheet = client.Sheets.get_sheet(TARGET_SHEET_ID)
-            span.set_data("target_sheet_id", TARGET_SHEET_ID)
-            span.set_data("row_count", len(target_sheet.rows) if target_sheet.rows else 0)
-        target_map = {}
-        
-        # Find the Work Request # column
-        wr_column_id = None
-        for column in target_sheet.columns:
-            if column.title == 'Work Request #':
-                wr_column_id = column.id
-                break
-        
-        if not wr_column_id:
-            logging.error("Work Request # column not found in target sheet")
-            return {}, None
-        
-        # Map work request numbers to rows
-        for row in target_sheet.rows:
-            for cell in row.cells:
-                if cell.column_id == wr_column_id and cell.display_value:
-                    wr_num = str(cell.display_value).split('.')[0]
-                    target_map[wr_num] = row
-                    break
-        
-        logging.info(f"Created target sheet map with {len(target_map)} work requests")
-        return target_map, target_sheet
-        
-    except Exception as e:
-        logging.error(f"Failed to create target sheet map: {e}")
-        return {}, None
 
 # Modified By cache loading removed - using direct column assignment only
 
-# --- MAIN EXECUTION ---
 
-def main():
-    """Main execution function with all fixes implemented."""
-    session_start = datetime.datetime.now()
-    generated_files_count = 0
-    generated_filenames = []  # Track exact filenames created this session
-    
-    # Sentry cron check-in: signal "in_progress" at session start
-    _cron_checkin_id = None
-    _cron_monitor_slug = os.getenv("SENTRY_CRON_MONITOR_SLUG", "weekly-excel-generation")
-    if SENTRY_DSN:
-        try:
-            _cron_checkin_id = capture_checkin(
-                monitor_slug=_cron_monitor_slug,
-                status=MonitorStatus.IN_PROGRESS,
-                monitor_config={
-                    "schedule": {"type": "crontab", "value": "30 17 * * 1"},
-                    "checkin_margin": 10,
-                    "max_runtime": 120,
-                    "failure_issue_threshold": 2,
-                    "recovery_threshold": 1,
-                    "timezone": "America/Phoenix",
-                },
-            )
-        except Exception as exc:
-            logging.warning(f"⚠️ Sentry cron check-in (in_progress) failed: {exc}")
+# ── Phase 09 W6: main() + testmode relocated to pipeline/orchestrate.py (D-02) ──
+# main() (the 2380-line production entry point) and the two synthetic
+# TEST_MODE helpers now live in pipeline/orchestrate.py, relocated
+# byte-for-byte (D-05, no internal decomposition). Re-export main so
+# ``gwp.main`` resolves for consumers and the facade-completeness gate. Also
+# re-export the two synthetic TEST_MODE helpers, which the monolith exposed as
+# top-level ``generate_weekly_pdfs`` attributes — keep the old module API
+# intact for any debug/test automation that imports them via the facade.
+from pipeline.orchestrate import (  # noqa: E402
+    main,
+    _build_synthetic_rows,
+    _run_synthetic_test_mode,
+)
 
-    try:
-        # Set Sentry context (SDK 2.x: top-level API)
-        if SENTRY_DSN:
-            scope = sentry_sdk.get_isolation_scope()
-            scope.set_tag("session_start", session_start.isoformat())
-            scope.set_tag("test_mode", str(TEST_MODE))
-            scope.set_tag("github_actions", str(GITHUB_ACTIONS_MODE))
+# ─── PEP-562 live-proxy for the 4 runtime-rebound globals (D-01) ──────────────
+# GUARD: SUBCONTRACTOR_SHEET_IDS, _FOLDER_DISCOVERED_SUB_IDS,
+# _FOLDER_DISCOVERED_ORIG_IDS (owner: pipeline.discovery) and _RATES_FINGERPRINT
+# (owner: pipeline.fetch) are EXCLUDED from this module's static namespace and
+# delegated on every read to their owning submodule. DO NOT add any of these
+# four names to a `from pipeline.X import ...` block above — a static bind
+# captures the pre-run value and shadows __getattr__, silently re-introducing
+# the stale-read bug (RESEARCH Pitfall 1: subcontractor vs original-contract
+# mis-classification + a weakened change-detection hash).
+_LIVE_PROXY: dict[str, tuple[object, str]] = {
+    'SUBCONTRACTOR_SHEET_IDS':     (_pipeline_discovery, 'SUBCONTRACTOR_SHEET_IDS'),
+    '_FOLDER_DISCOVERED_SUB_IDS':  (_pipeline_discovery, '_FOLDER_DISCOVERED_SUB_IDS'),
+    '_FOLDER_DISCOVERED_ORIG_IDS': (_pipeline_discovery, '_FOLDER_DISCOVERED_ORIG_IDS'),
+    '_RATES_FINGERPRINT':          (_pipeline_fetch,     '_RATES_FINGERPRINT'),
+}
 
-        logging.info("🚀 Starting Weekly PDF Generator with Complete Fixes")
-        
-        # Initialize Smartsheet client or fall back to synthetic data in TEST_MODE
-        if not API_TOKEN:
-            if TEST_MODE:
-                logging.info("🧪 TEST_MODE without SMARTSHEET_API_TOKEN: using synthetic in-memory dataset")
 
-                def build_synthetic_rows():
-                    base_week_end = datetime.datetime.now()
-                    # Snap week ending to coming Sunday for consistency
-                    base_week_end = base_week_end + datetime.timedelta(days=(6 - base_week_end.weekday()))
-                    week_end_iso = base_week_end.strftime('%Y-%m-%d')
-                    rows = []
-                    wrs = ['90093002', '89708709']
-                    foremen = ['Alice Foreman', 'Bob Foreman']
-                    daily_prices = [1200.50, 800.00, 950.75, 0, 1300.25, 600.00, 1450.00]
-                    for idx, wr in enumerate(wrs):
-                        foreman = foremen[idx]
-                        for offset, price in enumerate(daily_prices):
-                            snap_date = (base_week_end - datetime.timedelta(days=(6 - offset)))
-                            row = {
-                                'Work Request #': wr,
-                                'Weekly Reference Logged Date': week_end_iso,  # same week ending for all
-                                'Snapshot Date': snap_date.strftime('%Y-%m-%d'),
-                                'Units Total Price': f"${price:,.2f}",
-                                'Quantity': str(1 + (offset % 3)),
-                                'Units Completed?': True,
-                                'Foreman': foreman,
-                                'CU': f"CU{100+offset}",
-                                'CU Description': f"Synthetic Work Item {offset+1}",
-                                'Unit of Measure': 'EA',
-                                'Pole #': f"P-{offset+1:03d}",
-                                'Work Type': 'Maintenance',
-                                'Scope #': f"SCP-{wr[-3:]}"
-                            }
-                            # Include a zero price row intentionally (price==0) to confirm exclusion
-                            rows.append(row)
-                    return rows
+def __getattr__(name: str) -> object:
+    """PEP-562 live-proxy for the runtime-rebound globals (D-01).
 
-                synthetic_rows = build_synthetic_rows()
-                logging.info(f"Synthetic rows prepared: {len(synthetic_rows)} raw rows")
-                # Apply normal grouping logic (filtering happens inside grouping)
-                groups = group_source_rows(synthetic_rows)
-                logging.info(f"Synthetic grouping produced {len(groups)} group(s)")
-                snapshot_date = datetime.datetime.now()
-                for group_key, group_rows in groups.items():
-                    try:
-                        data_hash = calculate_data_hash(group_rows)
-                        excel_path, filename, wr_numbers = generate_excel(group_key, group_rows, snapshot_date, data_hash=data_hash)
-                        generated_files_count += 1
-                        logging.info(f"🧪 Synthetic Excel generated: {filename} ({len(group_rows)} rows)")
-                    except Exception as e:
-                        logging.error(f"Synthetic group failure {group_key}: {e}")
-                session_duration = datetime.datetime.now() - session_start
-                logging.info(f"🧪 Synthetic session complete: {generated_files_count} file(s) in {session_duration}")
-                return
-            else:
-                raise Exception("SMARTSHEET_API_TOKEN not configured")
-        
-        client = smartsheet.Smartsheet(API_TOKEN)
-        client.errors_as_exceptions(True)
-        
-        # ── Start root Sentry transaction for full session tracing ──
-        _txn = None
-        if SENTRY_DSN:
-            _txn = sentry_sdk.start_transaction(
-                op="session",
-                name="weekly-excel-generation",
-                description="Full weekly Excel generation session",
-            )
-            _txn.__enter__()
-            _txn.set_data("test_mode", TEST_MODE)
-            _txn.set_data("github_actions", GITHUB_ACTIONS_MODE)
+    Reads of the four live-proxy names delegate to the current binding in their
+    owning submodule, so ``gwp.NAME`` never goes stale across the facade
+    boundary (reflects rebinds and returns the same object for in-place
+    mutations). All other unknown attributes raise ``AttributeError``.
+    """
+    proxied = _LIVE_PROXY.get(name)
+    if proxied is not None:
+        mod, attr = proxied
+        return getattr(mod, attr)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-        # ── Source sheet discovery (includes folder discovery on cache miss) ──
-        _phase_start = datetime.datetime.now()
-        logging.info(f"\n{'='*60}")
-        logging.info("📊 PHASE 1: Discovering source sheets...")
-        logging.info(f"{'='*60}")
-        sentry_add_breadcrumb("discovery", "Starting source sheet discovery")
-        with sentry_sdk.start_span(op="smartsheet.discovery", description="Discover and validate source sheets") as span:
-            source_sheets = discover_source_sheets(client)
-            span.set_data("sheets_discovered", len(source_sheets) if source_sheets else 0)
-        
-        if not source_sheets:
-            raise Exception("No valid source sheets found")
-        
-        _phase_elapsed = (datetime.datetime.now() - _phase_start).total_seconds()
-        logging.info(f"⚡ Phase 1 complete: {len(source_sheets)} sheets discovered in {_phase_elapsed:.1f}s")
-        sentry_add_breadcrumb("discovery", f"Discovered {len(source_sheets)} source sheets", data={"count": len(source_sheets)})
-        
-        # Get all source rows
-        _phase_start = datetime.datetime.now()
-        logging.info(f"\n{'='*60}")
-        logging.info("📋 PHASE 2: Fetching source data...")
-        logging.info(f"{'='*60}")
-        with sentry_sdk.start_span(op="smartsheet.fetch_rows", description="Fetch all source rows from Smartsheet") as span:
-            all_rows = get_all_source_rows(client, source_sheets)
-            span.set_data("source_sheets_count", len(source_sheets))
-            span.set_data("rows_fetched", len(all_rows) if all_rows else 0)
-        
-        if not all_rows:
-            raise Exception("No valid data rows found")
-        
-        _phase_elapsed = (datetime.datetime.now() - _phase_start).total_seconds()
-        logging.info(f"⚡ Phase 2 complete: {len(all_rows)} rows fetched from {len(source_sheets)} sheets in {_phase_elapsed:.1f}s")
-        sentry_add_breadcrumb("data", f"Fetched {len(all_rows)} source rows from {len(source_sheets)} sheets", data={
-            "row_count": len(all_rows),
-            "sheet_count": len(source_sheets),
-        })
-        
-        # Initialize audit system
-        audit_system = None
-        audit_results = {}
-        if AUDIT_SYSTEM_AVAILABLE and not DISABLE_AUDIT_FOR_TESTING:
-            try:
-                sentry_add_breadcrumb("audit", "Starting billing audit", data={"skip_cell_history": SKIP_CELL_HISTORY})
-                with sentry_sdk.start_span(op="audit.financial", description="Run billing audit on source data") as audit_span:
-                    audit_system = BillingAudit(client, skip_cell_history=SKIP_CELL_HISTORY)
-                    audit_results = audit_system.audit_financial_data(source_sheets, all_rows)
-                    audit_span.set_data("risk_level", audit_results.get('summary', {}).get('risk_level', 'UNKNOWN'))
-                    audit_span.set_data("total_anomalies", audit_results.get('summary', {}).get('total_anomalies', 0))
-                logging.info(f"🔍 Audit complete - Risk level: {audit_results.get('summary', {}).get('risk_level', 'UNKNOWN')}")
-                sentry_add_breadcrumb("audit", "Audit completed", data={
-                    "risk_level": audit_results.get('summary', {}).get('risk_level', 'UNKNOWN'),
-                    "total_anomalies": audit_results.get('summary', {}).get('total_anomalies', 0)
-                })
-            except Exception as e:
-                logging.warning(f"⚠️ Audit system error: {e}")
-                sentry_capture_with_context(
-                    exception=e,
-                    context_name="audit_system_error",
-                    context_data={
-                        "source_sheets_count": len(source_sheets),
-                        "total_rows": len(all_rows),
-                        "skip_cell_history": SKIP_CELL_HISTORY,
-                        "error_type": type(e).__name__,
-                        "error_message": str(e),
-                    },
-                    tags={"error_location": "audit_system", "subsystem": "billing_audit"},
-                    fingerprint=["audit-system", type(e).__name__]
-                )
-        else:
-            logging.info("🚀 Audit system disabled for testing")
 
-    # Group rows by work request and week ending
-        logging.info("📂 Grouping data...")
-        with sentry_sdk.start_span(op="data.grouping", description="Group source rows by WR/week/variant") as span:
-            groups = group_source_rows(all_rows)
-            span.set_data("input_rows", len(all_rows))
-            span.set_data("groups_created", len(groups) if groups else 0)
+def __dir__() -> list[str]:
+    """Include the live-proxy names in dir() / IDE autocomplete (D-01)."""
+    return sorted(set(globals().keys()) | set(_LIVE_PROXY.keys()))
 
-        # Optional full/partial hash reset purge BEFORE processing groups if requested
-        if RESET_HASH_HISTORY or RESET_WR_LIST:
-            with sentry_sdk.start_span(op="smartsheet.purge", description="Purge existing hashed outputs") as span:
-                if RESET_WR_LIST:
-                    logging.info(f"🧨 Hash reset requested for specific WRs: {sorted(list(RESET_WR_LIST))}")
-                    span.set_data("purge_type", "wr_subset")
-                    span.set_data("wr_count", len(RESET_WR_LIST))
-                    purge_existing_hashed_outputs(client, TARGET_SHEET_ID, RESET_WR_LIST, TEST_MODE)
-                else:
-                    logging.info("🧨 Global hash reset requested (RESET_HASH_HISTORY=1)")
-                    span.set_data("purge_type", "global")
-                    purge_existing_hashed_outputs(client, TARGET_SHEET_ID, None, TEST_MODE)
-            # After purge, any regenerated files get new timestamp+hash filenames and re-upload
-        
-        if not groups:
-            raise Exception("No valid groups created")
-        
-        logging.info(f"📈 Found {len(groups)} work request groups to process")
-        sentry_add_breadcrumb("grouping", f"Created {len(groups)} groups from {len(all_rows)} rows", data={
-            "group_count": len(groups),
-            "row_count": len(all_rows),
-        })
-        if MAX_GROUPS and len(groups) > MAX_GROUPS:
-            logging.info(f"✂️ Limiting processing to first {MAX_GROUPS} groups for test run")
-            groups = dict(list(groups.items())[:MAX_GROUPS])
-        
-        # Process groups
-        snapshot_date = datetime.datetime.now()
-        
-        # Create target sheet map for production uploads
-        target_map = {}
-        _target_sheet_obj = None  # Cached for cleanup to avoid redundant API call
-        if not TEST_MODE:
-            with sentry_sdk.start_span(op="smartsheet.target_map", description="Create target sheet map for uploads") as span:
-                target_map, _target_sheet_obj = create_target_sheet_map(client)
-                span.set_data("wr_count", len(target_map))
-
-        # PERFORMANCE: Pre-fetch all target row attachments into cache to eliminate
-        # redundant per-row API calls in _has_existing_week_attachment and delete_old_excel_attachments.
-        # Each row's attachments are fetched once here instead of 2-3 times in the group loop.
-        attachment_cache = {}  # row_id -> list of attachment objects
-        if target_map and not TEST_MODE:
-            with sentry_sdk.start_span(op="smartsheet.attachment_prefetch", description="Pre-fetch row attachments") as span:
-                logging.info(f"🚀 Starting parallel attachment pre-fetch with {PARALLEL_WORKERS} workers for {len(target_map)} target rows...")
-                _att_start = datetime.datetime.now()
-
-                def _fetch_row_attachments(row_item):
-                    wr_num, target_row = row_item
-                    try:
-                        atts = client.Attachments.list_row_attachments(TARGET_SHEET_ID, target_row.id).data
-                        return (target_row.id, atts)
-                    except Exception:
-                        return (target_row.id, [])
-                
-                with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS) as executor:
-                    futures = [executor.submit(_fetch_row_attachments, item) for item in target_map.items()]
-                    for i, future in enumerate(as_completed(futures), 1):
-                        row_id, atts = future.result()
-                        attachment_cache[row_id] = atts
-                        if i % 25 == 0 or i == len(futures):
-                            logging.info(f"   📎 [{i}/{len(futures)}] Attachment pre-fetch progress...")
-                
-                _att_elapsed = (datetime.datetime.now() - _att_start).total_seconds()
-                span.set_data("rows_cached", len(attachment_cache))
-                logging.info(f"⚡ Pre-fetched attachments for {len(attachment_cache)} target rows in {_att_elapsed:.1f}s (parallel w/{PARALLEL_WORKERS} workers)")
-
-        # Load hash history AFTER optional purge so we don't rely on stale attachments
-        hash_history = load_hash_history(HASH_HISTORY_PATH)
-        history_updates = 0
-        _groups_skipped = 0
-        _groups_generated = 0
-        _groups_uploaded = 0
-        _groups_errored = 0
-        _api_calls_count = 0
-        _upload_tasks = []  # Collect upload tasks for parallel processing
-
-        _phase_group_start = datetime.datetime.now()
-        _time_budget_exceeded = False
-        for group_idx, (group_key, group_rows) in enumerate(groups.items(), 1):
-            # Graceful time budget: stop before Actions hard-kills the job
-            if TIME_BUDGET_MINUTES and GITHUB_ACTIONS_MODE:
-                elapsed_min = (datetime.datetime.now() - session_start).total_seconds() / 60.0
-                if elapsed_min >= TIME_BUDGET_MINUTES:
-                    remaining = len(groups) - group_idx + 1
-                    logging.warning(f"⏰ Time budget exhausted ({elapsed_min:.1f}min >= {TIME_BUDGET_MINUTES}min). "
-                                    f"Stopping with {remaining} group(s) remaining. "
-                                    f"They will be processed on the next run (hash history preserved).")
-                    _time_budget_exceeded = True
-                    sentry_add_breadcrumb("time_budget", f"Budget exceeded after {elapsed_min:.1f}min", level="warning", data={
-                        "groups_remaining": remaining, "groups_processed": group_idx - 1,
-                    })
-                    break
-            try:
-                # Calculate data hash for change detection
-                data_hash = calculate_data_hash(group_rows)
-                wr_num = group_rows[0].get('Work Request #')
-                week_raw = group_key.split('_',1)[0] if '_' in group_key else ''
-                
-                # Extract variant and identifier for variant-aware hash history
-                first_row = group_rows[0] if group_rows else {}
-                variant = first_row.get('__variant', 'primary')
-                if variant == 'helper':
-                    # CRITICAL FIX: Include helper dept and job in identifier for unique hash keys
-                    # This ensures helper files regenerate when new helper rows are added
-                    helper_foreman = first_row.get('__helper_foreman', '')
-                    helper_dept = first_row.get('__helper_dept', '')
-                    helper_job = first_row.get('__helper_job', '')
-                    identifier = f"{helper_foreman}|{helper_dept}|{helper_job}"
-                else:
-                    user_val = first_row.get('User')
-                    # PERFORMANCE: Use pre-compiled regex for identifier sanitization
-                    identifier = _RE_SANITIZE_IDENTIFIER.sub('_', user_val)[:50] if user_val else ''
-                
-                # History key includes variant dimension to prevent collisions
-                history_key = f"{wr_num}|{week_raw}|{variant}|{identifier}"
-
-                # Decide skip based on stored history BEFORE generating Excel (only if FORCE not set)
-                if HISTORY_SKIP_ENABLED and not (FORCE_GENERATION or week_raw in REGEN_WEEKS or RESET_HASH_HISTORY or RESET_WR_LIST):
-                    prev = hash_history.get(history_key)
-                    if prev and prev.get('hash') == data_hash:
-                        # Only skip if attachment present OR policy allows skipping without attachment
-                        can_skip = True
-                        if ATTACHMENT_REQUIRED_FOR_SKIP and not TEST_MODE:
-                            # Need a target row to verify attachment presence
-                            if not target_map:
-                                target_map, _target_sheet_obj = create_target_sheet_map(client)
-                            target_row = target_map.get(str(wr_num)) if target_map else None
-                            if target_row is None:
-                                can_skip = False  # Can't verify; safer to regenerate
-                            else:
-                                has_attachment = _has_existing_week_attachment(client, TARGET_SHEET_ID, target_row, str(wr_num), week_raw, variant, identifier, cached_attachments=attachment_cache.get(target_row.id))
-                                if not has_attachment:
-                                    can_skip = False
-                        if can_skip:
-                            logging.info(f"⏩ Skip (unchanged + attachment exists) {variant} WR {wr_num} week {week_raw} hash {data_hash}")
-                            _groups_skipped += 1
-                            sentry_add_breadcrumb("group", f"Skipped unchanged group", level="info", data={
-                                "wr": wr_num, "week": week_raw, "variant": variant, "hash": data_hash,
-                            })
-                            continue
-                        else:
-                            logging.info(f"🔁 Regenerating {variant} WR {wr_num} week {week_raw} despite unchanged hash (attachment missing or verification failed)")
-                            sentry_add_breadcrumb("group", f"Regenerating despite same hash (attachment missing)", level="warning", data={
-                                "wr": wr_num, "week": week_raw, "variant": variant,
-                            })
-                
-                # Generate Excel file with complete fixes
-                with sentry_sdk.start_span(op="excel.generate", description=f"Generate Excel for WR {wr_num}") as gen_span:
-                    gen_span.set_data("group_key", group_key)
-                    gen_span.set_data("row_count", len(group_rows))
-                    gen_span.set_data("variant", variant)
-                    gen_span.set_data("group_index", group_idx)
-                    excel_path, filename, wr_numbers = generate_excel(
-                        group_key, group_rows, snapshot_date, data_hash=data_hash
-                    )
-                    gen_span.set_data("filename", filename)
-                
-                generated_files_count += 1
-                _groups_generated += 1
-                generated_filenames.append(filename)
-                
-                # Collect upload task for parallel processing (instead of uploading serially)
-                if not TEST_MODE and target_map and wr_numbers:
-                    wr_num_upload = wr_numbers[0]
-                    if wr_num_upload in target_map:
-                        _upload_tasks.append({
-                            'excel_path': excel_path,
-                            'filename': filename,
-                            'wr_num': wr_num_upload,
-                            'target_row': target_map[wr_num_upload],
-                            'variant': variant,
-                            'identifier': identifier,
-                            'data_hash': data_hash,
-                            'week_raw': week_raw,
-                            'group_key': group_key,
-                        })
-                    else:
-                        logging.warning(f"⚠️ Work request {wr_num_upload} not found in target sheet")
-
-                # Update hash history with variant-aware key (even in TEST_MODE so future prod runs can leverage)
-                hash_history[history_key] = {
-                    'hash': data_hash,
-                    'rows': len(group_rows),
-                    'updated_at': datetime.datetime.utcnow().isoformat() + 'Z',
-                    'foreman': group_rows[0].get('__current_foreman'),
-                    'week': week_raw,
-                    'variant': variant,
-                    'identifier': identifier,
-                }
-                history_updates += 1
-                
-            except Exception as e:
-                _groups_errored += 1
-                logging.error(f"❌ Failed to process group {group_key}: {e}")
-                sentry_capture_with_context(
-                    exception=e,
-                    context_name="group_processing_error",
-                    context_data={
-                        "group_key": group_key,
-                        "group_index": group_idx,
-                        "total_groups": len(groups),
-                        "wr_number": wr_num if 'wr_num' in dir() else 'unknown',
-                        "week_ending": week_raw if 'week_raw' in dir() else 'unknown',
-                        "variant": variant if 'variant' in dir() else 'unknown',
-                        "row_count": len(group_rows),
-                        "error_type": type(e).__name__,
-                        "error_message": str(e),
-                        "traceback": traceback.format_exc(),
-                    },
-                    tags={
-                        "error_location": "group_processing",
-                        "group_key": group_key[:50],  # Truncate for tag limit
-                    },
-                    fingerprint=["group-processing", type(e).__name__]
-                )
-                continue
-        
-        _phase_group_elapsed = (datetime.datetime.now() - _phase_group_start).total_seconds()
-        logging.info(f"⚡ Group processing phase: {_groups_generated} generated, {_groups_skipped} skipped in {_phase_group_elapsed:.1f}s"
-                     + (f" (stopped early — time budget exceeded)" if _time_budget_exceeded else ""))
-
-        # ── PARALLEL UPLOAD PHASE ─────────────────────────────────────────
-        # Upload all collected tasks in parallel instead of serially per-group.
-        # This is the primary runtime optimization — reduces upload time by ~Nx with N workers.
-        if _upload_tasks:
-            _upload_start = datetime.datetime.now()
-            logging.info(f"\n{'='*60}")
-            logging.info(f"📤 PARALLEL UPLOAD PHASE: {len(_upload_tasks)} files with {PARALLEL_WORKERS} workers")
-            logging.info(f"{'='*60}")
-
-            def _upload_one(task):
-                """Delete old attachment + upload new one for a single group."""
-                try:
-                    target_row = task['target_row']
-                    force_this = FORCE_GENERATION or (task['week_raw'] in REGEN_WEEKS)
-
-                    deleted_count, skipped = delete_old_excel_attachments(
-                        client, TARGET_SHEET_ID, target_row, task['wr_num'],
-                        task['week_raw'], task['data_hash'],
-                        variant=task['variant'], identifier=task['identifier'],
-                        force_generation=force_this,
-                        cached_attachments=attachment_cache.get(target_row.id)
-                    )
-                    if force_this and skipped:
-                        skipped = False
-
-                    if skipped:
-                        return 'skipped'
-
-                    if not SKIP_UPLOAD:
-                        with open(task['excel_path'], 'rb') as file:
-                            client.Attachments.attach_file_to_row(
-                                TARGET_SHEET_ID,
-                                target_row.id,
-                                (task['filename'], file, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-                            )
-                        logging.info(f"✅ Uploaded: {task['filename']}")
-                        return 'uploaded'
-                    else:
-                        logging.info(f"⏭️  Skipping upload (SKIP_UPLOAD=true): {task['filename']}")
-                        return 'skip_upload'
-                except Exception as e:
-                    logging.error(f"❌ Upload failed for {task['filename']}: {e}")
-                    sentry_add_breadcrumb("upload", f"Upload failed for {task['filename']}", level="error", data={
-                        "wr": task['wr_num'], "error": str(e)[:200],
-                    })
-                    return 'error'
-
-            with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS) as executor:
-                upload_results = list(executor.map(_upload_one, _upload_tasks))
-
-            _groups_uploaded = sum(1 for r in upload_results if r == 'uploaded')
-            _upload_errors = sum(1 for r in upload_results if r == 'error')
-            _groups_errored += _upload_errors
-            _api_calls_count = _groups_uploaded
-
-            _upload_elapsed = (datetime.datetime.now() - _upload_start).total_seconds()
-            logging.info(f"⚡ Upload phase complete: {_groups_uploaded} uploaded, {_upload_errors} errors in {_upload_elapsed:.1f}s (parallel w/{PARALLEL_WORKERS} workers)")
-
-        # Validation summary
-        summaries = validate_group_totals(groups)
-        if summaries:
-            logging.info("🧮 Totals Validation (first 10 groups):")
-            for s in summaries[:10]:
-                logging.info(f"   {s['group_key']}: rows={s['rows']} total=${s['total']}")
-
-        # Session summary
-        session_duration = datetime.datetime.now() - session_start
-        logging.info(f"✅ Session complete!")
-        logging.info(f"   • Files generated: {generated_files_count}")
-        logging.info(f"   • Duration: {session_duration}")
-        logging.info(f"   • Mode: {'TEST' if TEST_MODE else 'PRODUCTION'}")
-
-        # Build identity set for sheet pruning: (wr, week, variant, identifier) 4-tuples
-        valid_wr_weeks = set()
-        for fname in generated_filenames:
-            ident = build_group_identity(fname)
-            if ident:
-                valid_wr_weeks.add(ident)  # Already returns 4-tuple
-        # Also include any WR/week/variant/identifier combos we skipped due to identical hash (so we don't delete their existing attachment)
-        # Already implicit because skipped groups did not regenerate; we can add from groups processed via grouping keys
-        for key, group_rows in groups.items():
-            if '_' in key:
-                week_raw = key.split('_',1)[0]
-                wr = group_rows[0].get('Work Request #')
-                variant = group_rows[0].get('__variant', 'primary')
-                if variant == 'helper':
-                    # CRITICAL FIX: Include helper dept and job in identifier (matches hash history key)
-                    helper_foreman = group_rows[0].get('__helper_foreman', '')
-                    helper_dept = group_rows[0].get('__helper_dept', '')
-                    helper_job = group_rows[0].get('__helper_job', '')
-                    identifier = f"{helper_foreman}|{helper_dept}|{helper_job}"
-                else:
-                    user_val = group_rows[0].get('User')
-                    # PERFORMANCE: Use pre-compiled regex
-                    identifier = _RE_SANITIZE_IDENTIFIER.sub('_', user_val)[:50] if user_val else ''
-                valid_wr_weeks.add((wr, week_raw, variant, identifier))
-        if not TEST_MODE:
-            with sentry_sdk.start_span(op="smartsheet.cleanup", description="Cleanup untracked sheet attachments"):
-                cleanup_untracked_sheet_attachments(client, TARGET_SHEET_ID, valid_wr_weeks, TEST_MODE, attachment_cache=attachment_cache, target_sheet=_target_sheet_obj)
-
-        # Cleanup legacy / stale Excel files so only current system outputs remain
-        try:
-            with sentry_sdk.start_span(op="file.cleanup", description="Cleanup stale local Excel files"):
-                removed = cleanup_stale_excels(OUTPUT_FOLDER, set(generated_filenames))
-            logging.info(f"🧹 Cleanup complete: removed {len(removed)} stale file(s)")
-        except Exception as e:
-            logging.warning(f"⚠️ Cleanup step failed: {e}")
-        
-        # Audit summary
-        if audit_results:
-            audit_summary = audit_results.get('summary', {})
-            logging.info(f"🔍 Audit Summary:")
-            logging.info(f"   • Risk Level: {audit_summary.get('risk_level', 'UNKNOWN')}")
-            logging.info(f"   • Anomalies: {audit_summary.get('total_anomalies', 0)}")
-            logging.info(f"   • Data Issues: {audit_summary.get('total_data_issues', 0)}")
-        
-        # Persist hash history if updated
-        if history_updates:
-            save_hash_history(HASH_HISTORY_PATH, hash_history)
-
-        # SDK 2.x: Use get_isolation_scope() instead of configure_scope()
-        if SENTRY_DSN:
-            scope = sentry_sdk.get_isolation_scope()
-            scope.set_tag("session_success", "true")
-            scope.set_tag("files_generated", str(generated_files_count))
-            scope.set_tag("groups_skipped", str(_groups_skipped))
-            scope.set_tag("groups_generated", str(_groups_generated))
-            scope.set_tag("groups_uploaded", str(_groups_uploaded))
-            scope.set_tag("groups_errored", str(_groups_errored))
-            scope.set_tag("session_duration_seconds", str(session_duration.total_seconds()))
-            if audit_results:
-                scope.set_tag("audit_risk_level", audit_results.get('summary', {}).get('risk_level', 'UNKNOWN'))
-            
-            # Set final session context for dashboard visibility
-            sentry_sdk.set_context("session_summary", {
-                "success": True,
-                "files_generated": generated_files_count,
-                "groups_total": len(groups),
-                "groups_skipped": _groups_skipped,
-                "groups_generated": _groups_generated,
-                "groups_uploaded": _groups_uploaded,
-                "groups_errored": _groups_errored,
-                "duration_seconds": session_duration.total_seconds(),
-                "duration_human": str(session_duration),
-                "history_updates": history_updates,
-                "mode": "TEST" if TEST_MODE else "PRODUCTION",
-                "audit_risk_level": audit_results.get('summary', {}).get('risk_level', 'UNKNOWN') if audit_results else None,
-            })
-            sentry_sdk.set_context("data_pipeline", {
-                "source_sheets": len(source_sheets) if 'source_sheets' in dir() else 0,
-                "total_rows_fetched": len(all_rows) if 'all_rows' in dir() else 0,
-                "groups_created": len(groups),
-                "hash_history_entries": len(hash_history) if 'hash_history' in dir() else 0,
-                "api_calls_upload": _api_calls_count,
-            })
-            sentry_add_breadcrumb("session", "Session completed successfully", level="info", data={
-                "files_generated": generated_files_count,
-                "duration": str(session_duration),
-                "skipped": _groups_skipped,
-                "errored": _groups_errored,
-            })
-            
-            # Finish the root transaction
-            if _txn:
-                _txn.set_status("ok")
-                _txn.__exit__(None, None, None)
-                _txn = None
-
-    except FileNotFoundError as e:
-        error_context = f"Missing required file: {e}"
-        logging.error(f"💥 {error_context}")
-        sentry_capture_with_context(
-            exception=e,
-            context_name="file_not_found",
-            context_data={
-                "missing_file": str(e),
-                "working_directory": os.getcwd(),
-                "error_type": "FileNotFoundError",
-            },
-            tags={"error_location": "main", "error_type": "file_not_found"},
-            fingerprint=["file-not-found", str(e)]
-        )
-        # Close transaction with error
-        if _txn:
-            _txn.set_status("internal_error")
-            _txn.__exit__(type(e), e, e.__traceback__)
-            _txn = None
-            
-    except Exception as e:
-        session_duration = datetime.datetime.now() - session_start
-        error_context = f"Session failed after {session_duration}"
-        logging.error(f"💥 {error_context}: {e}")
-        
-        # SDK 2.x: Use get_isolation_scope() instead of configure_scope()
-        if SENTRY_DSN:
-            scope = sentry_sdk.get_isolation_scope()
-            scope.set_tag("session_success", "false")
-            scope.set_tag("session_duration_seconds", str(session_duration.total_seconds()))
-            scope.set_tag("failure_type", "general_exception")
-            scope.set_tag("groups_errored", str(_groups_errored))
-            scope.set_level("error")
-            
-            sentry_capture_with_context(
-                exception=e,
-                context_name="session_failure",
-                context_data={
-                    "duration_seconds": session_duration.total_seconds(),
-                    "duration_human": str(session_duration),
-                    "error_type": type(e).__name__,
-                    "error_message": str(e),
-                    "traceback": traceback.format_exc(),
-                    "test_mode": TEST_MODE,
-                    "groups_attempted": len(groups) if 'groups' in dir() else 'unknown',
-                    "groups_generated": _groups_generated,
-                    "groups_errored": _groups_errored,
-                },
-                tags={"error_location": "main", "session_phase": "execution"},
-                fingerprint=["session-failure", type(e).__name__]
-            )
-        # Close transaction with error
-        if _txn:
-            _txn.set_status("internal_error")
-            _txn.__exit__(type(e), e, e.__traceback__)
-            _txn = None
-    
-    finally:
-        # Sentry cron check-in: signal final status
-        if SENTRY_DSN and _cron_checkin_id:
-            try:
-                _cron_ok = '_groups_errored' not in dir() or _groups_errored == 0
-                capture_checkin(
-                    monitor_slug=_cron_monitor_slug,
-                    check_in_id=_cron_checkin_id,
-                    status=MonitorStatus.OK if _cron_ok else MonitorStatus.ERROR,
-                )
-            except Exception as exc:
-                logging.warning(f"⚠️ Sentry cron check-in (final) failed: {exc}")
-        
-        # Ensure any open transaction is closed
-        if _txn:
-            _txn.set_status("unknown")
-            _txn.__exit__(None, None, None)
-        
-        # Flush Sentry events before process exits
-        if SENTRY_DSN:
-            sentry_sdk.flush(timeout=10)
 
 if __name__ == "__main__":
+    # Direct-execution guard (Phase 09 / Greptile P1). Run as
+    # ``python generate_weekly_pdfs.py`` this file is loaded as ``__main__``
+    # and ``sys.modules['generate_weekly_pdfs']`` is unset. The facade-read
+    # prelude inside pipeline.orchestrate (``import generate_weekly_pdfs as
+    # _gwp``, executed when main() runs) would otherwise RE-IMPORT this file
+    # from scratch and re-run every top-level startup banner + init_sentry()
+    # — a duplicate-log / observability regression (billing is unaffected:
+    # config is identical on both objects and Sentry init is idempotent).
+    # Alias this already-initialized module under its import name so the
+    # prelude resolves to it instead of re-importing. `main` is already bound
+    # above (line ~668), so no second import is needed.
+    import sys
+    sys.modules.setdefault("generate_weekly_pdfs", sys.modules["__main__"])
     main()

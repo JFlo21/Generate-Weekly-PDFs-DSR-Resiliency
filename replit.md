@@ -17,7 +17,7 @@ This is a Python-based automated billing system that generates weekly Excel repo
     - Helper rows with both "Helping Foreman Completed Unit?" and "Units Completed?" checkboxes checked now ONLY appear in helper Excel files
     - Previously these rows were appearing in both main and helper Excel files, causing double-counting
     - Main Excel files now correctly exclude these helper rows when RES_GROUPING_MODE is 'both' or 'helper'
-    - Created test_helper_exclusion.py to verify the logic works correctly
+    - Created test_helper_exclusion.py to verify the logic works correctly (historical; that file was later folded into `tests/` and no longer exists under that name)
   - Fixed Excel generation errors:
     - Resolved cell merging errors and XML issues by implementing safe_merge_cells function
     - Fixed Job # field not being populated - now checks multiple column name variations (Job #, Job#, Job Number, etc.)
@@ -31,7 +31,7 @@ This is a Python-based automated billing system that generates weekly Excel repo
 ## Project Architecture
 
 ### Main Scripts
-- `generate_weekly_pdfs_complete_fixed.py` - Primary production script for generating weekly PDFs
+- `generate_weekly_pdfs.py` - Primary production script (facade over `pipeline/`); the older `generate_weekly_pdfs_complete_fixed.py` is retained only under `archive/`
 - `generate_weekly_pdfs.py` - Main weekly PDF generator (alternative version)
 - `audit_billing_changes.py` - Monitors Smartsheet for unauthorized billing changes
 - `cleanup_excels.py` - Cleans up old Excel files
@@ -39,8 +39,8 @@ This is a Python-based automated billing system that generates weekly Excel repo
 - `diagnose_pricing_issues.py` - Identifies pricing-related exclusions
 
 ### Key Features
-- **WR 90093002 Excel generation fix** - Critical fix applied
-- **WR 89954686 specific handling** - Custom handling for specific work request
+- **WR 13792260 Excel generation fix** - Critical fix applied
+- **WR 16975895 specific handling** - Custom handling for specific work request
 - **Concurrent processing** - Uses ThreadPoolExecutor for performance
 - **Sentry integration** - Error monitoring and reporting
 - **Audit system** - Financial data validation and change detection
@@ -79,6 +79,6 @@ This project includes complete Azure DevOps pipeline configuration:
 - None configured yet
 
 ## Notes
-- This is a CLI-based tool with no web interface
+- The billing engine is a CLI tool; `portal-v2/` (React) and `website/` (Docusaurus) are separate web surfaces
 - Designed for automated execution in CI/CD pipelines or manual runs
 - Requires Smartsheet API credentials to function

@@ -1,0 +1,14 @@
+{
+  "name": "gsd-scripts",
+  "private": true,
+  "type": "module",
+  "description": "Standalone repo utility scripts (security probe, etc.)",
+  "dependencies": {
+    "@supabase/supabase-js": "^2.112.3"
+  },
+  "devDependencies": {
+    "@types/node": "^25.9.1",
+    "tsx": "^4.23.12",
+    "typescript": "^6.0.3"
+  }
+}

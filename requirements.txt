@@ -1,20 +1,33 @@
-# Enhanced Monitoring and Error Handling (2.35.0+ required for enable_logs)
-sentry-sdk>=2.35.0
+# Enhanced Monitoring and Error Handling (2.54.0+ required for sentry_sdk.logger structured logs)
+# Upper bound <3 is load-bearing: sentry-sdk 3.0 removed start_transaction and
+# ThreadingIntegration(propagate_hub=...), which killed every run in 0.85s
+# (2026-11-29). Lift only in a reviewed 3.x migration PR. See living-ledger.
+sentry-sdk>=2.54.0,<3
 
 # Core Dependencies
-smartsheet-python-sdk==3.0.3
+# Exact pin (not a range): extends the 260608-gwm "upper-bound transport-critical
+# deps" Living Ledger rule to its strongest form (D-01) -- an unreviewed SDK
+# release can never auto-enter production. 4.0.1->4.3.0 changelog reviewed
+# 2026-07-21, additive-only. See memory-bank/living-ledger.md for full rationale.
+smartsheet-python-sdk==4.3.0
 openpyxl==3.1.5
-Pillow==12.1.1
+Pillow==12.3.0
 python-dateutil==2.9.0.post0
-python-dotenv==1.0.1
+python-dotenv==1.2.2
 
 # Data Processing and Validation
 pandas==2.2.2
-pandera==0.20.3
+pandera==0.32.1
 
 # Performance Monitoring
 psutil==6.0.0
 
 # Testing and Coverage
-pytest==8.3.3
+pytest==9.0.3
 pytest-cov==6.0.0
+
+# Notion Dashboard Integration (used by scripts/notion_sync.py)
+notion-client==2.2.1
+
+# Billing audit attribution snapshot (Supabase, shadow mode)
+supabase==2.31.0

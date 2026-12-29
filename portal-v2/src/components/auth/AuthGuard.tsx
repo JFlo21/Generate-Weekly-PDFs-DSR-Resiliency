@@ -8,16 +8,32 @@ interface AuthGuardProps {
 }
 
 export function AuthGuard({ children }: AuthGuardProps) {
-  const { user, loading } = useAuth();
+  const { user, profile, loading } = useAuth();
   const navigate = useNavigate();
 
-  useEffect(() => {
-    if (!loading && !user) {
-      navigate('/login', { replace: true });
-    }
-  }, [user, loading, navigate]);
+  // Authorization is not resolved until we know the session AND, for a
+  // logged-in user, their profile (role). useAuth resolves the session
+  // (loading=false) and the profile in two separate async steps, so there is a
+  // window where `user` is set but `profile` is still null. Treat that as still
+  // resolving — otherwise a pending user transiently renders the dashboard
+  // shell before the /pending redirect fires (SEC-04 HIGH-03). A logged-in user
+  // always has a profiles row (handle_new_user trigger), so `user && !profile`
+  // means "fetch in flight", not "no profile".
+  const resolving = loading || (Boolean(user) && !profile);
 
-  if (loading) {
+  useEffect(() => {
+    if (resolving) return;
+    if (!user) {
+      navigate('/login', { replace: true });
+      return;
+    }
+    // Pending users must not reach the dashboard (D-07, D-15).
+    if (profile?.role === 'pending') {
+      navigate('/pending', { replace: true });
+    }
+  }, [user, profile, resolving, navigate]);
+
+  if (resolving) {
     return (
       <div className="min-h-screen bg-slate-50 p-8 space-y-4">
         <Skeleton className="h-16 w-full" />
@@ -32,7 +48,7 @@ export function AuthGuard({ children }: AuthGuardProps) {
     );
   }
 
-  if (!user) return null;
-
+  // Block render while redirecting pending users (avoids flash of dashboard).
+  if (!user || profile?.role === 'pending') return null;
   return <>{children}</>;
 }

@@ -1,0 +1,12 @@
+{
+  "workflow": {
+    "_auto_chain_active": false,
+    "nyquist_validation": true,
+    "ai_integration_phase": true
+  },
+  "review": {
+    "default_reviewers": [
+      "claude"
+    ]
+  }
+}

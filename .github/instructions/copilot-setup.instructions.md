@@ -14,7 +14,7 @@ This repository is a **production billing automation system** that generates wee
 - **Error Handling**: Sentry integration with filtered 404s, comprehensive logging, graceful degradation
 
 ## Key Components
-- **generate_weekly_pdfs.py** (1762 lines): Production entry point with complete fixes for WR 90093002, 89954686. Implements discovery caching, extended change detection, synthetic test mode.
+- **generate_weekly_pdfs.py** (1762 lines): Production entry point with complete fixes for WR 13792260, 16975895. Implements discovery caching, extended change detection, synthetic test mode.
 - **audit_billing_changes.py** (479 lines): Advanced audit engine with price anomaly detection, trend analysis, selective cell history enrichment. Risk levels: LOW/MEDIUM/HIGH with delta tracking.
 - **cleanup_excels.py**: Standalone cleanup utility for removing stale WR_*.xlsx files while preserving latest per (WR, WeekEnding) identity.
 - **scripts/generate_artifact_manifest.py**: Comprehensive artifact manifest generator with SHA256 validation, organized metadata, and audit trail support for GitHub Actions artifact preservation.
@@ -28,7 +28,7 @@ This repository is a **production billing automation system** that generates wee
 - `SMARTSHEET_API_TOKEN`, `SENTRY_DSN`, `AUDIT_SHEET_ID`, `TARGET_SHEET_ID` (default: 5723337641643908)
 
 **Performance Tuning:**
-- `USE_DISCOVERY_CACHE` (default: true), `DISCOVERY_CACHE_TTL_MIN` (60), `EXTENDED_CHANGE_DETECTION` (true)
+- `EXTENDED_CHANGE_DETECTION` (true). `USE_DISCOVERY_CACHE` and `DISCOVERY_CACHE_TTL_MIN` are retired no-ops.
 - `MAX_GROUPS`, `WR_FILTER` (comma list), `QUIET_LOGGING`, `SKIP_CELL_HISTORY`
 
 **Debug Controls:**
@@ -105,7 +105,7 @@ WR_FILTER = [w.strip() for w in os.getenv('WR_FILTER','').split(',') if w.strip(
 **Sheet Discovery Pattern:**
 - Hardcoded `base_sheet_ids` list (12 sheets)
 - Column synonym mapping: 'Weekly Reference Logged Date' required, others flexible
-- Caching with TTL (60min default) in `generated_docs/discovery_cache.json`
+- No local discovery cache; cross-run sheet identity lives in `pipeline_memory.sheet_registry`
 - Strict validation: skip sheets missing required date column
 
 **File Naming Convention:**
@@ -216,14 +216,13 @@ MAX_GROUPS=50 REGEN_WEEKS=081725,082425 RESET_WR_LIST=WR123,WR456
 **Configuration & Deployment:**
 - `.github/workflows/weekly-excel-generation.yml` - Production workflow with 10-input consolidation
 - `.env.example`, `.env.template`, `.env.audit.example` - Environment variable references
-- `requirements.txt` - Dependencies (sentry-sdk>=2.35.0, smartsheet-python-sdk==3.0.3, etc.)
+- `requirements.txt` - Dependencies (sentry-sdk>=2.54.0, smartsheet-python-sdk==4.3.0 exact-pinned, etc.)
 
 **Runtime Artifacts:**
 - `generated_docs/` - Output directory (safe to clear)
   - `WR_*.xlsx` - Generated Excel files
-  - `discovery_cache.json` - Sheet discovery cache (60min TTL)
   - `audit_state.json` - Audit system state
-  - `hash_history.json` - Change detection history
+  - Change-detection state is not stored here: it lives in Supabase (`billing_audit.group_content_hash`, with `pipeline_memory.group_state` as the fallback)
 
 **Key Constants:**
 - Base sheet IDs: 12 hardcoded Smartsheet IDs

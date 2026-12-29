@@ -1,32 +1,16 @@
-import { useState, useEffect } from 'react';
-import { api } from '../lib/api';
+/**
+ * useArtifacts — stub (TABLE-02 / D-02)
+ *
+ * The mock fallback and Express-coupled api.getArtifacts() call have been
+ * removed. The real artifact data path is useArtifactsInfinite (Plan 02).
+ * This file stays in the tree until Phase 07 performs the final Express
+ * cleanup (D-02 minimal-blast-radius rule). Any lingering import will still
+ * type-check until then.
+ */
 import type { Artifact } from '../lib/types';
 
-export function useArtifacts(runId: number | null) {
-  const [artifacts, setArtifacts] = useState<Artifact[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (runId === null) {
-      setArtifacts([]);
-      return;
-    }
-    setLoading(true);
-    setError(null);
-
-    api
-      .getArtifacts(runId)
-      .then((data) => {
-        setArtifacts(data);
-      })
-      .catch((err) => {
-        setError(
-          err instanceof Error ? err.message : 'Failed to fetch artifacts'
-        );
-      })
-      .finally(() => setLoading(false));
-  }, [runId]);
-
-  return { artifacts, loading, error };
+export function useArtifacts(
+  _runId: number | null
+): { artifacts: Artifact[]; loading: boolean; error: undefined } {
+  return { artifacts: [], loading: false, error: undefined };
 }

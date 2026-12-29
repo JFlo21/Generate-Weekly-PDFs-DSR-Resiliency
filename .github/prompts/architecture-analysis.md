@@ -45,7 +45,6 @@ DEBUG ENVIRONMENT VARIABLES:
 - FOREMAN_DIAGNOSTICS=true - Shows per-WR foreman value distributions & exclusion reasons  
 - LOG_UNKNOWN_COLUMNS=true - Summarizes unmapped columns once per sheet with sample values
 - QUIET_LOGGING=true - Reduces output to warnings only
-- USE_DISCOVERY_CACHE=false - Forces fresh sheet discovery (bypass 60min cache)
 - **TEST_MODE=true** - Enables comprehensive synthetic data generation for development/testing
 - **SKIP_FILE_OPERATIONS=true** - Prevents actual file creation during testing
 - **DRY_RUN_UPLOADS=true** - Simulates upload operations without API calls
@@ -54,7 +53,7 @@ COMMON ISSUE PATTERNS:
 1. **Sheet Discovery Failures**: Check if 'Weekly Reference Logged Date' column exists and mapped correctly
 2. **No Valid Rows**: Verify Units Completed? checkbox is true AND Units Total Price > 0 AND Weekly Reference Logged Date exists
 3. **Column Mapping Issues**: Check synonyms system - 'Total Price'/'Redlined Total Price' map to 'Units Total Price'
-4. **Cache Issues**: Clear generated_docs/discovery_cache.json or set USE_DISCOVERY_CACHE=false
+4. **Cache Issues**: There is no local discovery cache to clear; sheet identity comes from `pipeline_memory.sheet_registry`
 5. **API Limits**: Check for rate limiting, use SKIP_CELL_HISTORY=true for performance
 6. **File Conflicts**: Run cleanup_excels.py to remove stale WR_*.xlsx files
 
