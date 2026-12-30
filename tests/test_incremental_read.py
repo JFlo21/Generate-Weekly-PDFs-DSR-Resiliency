@@ -4458,7 +4458,9 @@ class SkipGateLiveConfirmationWiringTests(unittest.TestCase):
         for i in sites:
             window = src[i:i + 800]
             self.assertIn("_live_row_attachments(", window)
-            self.assertNotIn("=attachment_cache", window)
+            # Not as a keyword, a positional argument or ``.get``. The name
+            # inside ``_live_attachment_listings`` does not match.
+            self.assertNotRegex(window, r"\battachment_cache\b")
 
     def test_delete_path_still_reads_group_state_stub_identity(self):
         src = self._src("pipeline/orchestrate.py")
