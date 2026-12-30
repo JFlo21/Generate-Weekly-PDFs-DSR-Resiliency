@@ -10353,3 +10353,5 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   here); edits made to a sheet after discovery's version check are not visible; a forced run must
   be repeated for held groups whose data did not change.
 - Tests: `tests/test_failed_sheet_hold.py` (real `main()` over several runs, in-memory services).
+
+PR: #468

@@ -1,12 +1,12 @@
 ---
 slug: failed-source-sheet-hold
-title: "A failed source sheet holds only its billing files (PR #PRNUM)"
+title: "A failed source sheet holds only its billing files (PR #468)"
 authors: [operators]
 tags: [python, project]
 date: 2026-12-29T21:30:00-06:00
 ---
 
-**Component:** Python billing pipeline (`pipeline/fetch.py`, `pipeline/discovery.py`, `pipeline/failed_sheet_hold.py`, `pipeline/orchestrate.py`, `pipeline/cleanup.py`). **PR:** #PRNUM.
+**Component:** Python billing pipeline (`pipeline/fetch.py`, `pipeline/discovery.py`, `pipeline/failed_sheet_hold.py`, `pipeline/orchestrate.py`, `pipeline/cleanup.py`). **PR:** #468.
 
 <!-- truncate -->
 
@@ -33,4 +33,4 @@ A sheet that failed during the row fetch used to be dropped with an error in the
 
 See [A source sheet failed: held billing files](/docs/runbook/operations#a-source-sheet-failed-held-billing-files).
 
-PR: #PRNUM
+PR: #468
