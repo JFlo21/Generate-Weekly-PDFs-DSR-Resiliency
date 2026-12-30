@@ -403,6 +403,19 @@ def test_real_sdk_malformed_permanent_4xx_is_not_retried(status):
     slept.assert_not_called()
 
 
+@pytest.mark.parametrize("status", [400, 401, 403, 404])
+def test_real_sdk_html_permanent_4xx_is_not_retried(status):
+    # Graphify review (PR #128): only a 2xx with a non-JSON body comes
+    # back as an OperationErrorResult; the SDK raises for these.
+    client, requested = _client_with_replies(
+        [(status, "text/html", b"<html>denied</html>")])
+    with mock.patch("pipeline.retry.time.sleep") as slept:
+        with pytest.raises(ss_exc.ApiError):
+            smartsheet_call_with_retry(client.Sheets.get_sheet, 1)
+    assert len(requested) == 1
+    slept.assert_not_called()
+
+
 def test_real_sdk_200_labelled_json_with_bad_body_is_retried():
     client, requested = _client_with_replies(
         [(200, "application/json", b"<html></html>"), _target_sheet_reply()])

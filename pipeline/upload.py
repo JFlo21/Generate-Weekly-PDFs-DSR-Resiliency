@@ -584,15 +584,17 @@ def find_committed_upload(
 
     Lists the row's attachments once (with the shared retry) and returns
     an object shaped like the SDK's attach result (``.data`` is the
-    attachment) for an attachment named *filename* that is not in
-    *known_ids* and was created no earlier than *started_at* minus
-    ``UPLOAD_CONFIRM_SKEW_SECONDS``. Returns None when there is none, so
+    attachment) for the newest attachment named *filename* that is not in
+    *known_ids* and was created at or after *started_at* (to the second,
+    like Smartsheet's timestamps). Returns None when there is none, so
     the upload did not commit and is safe to retry.
 
     Raises:
-        UploadUnconfirmedError: the listing failed, or a same-name
-            attachment has no creation time to compare, so the upload can
-            be neither confirmed nor safely retried.
+        UploadUnconfirmedError: the listing failed, or the only same-name
+            attachment has no creation time or was created less than
+            ``UPLOAD_CONFIRM_SKEW_SECONDS`` before *started_at*. That is
+            either an older copy or this upload seen through two clocks
+            that disagree, so it can be neither confirmed nor retried.
     """
     try:
         listing = smartsheet_call_with_retry(
@@ -609,9 +611,11 @@ def find_committed_upload(
             f"reply was unreadable: {_redact_exception_message(exc)}"
         ) from None
     known = {str(i) for i in known_ids if i is not None}
-    cutoff = started_at - datetime.timedelta(
+    started = started_at.replace(microsecond=0)
+    cutoff = started - datetime.timedelta(
         seconds=UPLOAD_CONFIRM_SKEW_SECONDS)
-    undated = False
+    committed: list[tuple[datetime.datetime, Any]] = []
+    unsure = False
     for attachment in attachments:
         if getattr(attachment, "name", None) != filename:
             continue
@@ -619,13 +623,17 @@ def find_committed_upload(
             continue
         created = getattr(attachment, "created_at", None)
         if not isinstance(created, datetime.datetime) or created.tzinfo is None:
-            undated = True
-            continue
-        if created >= cutoff:
-            return SimpleNamespace(data=attachment)
-    if undated:
+            unsure = True
+        elif created >= started:
+            committed.append((created, attachment))
+        elif created >= cutoff:
+            unsure = True
+    if committed:
+        newest = max(committed, key=lambda pair: pair[0])[1]
+        return SimpleNamespace(data=newest)
+    if unsure:
         raise UploadUnconfirmedError(
-            f"row {row_id} has an attachment with the uploaded name but no "
-            f"creation time, so the upload cannot be confirmed"
+            f"row {row_id} has an attachment with the uploaded name that "
+            f"may be an older copy, so the upload cannot be confirmed"
         )
     return None
