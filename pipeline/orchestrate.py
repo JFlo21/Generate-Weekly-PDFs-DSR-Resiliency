@@ -36,6 +36,7 @@ from typing import Any
 
 from dateutil import parser
 import smartsheet
+from smartsheet.exceptions import RateLimitExceededError
 import sentry_sdk
 from sentry_sdk.crons import capture_checkin
 from sentry_sdk.crons.consts import MonitorStatus
@@ -6633,7 +6634,10 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             # one bulk listing per sheet instead of one
             # `list_row_attachments` call per row (~2,100 calls and 4-6
             # minutes on every run). A sheet whose bulk listing fails is
-            # not seeded and falls back to the per-row lookup (T-11-41).
+            # not seeded and falls back to the per-row lookup (T-11-41),
+            # unless it is still rate limited after its waits: then that
+            # sheet's cleanup is skipped this run, because every per-row
+            # call could wait as well. The next full run redoes it.
             #
             # One cache per sheet: the keys are row IDs alone, so a shared
             # cache could hand one sheet's attachments to the other
@@ -6647,14 +6651,27 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                     (SUBCONTRACTOR_PPP_SHEET_ID, _target_sheet_ppp_obj,
                      _ppp_cleanup_cache),
                 ):
-                    _preseed_live_attachment_listings(
-                        client, _cleanup_sheet_id,
-                        {
-                            _cleanup_row.id for _cleanup_row in
-                            (getattr(_cleanup_sheet, 'rows', None) or [])
-                        },
-                        _cleanup_cache,
-                    )
+                    _cleanup_row_ids = {
+                        _cleanup_row.id for _cleanup_row in
+                        (getattr(_cleanup_sheet, 'rows', None) or [])
+                    }
+                    try:
+                        _preseed_live_attachment_listings(
+                            client, _cleanup_sheet_id, _cleanup_row_ids,
+                            _cleanup_cache, raise_on_rate_limit=True,
+                        )
+                    except RateLimitExceededError:
+                        # An empty entry per row gives the cleanup below
+                        # nothing to look up and nothing to delete.
+                        _cleanup_cache.update(
+                            dict.fromkeys(_cleanup_row_ids, ()))
+                        logging.warning(
+                            "🚦 Attachment cleanup skipped for sheet "
+                            f"{_cleanup_sheet_id}: its attachment listing "
+                            "was still rate limited (429) after waiting. "
+                            "Nothing is deleted there this run; the next "
+                            "full run checks it again."
+                        )
             # Phase 1.1 Bug B2 (D-09): TARGET_SHEET_ID cleanup is UNCHANGED —
             # accepts every variant currently routed to it (primary, helper,
             # vac_crew, aep_billable, reduced_sub, aep_billable_helper,

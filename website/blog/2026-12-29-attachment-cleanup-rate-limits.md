@@ -13,6 +13,7 @@ date: 2026-12-29T22:00:00-06:00
 ## What changed
 
 - **Cleanup lists attachments in bulk.** The end-of-run cleanup and the `RESET_*` purge read each sheet's attachments in one bulk listing instead of one call per row. If a sheet's listing fails, that sheet falls back to one call per row.
+- **A rate-limited sheet is left for the next run.** If a sheet's listing still gets a 429 after its waits, the end-of-run cleanup deletes nothing on that sheet and moves on, instead of making up to one more call per row against the same limit. The `RESET_*` purge still falls back to one call per row.
 - **Each sheet uses its own attachment data.** The target sheet and the subcontractor PPP sheet no longer share it, in the check that skips unchanged files, in the replacement of old files on upload, or in the cleanup. One sheet's files can never decide what happens on the other.
 - **A rate limit (429) has one retry policy.** The request waits about 60 seconds and tries again, at most twice, then fails. Before, two retry layers could send up to 16 requests for one call while the limit was already exceeded.
 - **Every 429 is logged and counted.**
@@ -25,6 +26,7 @@ The end-of-run cleanup made about 2,100 calls and took 3.7 to 5.8 minutes on eve
 ## How it affects you
 
 - **Run log:** look for `🚦`. Each wait logs `Smartsheet rate limit (429): waiting …`, and a request that gives up logs `still limited after …`. The run then logs `Smartsheet rate limits (429) during uploads: N`, and `Smartsheet rate limits (429) this run: N` after the attachment cleanup, with the total for the whole run.
+- **`Attachment cleanup skipped for sheet …`** means older copies may stay on that sheet until the next run cleans it. No action is needed unless it repeats on every run.
 - **A few 429s are normal** and cost about a minute each. A call that fails after two waits follows the existing error handling for that step.
 - **New scripts:** a Smartsheet client that uses `smartsheet_call_with_retry` must be built with `max_retry_time=RateLimitAwareBackoff()` from `pipeline.retry`. Without it, the SDK's default 30-second limit applies, and it gives up on a 429 after about 15 to 20 seconds of waiting.
 - **Unchanged:** there is no cap on upload speed, no new setting, and cleanup still removes the same kinds of files. `BULK_ATTACHMENT_LISTING_MAX_TOTAL` now also applies to cleanup: a sheet above it uses one call per row.

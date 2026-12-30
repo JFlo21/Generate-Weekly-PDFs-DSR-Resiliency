@@ -18,6 +18,8 @@ from types import SimpleNamespace as NS
 from typing import Any
 from unittest import mock
 
+from smartsheet.exceptions import RateLimitExceededError
+
 _TESTS = Path(__file__).resolve().parent
 for _p in (str(_TESTS.parent), str(_TESTS)):
     if _p not in sys.path:
@@ -181,7 +183,12 @@ class PerSheetCleanupCacheTests(reserve_tests._MainDriver):
     TARGET, PPP = 700001, 700002
     PPP_NAME = "WR_90101_WeekEnding_122726_ReducedSub_User_Test_Person.xlsx"
 
-    def _run(self, failing: frozenset[int] = frozenset()) -> NS:
+    def _run(
+        self, failing: frozenset[int] = frozenset(),
+        limited: dict[int, str] | None = None,
+    ) -> NS:
+        """``limited`` maps a sheet to its rate-limited call: "probe" or
+        "listing"."""
         from pipeline import orchestrate as orch
 
         atts = {
@@ -203,6 +210,9 @@ class PerSheetCleanupCacheTests(reserve_tests._MainDriver):
             log.bulk.append(sheet_id)
             if sheet_id in failing:
                 raise ValueError("bulk listing down")
+            call = "listing" if include_all else "probe"
+            if (limited or {}).get(sheet_id) == call:
+                raise RateLimitExceededError(None, "4003: rate limited")
             return NS(total_count=len(atts[sheet_id]), data=atts[sheet_id])
 
         def per_row(sheet_id: int, row_id: int) -> NS:
@@ -215,7 +225,7 @@ class PerSheetCleanupCacheTests(reserve_tests._MainDriver):
         client.Attachments.list_row_attachments.side_effect = per_row
         client.Attachments.delete_attachment.side_effect = (
             lambda sheet_id, att_id: log.deleted.append((sheet_id, att_id)))
-        self._drive(rate=0.0, base=0.0, extra=(
+        seen = self._drive(rate=0.0, base=0.0, extra=(
             (orch, "TARGET_SHEET_ID", self.TARGET),
             (gwp, "SUBCONTRACTOR_PPP_SHEET_ID", self.PPP),
             (orch, "SUBCONTRACTOR_RATE_VARIANTS_ENABLED", True),
@@ -226,6 +236,7 @@ class PerSheetCleanupCacheTests(reserve_tests._MainDriver):
             (orch, "create_target_sheet_map_for",
              {"return_value": ({}, sheets[self.PPP])}),
         ))
+        log.logs = seen["logs"]
         return log
 
     def _own_older_files(self) -> list[tuple[int, int]]:
@@ -247,6 +258,49 @@ class PerSheetCleanupCacheTests(reserve_tests._MainDriver):
         log = self._run(failing=frozenset({self.TARGET}))
         self.assertEqual(log.deleted, self._own_older_files())
         self.assertEqual(log.row, [(self.TARGET, 1), (self.TARGET, 2)])
+
+    def test_rate_limited_sheet_is_skipped_and_the_other_cleaned(
+        self,
+    ) -> None:
+        for sheet_id, other_file in (
+            (self.TARGET, (self.PPP, 11)), (self.PPP, (self.TARGET, 1)),
+        ):
+            for call in ("probe", "listing"):
+                with self.subTest(sheet=sheet_id, call=call):
+                    log = self._run(limited={sheet_id: call})
+                    self.assertEqual(log.row, [])
+                    self.assertEqual(log.deleted, [other_file])
+                    skipped = [
+                        m for m in log.logs
+                        if "Attachment cleanup skipped for sheet" in m]
+                    self.assertEqual(len(skipped), 1)
+                    self.assertIn(str(sheet_id), skipped[0])
+                    # The run carries on to its last cleanup step.
+                    self.assertTrue(any(
+                        "Cleanup complete" in m for m in log.logs))
+
+    def test_next_run_cleans_a_skipped_sheet(self) -> None:
+        self._run(limited={self.TARGET: "listing"})
+        self.assertEqual(self._run().deleted, self._own_older_files())
+
+    def test_one_failing_and_one_rate_limited_sheet(self) -> None:
+        log = self._run(
+            failing=frozenset({self.PPP}), limited={self.TARGET: "listing"})
+        self.assertEqual(log.row, [(self.PPP, 1), (self.PPP, 3)])
+        self.assertEqual(log.deleted, [(self.PPP, 11)])
+
+
+class RateLimitedPreseedDefaultTests(unittest.TestCase):
+    def test_other_callers_still_get_an_unseeded_memo(self) -> None:
+        """The skip check and the reset purge do not opt in, so a 429
+        leaves their memo empty instead of raising."""
+        client = mock.MagicMock()
+        client.Attachments.list_all_attachments.side_effect = (
+            RateLimitExceededError(None, "4003: rate limited"))
+        memo: dict = {}
+        self.assertEqual(cleanup._preseed_live_attachment_listings(
+            client, SHEET, {1}, memo), (0, 0))
+        self.assertEqual(memo, {})
 
 
 class PerSheetGroupLoopCacheTests(reserve_tests._MainDriver):

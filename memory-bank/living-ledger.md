@@ -10374,7 +10374,14 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   on every run: 3.7-5.8 minutes across eight runs. The reset purge did the same for 956 rows.
 - Change: both use `_preseed_live_attachment_listings` (one count probe and one bulk listing per
   sheet). The cleanup listing is read after the uploads. If it fails, or the sheet is over
-  `BULK_ATTACHMENT_LISTING_MAX_TOTAL`, every row falls back to the per-row call.
+  `BULK_ATTACHMENT_LISTING_MAX_TOTAL`, every row falls back to the per-row call (except after a 429, see below).
+- Follow-up, same PR - if a sheet's cleanup listing is still rate limited after its waits, that sheet's
+  end-of-run cleanup is skipped with a `🚦` WARNING: the per-row fallback could send up to 2,122 calls
+  that may each wait about 2 minutes. Nothing records the skip. A full run rebuilds `valid_wr_weeks`
+  from every group, so the next one cleans the sheet. The reset purge and the skip check keep the
+  per-row fallback.
+- RULE - if incremental runs are ever enabled, a skipped cleanup waits for the next FULL run: an
+  incremental run only prunes duplicates of the groups it processed.
 - Follow-up, same PR - the TARGET and PPP cleanups shared one cache keyed by row ID alone. A row ID on
   both sheets would have let one sheet's cleanup act on the other's files, and hidden a failed listing.
   Smartsheet does not document how far a row ID is unique, and no overlap was seen in production logs.

@@ -14,6 +14,7 @@ import os
 from typing import Any
 
 import sentry_sdk
+from smartsheet.exceptions import RateLimitExceededError
 
 from pipeline.retry import smartsheet_call_with_retry
 
@@ -118,7 +119,7 @@ def _is_row_attachment(att: Any) -> bool:
 
 def _preseed_live_attachment_listings(
     client: Any, sheet_id: Any, row_ids: 'set[Any] | frozenset[Any]',
-    memo: dict,
+    memo: dict, *, raise_on_rate_limit: bool = False,
 ) -> tuple[int, int]:
     """Pre-seed the ``_live_row_attachments`` ``memo`` for every id in
     ``row_ids`` from two bulk sheet-level attachment listings, instead of
@@ -128,7 +129,11 @@ def _preseed_live_attachment_listings(
     confirmation added a serial call to the loop; the existence semantics
     stay correct here, only the call pattern changes).
 
-    NEVER raises. NEVER seeds a partial or unverified result for a sheet:
+    NEVER raises, unless ``raise_on_rate_limit`` is set: then a 429 that
+    outlasted its waits is re-raised, so the caller can skip the sheet
+    instead of making one call per row against the same limit.
+
+    NEVER seeds a partial or unverified result for a sheet:
     on any probe failure, listing failure, or a probed total above
     ``_BULK_ATTACHMENT_LISTING_MAX_TOTAL``, nothing is seeded and every row
     on that sheet falls through to today's shipped lazy per-row
@@ -158,6 +163,9 @@ def _preseed_live_attachment_listings(
                     f"total_count is {type(_total).__name__}, not int"
                 )
         except Exception as e:
+            if raise_on_rate_limit and isinstance(e, RateLimitExceededError):
+                _span.set_data("preseed_outcome", "rate_limited")
+                raise
             logging.warning(
                 f"⚠️ Attachment total_count probe failed for sheet "
                 f"{sheet_id} (Phase 11.1, non-fatal, seeding nothing): {e}"
@@ -193,6 +201,9 @@ def _preseed_live_attachment_listings(
                 label=f"bulk attachment listing sheet {sheet_id}",
             )
         except Exception as e:
+            if raise_on_rate_limit and isinstance(e, RateLimitExceededError):
+                _span.set_data("preseed_outcome", "rate_limited")
+                raise
             logging.warning(
                 f"⚠️ Bulk attachment listing failed for sheet {sheet_id} "
                 f"(Phase 11.1, non-fatal, seeding nothing): {e}"
