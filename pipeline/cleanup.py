@@ -36,6 +36,8 @@ import logging
 import os
 from typing import Any
 
+from smartsheet.exceptions import RateLimitExceededError
+
 from pipeline.attachment_listing import _preseed_live_attachment_listings
 from pipeline.change_detection import (
     build_group_identity,
@@ -890,11 +892,25 @@ def purge_existing_hashed_outputs(
     purged = 0
     scanned = 0
     # One bulk listing for the sheet instead of one call per row; a row it
-    # did not seed (the bulk listing failed) is looked up on its own.
+    # did not seed (the bulk listing failed) is looked up on its own. A
+    # listing still rate limited after its waits skips the sheet instead:
+    # each per-row call could wait out the same limit again. The reset
+    # regenerates its groups either way, and each upload deletes the prior
+    # file of its own identity.
     listings: dict = {}
-    _preseed_live_attachment_listings(
-        client, target_sheet_id, {row.id for row in sheet.rows}, listings,
-    )
+    try:
+        _preseed_live_attachment_listings(
+            client, target_sheet_id, {row.id for row in sheet.rows},
+            listings, raise_on_rate_limit=True,
+        )
+    except RateLimitExceededError:
+        logging.warning(
+            f"🚦 Remote hash reset skipped for sheet {target_sheet_id}: its "
+            "attachment listing is still rate limited (429). Nothing was "
+            "purged there; files are still regenerated and replaced, but "
+            "old files matching no current group may remain"
+        )
+        return
     for row in sheet.rows:
         try:
             attachments = listings[row.id] if row.id in listings else (

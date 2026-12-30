@@ -97,6 +97,35 @@ class PurgeBulkListingTests(unittest.TestCase):
         self.assertEqual(sorted(client.deleted), [1, 2])
         self.assertEqual(client.row_calls, [10, 11, 12])
 
+    def test_rate_limited_sheet_is_skipped_and_the_next_purged(
+        self,
+    ) -> None:
+        for call in ("probe", "listing"):
+            with self.subTest(call=call):
+                limited = _Client(self._atts(), rows=[10, 11, 12])
+                bulk = limited._bulk
+
+                def limit(sheet_id: Any, page_size: Any = None,
+                          include_all: Any = None) -> NS:
+                    if call == ("listing" if include_all else "probe"):
+                        raise RateLimitExceededError(
+                            None, "4003: rate limited")
+                    return bulk(sheet_id, page_size, include_all)
+
+                limited.Attachments.list_all_attachments = limit
+                other = _Client(self._atts(), rows=[10, 11, 12])
+                with self.assertLogs(level="WARNING") as cm:
+                    self._purge(limited)
+                    self._purge(other)
+                self.assertEqual(limited.deleted, [])
+                self.assertEqual(limited.row_calls, [])
+                self.assertEqual(sorted(other.deleted), [1, 2])
+                (message,) = [
+                    r.getMessage() for r in cm.records
+                    if "Remote hash reset skipped" in r.getMessage()]
+                self.assertIn(str(SHEET), message)
+                self.assertIn("matching no current group", message)
+
 
 class ImportDirectionTests(unittest.TestCase):
     def test_cleanup_and_listing_never_import_orchestrate(self) -> None:
@@ -292,8 +321,8 @@ class PerSheetCleanupCacheTests(reserve_tests._MainDriver):
 
 class RateLimitedPreseedDefaultTests(unittest.TestCase):
     def test_other_callers_still_get_an_unseeded_memo(self) -> None:
-        """The skip check and the reset purge do not opt in, so a 429
-        leaves their memo empty instead of raising."""
+        """The skip check does not opt in, so a 429 leaves its memo empty
+        instead of raising."""
         client = mock.MagicMock()
         client.Attachments.list_all_attachments.side_effect = (
             RateLimitExceededError(None, "4003: rate limited"))
@@ -301,6 +330,168 @@ class RateLimitedPreseedDefaultTests(unittest.TestCase):
         self.assertEqual(cleanup._preseed_live_attachment_listings(
             client, SHEET, {1}, memo), (0, 0))
         self.assertEqual(memo, {})
+
+
+class ResetPurgeRunTests(reserve_tests._MainDriver):
+    """A reset whose purge listing fails, through ``main()``.
+
+    TARGET row 1 holds the prior file of both groups and one file that
+    matches no current group. The upload step's real delete runs.
+    """
+
+    TARGET, PPP = 1, 2  # the driver uploads to sheet 1
+    ORPHAN = "WR_90999_WeekEnding_122726_User_Test_Person.xlsx"
+    PPP_NAME = PerSheetCleanupCacheTests.PPP_NAME
+
+    def _run(self, failure: Exception | None, **settings: Any) -> NS:
+        """``failure`` is raised by TARGET's listing until generation
+        starts, so it hits the purge and not the end-of-run cleanup."""
+        from pipeline import orchestrate as orch
+
+        wrs = (reserve_tests.WR_A, reserve_tests.WR_B)
+        week = "122726"
+        who = "Test_Person"
+        prior = [f"WR_{wr}_WeekEnding_{week}_User_{who}.xlsx" for wr in wrs]
+        atts = {
+            self.TARGET: [
+                _att(i, 1, name) for i, name in
+                enumerate([*prior, self.ORPHAN], start=1)],
+            self.PPP: [
+                _att(11, 1, self.PPP_NAME, day=1),
+                _att(12, 1, self.PPP_NAME, day=2)],
+        }
+        sheets = {sid: NS(rows=[NS(id=1)]) for sid in atts}
+        log = NS(events=[], row_in_purge=[], purging=True)
+        ids = itertools.count(100)
+
+        def bulk(sheet_id: int, page_size: Any = None,
+                 include_all: Any = None) -> NS:
+            if failure and log.purging and sheet_id == self.TARGET:
+                raise failure
+            data = list(atts[sheet_id])
+            return NS(total_count=len(data), data=data)
+
+        def per_row(sheet_id: int, row_id: int) -> NS:
+            if log.purging:
+                log.row_in_purge.append((sheet_id, row_id))
+            return NS(data=[
+                a for a in atts[sheet_id] if a.parent_id == row_id])
+
+        def remove(sheet_id: int, att_id: int) -> None:
+            phase = "purge" if log.purging else "run"
+            log.events.append((phase, "delete", sheet_id, att_id))
+            atts[sheet_id] = [a for a in atts[sheet_id] if a.id != att_id]
+
+        def attach(sheet_id: int, row_id: int, file: tuple) -> NS:
+            log.events.append(("run", "attach", sheet_id, file[0]))
+            atts[sheet_id].append(_att(next(ids), row_id, file[0], day=9))
+            return NS(result=NS(id=1, name=file[0]))
+
+        real_purge = orch._run_reset_purge
+
+        def purge(*a: Any, **k: Any) -> bool:
+            try:
+                return real_purge(*a, **k)
+            finally:
+                log.purging = False
+
+        def tasks(**k: Any) -> list[dict[str, Any]]:
+            return [{
+                **{key: k[key] for key in (
+                    "group_key", "wr_num", "data_hash", "variant")},
+                "week_raw": week, "target_row": NS(id=1),
+                "target_sheet_id": self.TARGET, "identifier": who,
+                "file_identifier": who, "excel_path": str(Path(__file__)),
+                "filename": prior[wrs.index(k["wr_num"])],
+            }]
+
+        client = mock.MagicMock()
+        client.Sheets.get_sheet.side_effect = lambda sid, **_k: sheets[sid]
+        client.Attachments.list_all_attachments.side_effect = bulk
+        client.Attachments.list_row_attachments.side_effect = per_row
+        client.Attachments.delete_attachment.side_effect = remove
+        client.Attachments.attach_file_to_row.side_effect = attach
+        seen = self._drive(rate=0.0, base=0.0, extra=(
+            (orch, "TARGET_SHEET_ID", self.TARGET),
+            (gwp, "SUBCONTRACTOR_PPP_SHEET_ID", self.PPP),
+            (orch, "SUBCONTRACTOR_RATE_VARIANTS_ENABLED", True),
+            # Every group's stored hash matches: only the reset
+            # regenerates it.
+            (orch, "HISTORY_SKIP_ENABLED", True),
+            (orch, "ATTACHMENT_REQUIRED_FOR_SKIP", False),
+            (gwp, "SUPABASE_HASH_STORE_AUTHORITATIVE", True),
+        ) + tuple(
+            (orch, name, value) for name, value in settings.items()
+        ), fakes_extra=(
+            (orch.smartsheet, "Smartsheet", {"return_value": client}),
+            (orch, "_run_reset_purge", {"side_effect": purge}),
+            (orch, "_resolve_unchanged_for_skip", {"return_value": True}),
+            (orch, "_build_upload_tasks_for_group", {"side_effect": tasks}),
+            (orch, "delete_old_excel_attachments",
+             {"side_effect": cleanup.delete_old_excel_attachments}),
+            (orch, "create_target_sheet_map_with_quarantine",
+             {"return_value": (
+                 {wr: NS(id=1) for wr in wrs}, sheets[self.TARGET],
+                 frozenset())}),
+            (orch, "create_target_sheet_map_for",
+             {"return_value": ({}, sheets[self.PPP])}),
+        ))
+        log.excel, log.logs = seen["excel"], seen["logs"]
+        log.wrs, log.prior = wrs, prior
+        log.names = {
+            sid: sorted(a.name for a in left) for sid, left in atts.items()}
+        return log
+
+    def _limited(self) -> RateLimitExceededError:
+        return RateLimitExceededError(None, "4003: rate limited")
+
+    def test_without_a_reset_nothing_is_regenerated(self) -> None:
+        self.assertEqual(self._run(None).excel, [])
+
+    def test_rate_limited_purge_still_regenerates_and_replaces(
+        self,
+    ) -> None:
+        for settings in (
+            {"RESET_HASH_HISTORY": True},
+            {"RESET_WR_LIST": {reserve_tests.WR_A, reserve_tests.WR_B}},
+        ):
+            with self.subTest(settings=settings):
+                log = self._run(self._limited(), **settings)
+                self.assertEqual(log.row_in_purge, [])
+                self.assertEqual(
+                    [e for e in log.events if e[0] == "purge"], [])
+                self.assertEqual(sorted(log.excel), sorted(log.wrs))
+                # Each upload deletes its own prior file, then attaches.
+                target = [e[1:] for e in log.events if e[2] == self.TARGET]
+                for att_id, name in enumerate(log.prior, start=1):
+                    self.assertLess(
+                        target.index(("delete", self.TARGET, att_id)),
+                        target.index(("attach", self.TARGET, name)))
+                # The file matching no current group stays; the PPP sheet
+                # still gets its end-of-run cleanup.
+                self.assertEqual(
+                    log.names[self.TARGET],
+                    sorted([*log.prior, self.ORPHAN]))
+                self.assertEqual(log.names[self.PPP], [self.PPP_NAME])
+                self.assertEqual(len([
+                    m for m in log.logs
+                    if "Remote hash reset skipped for sheet 1:" in m]), 1)
+
+    def test_a_later_run_leaves_the_file_and_a_later_reset_removes_it(
+        self,
+    ) -> None:
+        kept = self._run(None)
+        self.assertIn(self.ORPHAN, kept.names[self.TARGET])
+        purged = self._run(None, RESET_HASH_HISTORY=True)
+        self.assertEqual(purged.names[self.TARGET], sorted(purged.prior))
+
+    def test_other_listing_failure_purges_row_by_row(self) -> None:
+        log = self._run(
+            ValueError("bulk listing down"), RESET_HASH_HISTORY=True)
+        self.assertEqual(log.row_in_purge, [(self.TARGET, 1)])
+        self.assertEqual(
+            sorted(e[3] for e in log.events if e[0] == "purge"), [1, 2, 3])
+        self.assertEqual(log.names[self.TARGET], sorted(log.prior))
 
 
 class PerSheetGroupLoopCacheTests(reserve_tests._MainDriver):

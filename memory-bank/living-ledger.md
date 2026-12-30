@@ -10378,8 +10378,13 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
 - Follow-up, same PR - if a sheet's cleanup listing is still rate limited after its waits, that sheet's
   end-of-run cleanup is skipped with a `🚦` WARNING: the per-row fallback could send up to 2,122 calls
   that may each wait about 2 minutes. Nothing records the skip. A full run rebuilds `valid_wr_weeks`
-  from every group, so the next one cleans the sheet. The reset purge and the skip check keep the
-  per-row fallback.
+  from every group, so the next one cleans the sheet. The skip check keeps the per-row fallback.
+- Follow-up, same PR (owner decision 2026-12-30) - the reset purge skips its remote deletes the same way,
+  with its own `🚦` WARNING. The reset still regenerates its groups: the skip gate reads the `RESET_*`
+  settings, not the purge result. Each upload deletes the prior file of its own identity. A single old
+  file that matches no current group and no cleanup rule stays until another reset or a manual delete.
+  With `SUPABASE_HASH_STORE_AUTHORITATIVE` off (production has it on), an old file whose name carries the
+  same data hash is kept instead of being uploaded again.
 - RULE - if incremental runs are ever enabled, a skipped cleanup waits for the next FULL run: an
   incremental run only prunes duplicates of the groups it processed.
 - Follow-up, same PR - the TARGET and PPP cleanups shared one cache keyed by row ID alone. A row ID on

@@ -109,6 +109,10 @@ included). Past the cap it refuses ordinary reads with API error 5732.
   in full (so the purged WR can be rebuilt) and the purge covers only the
   target sheet — see `RESET_WR_LIST` notes under `REMEDIATE_CLAIMERS` in
   the environment reference.
+- If the log says `Remote hash reset skipped for sheet …`, Smartsheet was
+  still rate limiting the purge. The files are regenerated and replaced
+  anyway, but an old file that matches no current group can stay on the
+  sheet. Run the reset again, or delete that file by hand.
 - The `By-WorkRequest-…` artifact from the previous good run can be
   downloaded and re-attached manually via Smartsheet if a rollback is
   required.
