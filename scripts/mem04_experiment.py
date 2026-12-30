@@ -82,7 +82,7 @@ if str(_REPO_ROOT) not in sys.path:
 # every SDK call below with the same transient-failure backoff the
 # production pipeline uses -- never a bespoke retry loop.
 from pipeline.retry import (  # noqa: E402
-    RateLimitAwareBackoff,
+    build_smartsheet_client,
     smartsheet_call_with_retry,
 )
 
@@ -191,11 +191,7 @@ def _build_client() -> Any:
         )
         sys.exit(1)
 
-    import smartsheet
-
-    client = smartsheet.Smartsheet(
-        token, max_retry_time=RateLimitAwareBackoff())
-    client.errors_as_exceptions(True)
+    client = build_smartsheet_client(token)
     return client
 
 

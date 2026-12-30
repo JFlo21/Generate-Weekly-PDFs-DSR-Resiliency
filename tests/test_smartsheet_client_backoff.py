@@ -1,9 +1,8 @@
-"""Every Smartsheet client that uses the retry helper waits out a 429.
+"""Every Smartsheet client of the pipeline waits out a 429.
 
-``smartsheet_call_with_retry`` does not retry a 429 itself. The client has
-to be built with ``max_retry_time=RateLimitAwareBackoff()``, or a request
-gives up after the SDK's default of about 15 to 20 seconds. Offline: no
-client here ever sends a request.
+``smartsheet_call_with_retry`` does not retry a 429 itself: the client does,
+if ``pipeline.retry.build_smartsheet_client`` built it. Offline: no client
+here ever sends a request.
 """
 from __future__ import annotations
 
@@ -39,9 +38,9 @@ def _called_name(node: ast.AST) -> str | None:
     return node.func.id if isinstance(node.func, ast.Name) else None
 
 
-def _clients_missing_backoff(source: str) -> tuple[int, list[int]]:
-    """``(clients, lines of clients without the setting)``; ``(0, [])``
-    for a module that does not import the pipeline."""
+def _clients_built(source: str) -> tuple[int, list[int]]:
+    """``(clients from build_smartsheet_client, lines that build one
+    directly)``; ``(0, [])`` for a module without a pipeline import."""
     nodes = list(ast.walk(ast.parse(source)))
     imported: set[str] = set()
     for node in nodes:
@@ -52,25 +51,10 @@ def _clients_missing_backoff(source: str) -> tuple[int, list[int]]:
             imported.add("pipeline" if node.level else node.module or "")
     if not {name.split(".")[0] for name in imported} & _HELPER_PACKAGES:
         return 0, []
-    backoff_names = {
-        target.id for node in nodes
-        if isinstance(node, ast.Assign)
-        and _called_name(node.value) == "RateLimitAwareBackoff"
-        for target in node.targets if isinstance(target, ast.Name)}
-
-    def has_backoff(client: ast.Call) -> bool:
-        return any(
-            keyword.arg == "max_retry_time" and (
-                _called_name(keyword.value) == "RateLimitAwareBackoff"
-                or (isinstance(keyword.value, ast.Name)
-                    and keyword.value.id in backoff_names))
-            for keyword in client.keywords)
-
-    clients = [
-        node for node in nodes
-        if isinstance(node, ast.Call) and _called_name(node) == "Smartsheet"]
-    return len(clients), [
-        node.lineno for node in clients if not has_backoff(node)]
+    called = [(_called_name(node), node) for node in nodes]
+    return (
+        sum(name == "build_smartsheet_client" for name, _ in called),
+        [node.lineno for name, node in called if name == "Smartsheet"])
 
 
 def _python_files() -> list[Path]:
@@ -84,20 +68,22 @@ def _python_files() -> list[Path]:
 
 
 class EveryClientHasTheBackoffTests(unittest.TestCase):
-    def test_no_client_that_uses_the_helper_lacks_the_backoff(self) -> None:
+    def test_no_module_that_uses_the_helper_builds_its_own_client(
+        self,
+    ) -> None:
         checked: set[str] = set()
-        missing: list[str] = []
+        direct: list[str] = []
         for path in _python_files():
             name = path.relative_to(_REPO_ROOT).as_posix()
-            count, lines = _clients_missing_backoff(
+            count, lines = _clients_built(
                 path.read_text(encoding="utf-8-sig"))
             if count:
                 checked.add(name)
-            missing.extend(f"{name}:{line}" for line in lines)
+            direct.extend(f"{name}:{line}" for line in lines)
         self.assertEqual(
-            missing, [],
-            "Build these clients with max_retry_time="
-            "RateLimitAwareBackoff() from pipeline.retry")
+            direct, [],
+            "Build these clients with build_smartsheet_client() from "
+            "pipeline.retry")
         # The scan still finds the clients it is meant to protect.
         self.assertLessEqual({
             "pipeline/orchestrate.py", "scripts/mem04_experiment.py",
@@ -108,17 +94,16 @@ class EveryClientHasTheBackoffTests(unittest.TestCase):
     def test_the_scan_recognises_each_way_to_build_a_client(self) -> None:
         uses = "from pipeline.fetch import get_all_source_rows\n"
         for source, expected in (
-            (uses + "c = smartsheet.Smartsheet(t)", (1, [2])),
-            (uses + "c = Smartsheet(\n    t,\n)", (1, [2])),
-            (uses + "c = ss.Smartsheet(t, max_retry_time=30)", (1, [2])),
-            (uses + "c = ss.Smartsheet(\n"
-             "    t, max_retry_time=RateLimitAwareBackoff())", (1, [])),
-            (uses + "b = retry.RateLimitAwareBackoff()\n"
-             "c = ss.Smartsheet(t, max_retry_time=b)", (1, [])),
+            (uses + "c = smartsheet.Smartsheet(t)", (0, [2])),
+            (uses + "c = Smartsheet(\n    t,\n)", (0, [2])),
+            (uses + "o = {'max_retry_time': b}\n"
+             "c = ss.Smartsheet(t, **o)", (0, [3])),
+            (uses + "c = build_smartsheet_client(t)", (1, [])),
+            (uses + "c = retry.build_smartsheet_client(t, b)", (1, [])),
             ("import pipeline_memory\nc = ss.Smartsheet(t)", (0, [])),
         ):
             with self.subTest(source=source):
-                self.assertEqual(_clients_missing_backoff(source), expected)
+                self.assertEqual(_clients_built(source), expected)
 
 
 class _ClientBuilt(BaseException):
@@ -141,8 +126,10 @@ class ScriptClientTests(unittest.TestCase):
         ), mock.patch.object(
             smartsheet, "Smartsheet", side_effect=_ClientBuilt,
         ) as built:
-            spec.loader.exec_module(module)
+            # Inside the check, so a script that builds its client on
+            # import is caught here too.
             with self.assertRaises(_ClientBuilt):
+                spec.loader.exec_module(module)
                 start(module)
         built.assert_called_once()
         return built.call_args.kwargs

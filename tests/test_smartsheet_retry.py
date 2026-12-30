@@ -31,6 +31,7 @@ re-raised — callers decide whether to degrade (return ``[]``) or fail loud
 """
 from __future__ import annotations
 
+import io
 import json
 import sys
 import traceback
@@ -41,6 +42,7 @@ import pytest
 import requests
 import smartsheet
 import smartsheet.exceptions as ss_exc
+from urllib3.response import HTTPResponse
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -49,6 +51,7 @@ if str(_REPO_ROOT) not in sys.path:
 from pipeline.retry import (  # noqa: E402
     MalformedResponseError,
     RateLimitAwareBackoff,
+    build_smartsheet_client,
     smartsheet_call_with_retry,
 )
 from pipeline.upload import (  # noqa: E402
@@ -280,26 +283,33 @@ def test_real_sdk_503_with_malformed_json_body_is_retried(body):
     slept.assert_called_once()
 
 
-def _client_with_replies(replies, **client_kwargs):
-    """Real SDK client whose HTTP session answers with ``replies``, a list
-    of ``(status, content_type, body)``; the last one repeats."""
-    client = smartsheet.Smartsheet("fake-token", **client_kwargs)
-    client.errors_as_exceptions(True)
-    requested = []
+class _FakeTransport(requests.adapters.HTTPAdapter):
+    """Answers with ``replies``, a list of ``(status, content_type, body)``;
+    the last one repeats."""
 
-    def send(request, **_kwargs):
-        status, content_type, content = replies[
-            min(len(requested), len(replies) - 1)]
-        requested.append(request.url)
-        response = requests.Response()
-        response.status_code = status
-        response._content = content
-        response.headers["Content-Type"] = content_type
-        response.request = request
-        return response
+    def __init__(self, replies):
+        super().__init__()
+        self.replies = replies
+        self.requested = []
+        self.bodies = []
 
-    client._session.send = send
-    return client, requested
+    def send(self, request, **_kwargs):
+        status, content_type, content = self.replies[
+            min(len(self.requested), len(self.replies) - 1)]
+        self.requested.append(request.url)
+        body = request.body
+        self.bodies.append(body.read() if hasattr(body, "read") else body)
+        return self.build_response(request, HTTPResponse(
+            body=io.BytesIO(content), status=status, preload_content=False,
+            headers={"Content-Type": content_type}))
+
+
+def _client_with_replies(replies, backoff=None):
+    """The pipeline's own client; only its network transport is replaced."""
+    client = build_smartsheet_client("fake-token", backoff)
+    transport = _FakeTransport(replies)
+    client._session.mount("https://", transport)
+    return client, transport.requested
 
 
 _HTML_200 = (200, "text/html", b"<html>secret-body</html>")
@@ -353,6 +363,49 @@ def test_target_sheet_map_survives_one_failed_read(bad_reply):
     assert len(requested) == 2
 
 
+@pytest.mark.parametrize("status", [400, 401, 403, 404])
+def test_real_sdk_malformed_permanent_4xx_is_not_retried(status):
+    client, requested = _client_with_replies(
+        [(status, "application/json", b"<html>denied</html>")])
+    with mock.patch("pipeline.retry.time.sleep") as slept:
+        with pytest.raises(json.JSONDecodeError):
+            smartsheet_call_with_retry(client.Sheets.get_sheet, 1)
+    assert len(requested) == 1
+    slept.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404])
+def test_real_sdk_html_permanent_4xx_is_not_retried(status):
+    # Graphify review (PR #128): only a 2xx with a non-JSON body comes
+    # back as an OperationErrorResult; the SDK raises for these.
+    client, requested = _client_with_replies(
+        [(status, "text/html", b"<html>denied</html>")])
+    with mock.patch("pipeline.retry.time.sleep") as slept:
+        with pytest.raises(ss_exc.ApiError):
+            smartsheet_call_with_retry(client.Sheets.get_sheet, 1)
+    assert len(requested) == 1
+    slept.assert_not_called()
+
+
+def test_real_sdk_200_labelled_json_with_bad_body_is_retried():
+    client, requested = _client_with_replies(
+        [(200, "application/json", b"<html></html>"), _target_sheet_reply()])
+    with mock.patch("pipeline.retry.time.sleep") as slept:
+        result = smartsheet_call_with_retry(client.Sheets.get_sheet, 1)
+    assert result.version == 3
+    assert len(requested) == 2
+    slept.assert_called_once()
+
+
+def test_json_error_status_is_none_outside_the_sdk_logger():
+    from pipeline.retry import json_error_http_status
+
+    try:
+        json.loads("")
+    except json.JSONDecodeError as exc:
+        assert json_error_http_status(exc) is None
+
+
 def test_target_sheet_map_persistent_failure_does_not_stop_the_run():
     client, requested = _client_with_replies(
         [(503, "text/html", b"<html>unavailable</html>")])
@@ -382,14 +435,28 @@ def _error_reply(status, code):
     return (status, "application/json", body)
 
 
-def test_real_sdk_429_waits_a_minute_once_then_succeeds():
+# Every form a 429 can take. The pinned SDK waits only for the first one by
+# itself, raises the next two at once and cannot parse the last two.
+_ALL_429S = pytest.mark.parametrize("limited", [
+    _error_reply(429, 4003),
+    (429, "text/html", b"<html>Too Many Requests</html>"),
+    (429, "application/json", b'{"message": "Too Many Requests"}'),
+    (429, "application/json", b""),
+    (429, "application/json;charset=UTF-8", b"<html>secret-body</html>"),
+], ids=["4003", "html", "no-code", "empty", "html-labelled-json"])
+
+
+@_ALL_429S
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_every_429_waits_a_minute_once_then_succeeds(limited, wrapped):
     backoff = RateLimitAwareBackoff()
     client, requested = _client_with_replies(
-        [_error_reply(429, 4003), _target_sheet_reply()],
-        max_retry_time=backoff)
+        [limited, _target_sheet_reply()], backoff)
     clock = _FakeClock()
     with mock.patch("smartsheet.smartsheet.time", clock):
-        result = client.Sheets.get_sheet(1)
+        result = (
+            smartsheet_call_with_retry(client.Sheets.get_sheet, 1)
+            if wrapped else client.Sheets.get_sheet(1))
     assert result.version == 3
     assert len(requested) == 2
     assert len(clock.sleeps) == 1
@@ -397,26 +464,91 @@ def test_real_sdk_429_waits_a_minute_once_then_succeeds():
     assert backoff.rate_limit_hits == 1
 
 
-def test_real_sdk_persistent_429_stops_after_two_waits():
+@_ALL_429S
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_every_persistent_429_stops_after_two_waits(limited, wrapped):
     backoff = RateLimitAwareBackoff()
-    client, requested = _client_with_replies(
-        [_error_reply(429, 4003)], max_retry_time=backoff)
+    client, requested = _client_with_replies([limited], backoff)
     clock = _FakeClock()
     with mock.patch("smartsheet.smartsheet.time", clock), \
             mock.patch("pipeline.retry.time.sleep") as helper_slept:
-        with pytest.raises(ss_exc.RateLimitExceededError):
-            smartsheet_call_with_retry(client.Sheets.get_sheet, 1)
+        with pytest.raises(ss_exc.RateLimitExceededError) as excinfo:
+            if wrapped:
+                smartsheet_call_with_retry(client.Sheets.get_sheet, 1)
+            else:
+                client.Sheets.get_sheet(1)
     assert len(requested) == 3
     assert len(clock.sleeps) == 2
     helper_slept.assert_not_called()
     assert backoff.rate_limit_hits == 3
+    assert "secret-body" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize("length", ["4", "400"])
+def test_the_body_of_a_429_is_read_before_it_is_replaced(length):
+    # Closing the connection with the body unread can end the process: the
+    # facade restores the default SIGPIPE action. "400" is a body cut short.
+    from pipeline.retry import _as_smartsheet_rate_limit
+
+    raw = HTTPResponse(
+        body=io.BytesIO(b"busy"), status=429, preload_content=False,
+        headers={"Content-Type": "text/html", "Content-Length": length},
+        enforce_content_length=True)
+    response = requests.adapters.HTTPAdapter().build_response(
+        requests.Request("GET", "https://example.test/").prepare(), raw)
+    _as_smartsheet_rate_limit(response)
+    assert raw.tell() == 4
+    assert response.json()["errorCode"] == 4003
+
+
+def test_retry_after_does_not_add_a_hidden_try_for_a_429():
+    # urllib3 inside the SDK sends such a 429 once more on its own.
+    def resends(client, status):
+        retry = client._session.get_adapter("https://").max_retries
+        return retry.is_retry("GET", status, has_retry_after=True)
+
+    ours = build_smartsheet_client("fake-token")
+    assert resends(smartsheet.Smartsheet("fake-token"), 429)
+    assert not resends(ours, 429)
+    assert resends(ours, 503)
+
+
+def test_429_waits_count_towards_max_total_sleep():
+    # Graphify review (PR #466): two 60s waits, then a 503. The wait is
+    # already past the 90s ceiling, so no new attempt starts.
+    limited = _error_reply(429, 4003)
+    down = (503, "text/html", b"<html>unavailable</html>")
+    client, requested = _client_with_replies([limited, limited, down])
+    clock = _FakeClock()
+    with mock.patch("smartsheet.smartsheet.time", clock), \
+            mock.patch("pipeline.retry.time.sleep") as slept:
+        with pytest.raises(ss_exc.ApiError):
+            smartsheet_call_with_retry(client.Sheets.get_sheet, 1)
+    assert len(requested) == 3
+    slept.assert_not_called()
+
+
+def test_one_429_wait_still_leaves_room_for_a_retry():
+    # The waits of an earlier call on this thread do not count either.
+    limited = _error_reply(429, 4003)
+    down = (503, "text/html", b"<html>unavailable</html>")
+    ok = _target_sheet_reply()
+    client, requested = _client_with_replies(
+        [limited, down, ok, limited, down, ok])
+    with mock.patch("smartsheet.smartsheet.time", _FakeClock()), \
+            mock.patch("pipeline.retry.time.sleep") as slept:
+        for _ in range(2):
+            result = smartsheet_call_with_retry(client.Sheets.get_sheet, 1)
+            assert result.version == 3
+    assert len(requested) == 6
+    assert slept.call_count == 2
 
 
 def test_real_sdk_4004_keeps_the_sdk_default_backoff():
     backoff = RateLimitAwareBackoff()
     client, requested = _client_with_replies(
         [_error_reply(500, 4004), _target_sheet_reply()],
-        max_retry_time=backoff)
+        backoff=backoff)
     clock = _FakeClock()
     with mock.patch("smartsheet.smartsheet.time", clock):
         client.Sheets.get_sheet(1)
@@ -431,23 +563,8 @@ def test_real_sdk_upload_retried_after_429_resends_the_whole_file(tmp_path):
     ok = json.dumps({"message": "SUCCESS", "resultCode": 0, "result": {
         "id": 7, "name": "x.xlsx"}}).encode()
     client, _ = _client_with_replies(
-        [], max_retry_time=RateLimitAwareBackoff(),
-    )
-    replies = [_error_reply(429, 4003), (200, "application/json", ok)]
-    bodies = []
-
-    def send(request, **_kwargs):
-        status, content_type, content = replies[len(bodies)]
-        body = request.body
-        bodies.append(body if isinstance(body, bytes) else body.read())
-        response = requests.Response()
-        response.status_code = status
-        response._content = content
-        response.headers["Content-Type"] = content_type
-        response.request = request
-        return response
-
-    client._session.send = send
+        [_error_reply(429, 4003), (200, "application/json", ok)])
+    bodies = client._session.get_adapter("https://").bodies
     with mock.patch("smartsheet.smartsheet.time", _FakeClock()), \
             open(workbook, "rb") as file:
         result = client.Attachments.attach_file_to_row(

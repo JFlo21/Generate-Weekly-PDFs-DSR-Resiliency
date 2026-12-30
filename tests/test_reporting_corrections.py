@@ -2081,7 +2081,7 @@ class FailClosedMainGateTests(_Base):
         self.assertEqual(unexpected, [])
         # the guarded sites exist, after the gate
         later = {ast.unparse(c.func) for c in calls if c.lineno > gate}
-        for name in ('smartsheet.Smartsheet', 'discover_source_sheets',
+        for name in ('build_smartsheet_client', 'discover_source_sheets',
                      '_fn.initialize', '_mem_writer.run_ledger_start'):
             self.assertIn(name, later)
 

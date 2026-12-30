@@ -200,6 +200,18 @@ def _is_real_name_identifier(identifier: str | None) -> bool:
     return not _is_sentinel_identifier(token)
 
 
+def _log_deletes_stopped(sheet_id: Any) -> None:
+    """Say why the rest of a sheet's deletes are left for a later run.
+
+    A delete still rate limited after its waits took about two minutes, and
+    each further one could take as long.
+    """
+    logging.warning(
+        f"🚦 Stopped deleting attachments on sheet {sheet_id}: still rate "
+        "limited (429). The rest is left for a later run."
+    )
+
+
 def cleanup_untracked_sheet_attachments(
     client,
     target_sheet_id: int,
@@ -661,6 +673,9 @@ def cleanup_untracked_sheet_attachments(
                     f"🗑️ Removed off-contract variant on sheet "
                     f"{target_sheet_id}: {att.name}"
                 )
+            except RateLimitExceededError:
+                _log_deletes_stopped(target_sheet_id)
+                return
             except Exception as e:
                 logging.warning(
                     f"⚠️ Could not delete off-contract variant "
@@ -702,6 +717,9 @@ def cleanup_untracked_sheet_attachments(
                     client.Attachments.delete_attachment(target_sheet_id, old.id)
                     removed_variants += 1
                     logging.info(f"🗑️ Removed older variant: {old.name}")
+                except RateLimitExceededError:
+                    _log_deletes_stopped(target_sheet_id)
+                    return
                 except Exception as e:
                     logging.warning(f"⚠️ Could not delete variant {old.name}: {e}")
     logging.info(
@@ -935,6 +953,9 @@ def purge_existing_hashed_outputs(
                 client.Attachments.delete_attachment(target_sheet_id, att.id)
                 purged += 1
                 logging.info(f"🗑️ Purged attachment: {name}")
+            except RateLimitExceededError:
+                _log_deletes_stopped(target_sheet_id)
+                return
             except Exception as e:
                 logging.warning(f"⚠️ Failed to purge attachment {name}: {e}")
     logging.info(f"🔥 Remote hash reset complete: purged {purged} / scanned {scanned} matching attachment(s)")

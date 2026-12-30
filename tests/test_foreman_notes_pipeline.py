@@ -240,7 +240,7 @@ class SeamOrderTests(unittest.TestCase):
             self.assertTrue(idxs, text)
             return main.lineno + idxs[0]
 
-        self.assertGreater(line, line_of("client.errors_as_exceptions(True)"))
+        self.assertGreater(line, line_of("client = build_smartsheet_client("))
         self.assertGreater(line, line_of("run_claimer_remediation("))
         self.assertLess(line, line_of("PHASE 1: Discovering source sheets"))
         for early in ("_run_memory_write_phase", "_run_phase2_incremental",

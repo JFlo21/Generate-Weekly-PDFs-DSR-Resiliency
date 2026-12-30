@@ -333,23 +333,31 @@ class RateLimitedPreseedDefaultTests(unittest.TestCase):
         self.assertEqual(memo, {})
 
 
-class RateLimitWithoutSmartsheetCodeTests(unittest.TestCase):
-    """A 429 whose body lacks the 4003 code still skips the sheet.
+class UnreadableRateLimitTests(unittest.TestCase):
+    """A 429 without a readable 4003 body is waited out, then skips the sheet.
 
-    The SDK reports it as a plain ``ApiError``. Runs the real SDK client
-    with only its HTTP session stubbed.
+    Runs the pipeline's real SDK client with only its transport replaced.
     """
 
     LIMITED = (
         (429, "text/html", b"<html>Too Many Requests</html>"),
         (429, "application/json", b'{"message": "Too Many Requests"}'),
+        (429, "application/json", b"<html>Too Many Requests</html>"),
+        (429, "application/json", b""),
     )
     PROBE = (200, "application/json", b'{"totalCount": 1, "data": []}')
+
+    def setUp(self) -> None:
+        self.clock = retry_tests._FakeClock()
+        patcher = mock.patch("smartsheet.smartsheet.time", self.clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_the_listing_reports_it_as_a_rate_limit(self) -> None:
         for reply in self.LIMITED:
             for before in ([], [self.PROBE]):
                 with self.subTest(reply=reply, before=before):
+                    self.clock.sleeps.clear()
                     client, requested = retry_tests._client_with_replies(
                         [*before, reply])
                     memo: dict = {}
@@ -358,7 +366,8 @@ class RateLimitWithoutSmartsheetCodeTests(unittest.TestCase):
                             client, SHEET, {1}, memo,
                             raise_on_rate_limit=True)
                     self.assertEqual(memo, {})
-                    self.assertEqual(len(requested), len(before) + 1)
+                    self.assertEqual(len(requested), len(before) + 3)
+                    self.assertEqual(len(self.clock.sleeps), 2)
 
     def test_the_reset_purge_makes_no_per_row_call(self) -> None:
         for reply in self.LIMITED:
@@ -370,8 +379,9 @@ class RateLimitWithoutSmartsheetCodeTests(unittest.TestCase):
                     [retry_tests._target_sheet_reply(), reply])
                 cleanup.purge_existing_hashed_outputs(
                     client, SHEET, None, False)
-                # The sheet and one count probe, nothing after the 429.
-                self.assertEqual(len(requested), 2)
+                # The sheet, then the count probe three times.
+                self.assertEqual(len(requested), 4)
+                self.assertFalse(any("/rows/" in url for url in requested))
                 self.assertTrue(any(
                     "Remote hash reset skipped" in r.getMessage()
                     for r in cm.records))
@@ -381,6 +391,54 @@ class RateLimitWithoutSmartsheetCodeTests(unittest.TestCase):
             [(400, "text/html", b"<html>Bad Request</html>")])
         self.assertEqual(cleanup._preseed_live_attachment_listings(
             client, SHEET, {1}, {}, raise_on_rate_limit=True), (0, 0))
+
+
+class RateLimitedDeleteTests(unittest.TestCase):
+    """A delete still rate limited after its waits ends that sheet's
+    deletes: each further one could wait two more minutes."""
+
+    LIMITED = RateLimitExceededError(None, "4003: rate limited")
+    OLD = "WR_90101_WeekEnding_110126_User_Test_Person.xlsx"
+
+    def _calls(self, error: Exception, run: Any) -> tuple[int, list[str]]:
+        # Two weeks with one older copy each.
+        atts = [
+            _att(week * 10 + day, 1, name, day)
+            for week, name in enumerate((NAME_A, self.OLD))
+            for day in (1, 2)]
+        client = _Client(atts, [1])
+        delete = mock.Mock(side_effect=error)
+        client.Attachments.delete_attachment = delete
+        with self.assertLogs(level="WARNING") as cm:
+            run(client)
+        return delete.call_count, [r.getMessage() for r in cm.records]
+
+    def _purge(self, client: _Client) -> None:
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(gwp, "OUTPUT_FOLDER", tmp):
+            cleanup.purge_existing_hashed_outputs(client, SHEET, None, False)
+
+    def _cleanup(self, client: _Client, **kwargs: Any) -> None:
+        cleanup.cleanup_untracked_sheet_attachments(
+            client, SHEET, set(), False, keep_historical=False,
+            attachment_cache={1: client.atts}, target_sheet=client.sheet,
+            **kwargs)
+
+    def test_the_first_rate_limited_delete_is_the_last(self) -> None:
+        def off_contract(client: _Client) -> None:
+            self._cleanup(client, variant_whitelist={"reduced_sub"})
+
+        for run, others in (
+            (self._purge, 4), (self._cleanup, 2), (off_contract, 4),
+        ):
+            with self.subTest(run=run):
+                calls, logs = self._calls(self.LIMITED, run)
+                self.assertEqual(calls, 1)
+                self.assertTrue(any(
+                    "Stopped deleting attachments" in m for m in logs))
+                # Any other error still only skips its own file.
+                calls, logs = self._calls(ValueError("no"), run)
+                self.assertEqual(calls, others)
 
 
 class ResetPurgeRunTests(reserve_tests._MainDriver):
@@ -548,7 +606,9 @@ class ResetPurgeRunTests(reserve_tests._MainDriver):
 class PerSheetGroupLoopCacheTests(reserve_tests._MainDriver):
     """The skip check and the upload delete step read their own sheet.
 
-    One reduced_sub group whose target row has ID 1 on both sheets.
+    One reduced_sub group whose target row has ID 1 on both sheets. A live
+    listing returns attachment ``sheet * 100``; the stub group_state holds
+    for the same row is ``sheet * 100 + 1``.
     """
 
     TARGET, PPP = 1, 2  # the driver's upload legs use these sheet IDs
@@ -587,7 +647,7 @@ class PerSheetGroupLoopCacheTests(reserve_tests._MainDriver):
         client.Attachments.list_row_attachments.side_effect = (
             lambda sheet_id, row_id: NS(data=[_att(sheet_id * 100, row_id)]))
         stubs = {wr: [
-            {"target_sheet_id": sid, "attachment_id": sid * 100,
+            {"target_sheet_id": sid, "attachment_id": sid * 100 + 1,
              "attachment_name": NAME_A}
             for sid in (self.TARGET, self.PPP)
         ]}
@@ -624,7 +684,7 @@ class PerSheetGroupLoopCacheTests(reserve_tests._MainDriver):
     def test_upload_delete_reads_each_sheets_own_files(self) -> None:
         self.assertEqual(
             sorted(self._run(unchanged=False)),
-            [(self.TARGET, [100]), (self.PPP, [200])])
+            [(self.TARGET, [101]), (self.PPP, [201])])
 
 
 class EnumFallbackSeedingTests(unittest.TestCase):

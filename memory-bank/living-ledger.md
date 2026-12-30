@@ -10419,3 +10419,23 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
 - RULE - cleanup must never depend on listing order. Clean filenames carry no timestamp token, so
   same-named duplicates tied and the first one listed was kept. The upload date now breaks the tie.
 - Tests: `tests/test_bulk_cleanup_listing.py`, `tests/test_smartsheet_retry.py` (real SDK, stubbed HTTP).
+
+## [2026-12-30 17:00] One policy for every 429, and an upload counts only when it is on the row.
+
+- Supersedes, in `[2026-12-29 21:20]`: the client rule, `as_rate_limit_error` (removed), the 429s that were
+  "not waited out or counted", and the `Retry-After` note.
+- Gap: PR #128 made an unreadable 429 wait 15/30/45 s and PR #466 waited 60 s for code 4003 only, so
+  combined they had three policies. An unparsable 429 still caused one call per row in cleanup and reset.
+- Change: `pipeline.retry.build_smartsheet_client` builds every client. A response hook gives each 429 the
+  documented 4003 body, so the SDK treats HTML, empty, no-code and mislabelled ones alike: 60-61 s, at most
+  twice, then `RateLimitExceededError`, for wrapped and direct calls. urllib3 no longer resends a 429 that
+  has `Retry-After`; it still does for 413 and 503.
+- RULE - a module that imports the pipeline builds its client with `build_smartsheet_client`, never with
+  `smartsheet.Smartsheet(...)`. `tests/test_smartsheet_client_backoff.py` enforces it.
+- `max_total_sleep` now counts the 429 waits (per thread). It decides whether a new attempt starts; it
+  does not cut short the attempt that is running, which can add about two minutes.
+- A delete still rate limited after its waits ends that sheet's deletes in the cleanup or the purge.
+- Upload replies that cannot be read (PR #128): the row is listed once. A same-named file counts as this
+  upload only if it was created at or after the upload started. One from the two minutes before is
+  reported as an error, because a copy whose delete failed looks the same. The next run uploads again.
+- Tests stub the network at the transport adapter, not at `session.send`, which would bypass the hook.

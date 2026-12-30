@@ -35,10 +35,12 @@ Design contract
       the SDK retries these inside its own ~15s window; we add a bounded
       secondary backoff for the case where that window is exhausted.
     - ``RateLimitExceededError`` — NOT retried by this helper. The client is
-      built with ``RateLimitAwareBackoff``, which waits about 60s inside the
-      SDK (Smartsheet's documented advice for a 429) for every call, wrapped
-      or not. Retrying here as well would multiply the requests sent while
-      the token is already over its limit.
+      built by ``build_smartsheet_client``, whose ``RateLimitAwareBackoff``
+      waits about 60s (Smartsheet's documented advice for a 429), at most
+      twice, inside the SDK for every call, wrapped or not. That covers
+      every 429, including one whose body cannot be read. Retrying here as
+      well would multiply the requests sent while the token is already over
+      its limit.
     - transport-layer drops: the SDK's ``_request`` WRAPS every
       ``requests.RequestException`` (connection reset / read timeout) as
       ``UnexpectedRequestError`` and a ``requests.SSLError`` as a bare
@@ -50,7 +52,12 @@ Design contract
       ``json.loads`` on any body labelled ``application/json`` before it
       looks at the HTTP status, so a 503 with an empty or HTML body under
       that content type escapes as this raw error instead of the code-0
-      ``ApiError`` above (Sentry PYTHON-6X, PR #128).
+      ``ApiError`` above (Sentry PYTHON-6X, PR #128). The status is read
+      back from the logger's frame (``json_error_http_status``) and the
+      error is handled as that status would be: a 2xx or transient 5xx gets
+      the exponential backoff and any other status (e.g. a permanent 403)
+      is re-raised at once. An error with no recoverable status keeps the
+      exponential retry.
     - ``MalformedResponseError`` — a 2xx whose body is not JSON. The SDK
       RETURNS an ``OperationErrorResult`` for it instead of raising, even
       with ``errors_as_exceptions(True)``, so it would otherwise count as
@@ -60,10 +67,12 @@ Design contract
   workers that fail together do not all retry together.
 * NEVER retry a non-transient error (e.g. a programming ``ValueError``): it is
   re-raised immediately so real bugs surface fast.
-* Total sleep across all attempts is bounded by ``max_total_sleep`` so a
-  single stuck call can never consume the attachment-prefetch sub-budget or
-  the session ``TIME_BUDGET_MINUTES`` — the failure mode behind the
-  2026-04-22 prefetch stall (see ``pipeline.config`` budget knobs).
+* No new attempt starts once the sleep so far, 429 waits inside the SDK
+  included, would pass ``max_total_sleep``. The attempt already running can
+  still wait out a 429 (up to about two minutes), so one call sleeps about
+  ``max_total_sleep`` plus two minutes at worst. That keeps a single stuck
+  call from consuming the session ``TIME_BUDGET_MINUTES`` — the failure
+  mode behind the 2026-04-22 prefetch stall (see ``pipeline.config``).
 * On exhaustion the last exception is re-raised. Callers decide the policy:
   the attachment paths degrade (``return (row_id, [])``); discovery escalates
   to a SANITIZED Sentry capture (frame locals stripped) so a dropped source
@@ -82,6 +91,8 @@ import threading
 import time
 from typing import Any, Callable
 
+import requests
+import smartsheet
 import smartsheet.exceptions as ss_exc
 from smartsheet.smartsheet import (
     AbstractUserCalcBackoff,
@@ -94,9 +105,10 @@ __all__ = [
     "raise_if_malformed",
     "MalformedResponseError",
     "RateLimitAwareBackoff",
+    "build_smartsheet_client",
+    "json_error_http_status",
     "is_transient_network_error",
     "is_cell_limit_error",
-    "as_rate_limit_error",
     "get_sheet_paged",
     "CELL_LIMIT_API_CODE",
     "CELL_LIMIT",
@@ -135,15 +147,26 @@ _BACKOFF_JITTER_SECONDS: float = 1.0
 RATE_LIMIT_API_CODE: int = 4003
 _RATE_LIMIT_WAIT_SECONDS: float = 60.0
 _RATE_LIMIT_MAX_ELAPSED_SECONDS: float = 150.0
+# Seconds the current thread has spent waiting out 429s. The waits happen
+# inside the SDK, where smartsheet_call_with_retry cannot see them.
+_rate_limit_waits = threading.local()
 # The SDK's own default window for its other retryable codes (4001/4002/4004).
 _SDK_MAX_RETRY_SECONDS: int = 30
 
 
 class MalformedResponseError(Exception):
-    """Smartsheet answered with a success status but a non-JSON body."""
+    """Smartsheet answered with a success status but a non-JSON body.
+
+    ``status_code`` is the HTTP status of that reply, or None if unknown.
+    """
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
-# Typed exceptions that get an exponential backoff. Four groups:
+# Typed exceptions that get an exponential backoff. Three groups (a
+# ``json.JSONDecodeError`` has its own status-aware branch in the helper):
 #   (1) Smartsheet API codes the SDK marks should_retry=True — it retries them
 #       inside its own ~15s window; we add a bounded secondary backoff.
 #   (2) The SDK's transport-layer wrappers. This is the load-bearing fix: real
@@ -153,9 +176,7 @@ class MalformedResponseError(Exception):
 #       failures that the old class-name list silently missed. ``HttpError``
 #       also covers ``InternalServerError`` (HTTP 500, an ``HttpError`` subclass
 #       whose own constructor is broken in SDK 3.9.0, so it is rarely raised).
-#   (3) ``JSONDecodeError``: a malformed body labelled application/json, raised
-#       by the SDK's response logger before it checks the HTTP status.
-#   (4) ``MalformedResponseError``: a 2xx the SDK could not parse and handed
+#   (3) ``MalformedResponseError``: a 2xx the SDK could not parse and handed
 #       back as a return value instead of raising.
 _TRANSIENT_EXC: tuple[type[BaseException], ...] = (
     ss_exc.UnexpectedErrorShouldRetryError,  # API 4004
@@ -163,7 +184,6 @@ _TRANSIENT_EXC: tuple[type[BaseException], ...] = (
     ss_exc.SystemMaintenanceError,           # API 4001
     ss_exc.UnexpectedRequestError,           # SDK wrapper: requests.RequestException
     ss_exc.HttpError,                        # SDK wrapper: SSLError; base of 500
-    json.JSONDecodeError,                    # non-JSON body (e.g. a bare 503)
     MalformedResponseError,                  # 2xx with a non-JSON body
 )
 
@@ -236,9 +256,39 @@ def _http_status_code(exc: BaseException) -> int | None:
         return None
 
 
+def json_error_http_status(exc: BaseException) -> int | None:
+    """Return the HTTP status of the reply whose body raised ``exc``.
+
+    The pinned SDK's ``Smartsheet._log_request`` runs ``json.loads`` on a
+    body labelled ``application/json`` before it reads the status, so the
+    ``JSONDecodeError`` it raises says nothing about the status. The
+    traceback still holds that frame, whose ``response`` local carries it.
+    Only the integer status is read, never the body. Returns None when the
+    error did not come from that SDK frame.
+    """
+    status: int | None = None
+    tb = exc.__traceback__
+    while tb is not None:
+        frame = tb.tb_frame
+        if (
+            frame.f_code.co_name == "_log_request"
+            and frame.f_globals.get("__name__") == "smartsheet.smartsheet"
+        ):
+            code = getattr(frame.f_locals.get("response"), "status_code", None)
+            if isinstance(code, int) and not isinstance(code, bool):
+                status = code
+        tb = tb.tb_next
+    return status
+
+
 def _jitter() -> float:
     """Return a random spread in ``[0, _BACKOFF_JITTER_SECONDS]``."""
     return random.uniform(0.0, _BACKOFF_JITTER_SECONDS)
+
+
+def _rate_limit_seconds_waited() -> float:
+    """Return how long this thread has waited out 429s so far."""
+    return getattr(_rate_limit_waits, "seconds", 0.0)
 
 
 def raise_if_malformed(result: Any) -> Any:
@@ -253,7 +303,8 @@ def raise_if_malformed(result: Any) -> Any:
     if isinstance(result, OperationErrorResult):
         status = getattr(result.resp, "status_code", None)
         raise MalformedResponseError(
-            f"Smartsheet returned HTTP {status} with a non-JSON body"
+            f"Smartsheet returned HTTP {status} with a non-JSON body",
+            status if isinstance(status, int) else None,
         )
     return result
 
@@ -261,7 +312,7 @@ def raise_if_malformed(result: Any) -> Any:
 class RateLimitAwareBackoff(AbstractUserCalcBackoff):
     """SDK retry policy: one long wait per 429, SDK defaults otherwise.
 
-    Pass an instance as ``smartsheet.Smartsheet(max_retry_time=...)``. The
+    ``build_smartsheet_client`` passes it to the SDK as ``max_retry_time``. The
     SDK calls ``calc_backoff`` for every retryable error, including the ones
     it later recovers from by itself, so this is also the only place that
     sees every 429: the SDK's own logger is silenced in the facade.
@@ -304,7 +355,56 @@ class RateLimitAwareBackoff(AbstractUserCalcBackoff):
             "🚦 Smartsheet rate limit (429): waiting %.0fs before retrying",
             wait,
         )
+        _rate_limit_waits.seconds = _rate_limit_seconds_waited() + wait
         return wait
+
+
+def _as_smartsheet_rate_limit(
+    response: requests.Response, *_args: Any, **_kwargs: Any,
+) -> None:
+    """Session hook: give every 429 the body Smartsheet documents for it.
+
+    The SDK recognises a rate limit by code 4003 in a JSON body. An HTML,
+    empty or otherwise unreadable 429 would be raised at once, or as a
+    ``json.JSONDecodeError``, without the wait.
+    """
+    if response.status_code != 429:
+        return
+    try:
+        response.content  # read it, so the connection stays usable
+    except requests.RequestException:
+        pass  # a body cut off half-way is still a 429
+    response._content = json.dumps({
+        "errorCode": RATE_LIMIT_API_CODE, "message": "Rate limit exceeded.",
+    }).encode()
+    response._content_consumed = True
+    response.headers["Content-Type"] = "application/json"
+
+
+def build_smartsheet_client(
+    token: str, backoff: RateLimitAwareBackoff | None = None,
+) -> Any:
+    """Return an SDK client that treats every HTTP 429 the same way.
+
+    Each 429, whatever its body, waits about 60s, at most twice per request,
+    and is then raised as ``RateLimitExceededError``. Errors are raised, not
+    returned. Build every client that uses this module with this function.
+
+    Args:
+        token: Smartsheet API access token.
+        backoff: Pass one to read its ``rate_limit_hits`` afterwards.
+    """
+    client = smartsheet.Smartsheet(
+        token, max_retry_time=backoff or RateLimitAwareBackoff())
+    client.errors_as_exceptions(True)
+    session = client._session
+    session.hooks = {
+        "response": [session.hooks["response"], _as_smartsheet_rate_limit]}
+    # The SDK's transport resends a 429 that has a Retry-After header once by
+    # itself, unlogged and on top of the waits above. 413 and 503 keep that.
+    transport_retry = session.get_adapter("https://").max_retries
+    transport_retry.RETRY_AFTER_STATUS_CODES = frozenset({413, 503})
+    return client
 
 
 def smartsheet_call_with_retry(
@@ -322,8 +422,10 @@ def smartsheet_call_with_retry(
         *args / **kwargs: Forwarded to ``func`` unchanged.
         label: Human-readable tag for the retry log lines.
         max_attempts: Total attempts (initial call + retries).
-        max_total_sleep: Hard ceiling (seconds) on cumulative backoff across
-            all retries. The next backoff that would breach it ends the loop.
+        max_total_sleep: Ceiling (seconds) on the sleep so far, this
+            helper's backoffs and the SDK's 429 waits together. The next
+            backoff that would breach it ends the loop. It does not cut
+            short a 429 wait inside the attempt that is running.
 
     Returns:
         Whatever ``func`` returns on the first successful attempt.
@@ -335,12 +437,28 @@ def smartsheet_call_with_retry(
         immediately too: ``RateLimitAwareBackoff`` has already waited.
     """
     slept = 0.0
+    waited_before = _rate_limit_seconds_waited()
     last_exc: BaseException | None = None
     for attempt in range(1, max_attempts + 1):
         try:
             return raise_if_malformed(func(*args, **kwargs))
         except ss_exc.RateLimitExceededError:
             raise  # RateLimitAwareBackoff already waited inside the SDK.
+        except json.JSONDecodeError as exc:
+            # Greptile review (PR #128): the SDK raises this for ANY
+            # status whose application/json body is empty or not JSON,
+            # so handle it by status. A 429 never gets here: see
+            # build_smartsheet_client.
+            status = json_error_http_status(exc)
+            if not (
+                status is None
+                or 200 <= status <= 299
+                or status in _RETRYABLE_HTTP_STATUS
+            ):
+                raise  # Permanent status (e.g. 403): fail fast.
+            last_exc = exc
+            backoff = float(2 ** (attempt - 1)) + _jitter()
+            kind = f"JSONDecodeError http={status}"
         except _TRANSIENT_EXC as exc:
             last_exc = exc
             backoff = float(2 ** (attempt - 1)) + _jitter()  # 1-2, 2-3, 4-5
@@ -372,7 +490,8 @@ def smartsheet_call_with_retry(
         # Optional for mypy and documents that invariant.
         assert last_exc is not None
         # A transient failure was caught. Stop if out of attempts or budget.
-        if attempt >= max_attempts or slept + backoff > max_total_sleep:
+        total_sleep = slept + _rate_limit_seconds_waited() - waited_before
+        if attempt >= max_attempts or total_sleep + backoff > max_total_sleep:
             logging.warning(
                 "⚠️ %s: giving up after %d attempt(s) (%s)",
                 label,
@@ -405,22 +524,6 @@ def is_cell_limit_error(exc: BaseException) -> bool:
         isinstance(exc, ss_exc.ApiError)
         and _api_error_code(exc) == CELL_LIMIT_API_CODE
     )
-
-
-def as_rate_limit_error(
-    exc: BaseException,
-) -> ss_exc.RateLimitExceededError | None:
-    """Return ``exc`` as a ``RateLimitExceededError`` if it is a 429.
-
-    The SDK names the error from the JSON body's 4003 code. A 429 without
-    that code (an HTML page from a gateway, for example) arrives as a plain
-    ``ApiError`` that was never waited out, so check the HTTP status too.
-    """
-    if isinstance(exc, ss_exc.RateLimitExceededError):
-        return exc
-    if isinstance(exc, ss_exc.ApiError) and _http_status_code(exc) == 429:
-        return ss_exc.RateLimitExceededError(exc.error, exc.message)
-    return None
 
 
 def get_sheet_paged(
