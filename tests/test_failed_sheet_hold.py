@@ -907,6 +907,88 @@ class EndToEndHoldTests(unittest.TestCase):
         self.assertEqual(
             {wr: self.world.names(wr) for wr in ALL_WRS}, before)
 
+    def test_incremental_run_without_any_row_is_not_a_no_change_run(
+        self,
+    ) -> None:
+        for failed in ({SHEET_B}, {SHEET_A, SHEET_B, SHEET_C}):
+            with self.subTest(failed=sorted(failed)):
+                self.world = World()
+                self._baseline()
+                before = {wr: self.world.names(wr) for wr in ALL_WRS}
+                for sheet in failed:  # no saved version: read in full
+                    self.world.registry[sheet]["last_sheet_version"] = None
+                self.world.broken |= failed
+                run = self.run_once(incremental=True)
+                self.assertIn("PHASE 2a/2b complete", run.text)
+                self.assertEqual(run.exit_code, 1)
+                self.assertIn("No valid data rows found", run.text)
+                self.assertIn(
+                    f"{len(failed)} source sheet(s) failed every read",
+                    run.text)
+                self.assertIn(
+                    "::warning title=Billing files held", run.stdout)
+                self.assertEqual(run.checkin, MonitorStatus.ERROR)
+                self.assertEqual(self.world.ledger[0]["status"], "failed")
+                self.assertEqual(
+                    {wr: self.world.names(wr) for wr in ALL_WRS}, before)
+
+    def test_incremental_run_with_no_change_still_ends_green(self) -> None:
+        self._baseline()
+        run = self.run_once(incremental=True)
+        self.assertIn("PHASE 2a/2b complete: 0 delta row(s)", run.text)
+        self.assertEqual(run.exit_code, 0)
+        self.assertEqual(run.uploaded, [])
+        self.assertNotIn("No valid data rows found", run.text)
+        self.assertEqual(run.checkin, MonitorStatus.OK)
+
+    def test_incremental_partial_read_holds_every_file_of_the_sheet(
+        self,
+    ) -> None:
+        # The partial rows are saved before the hold is decided. They cover
+        # WR_B only; the rows on file must still hold WR_SHARED too.
+        self._baseline()
+        before = {wr: self.world.names(wr) for wr in (WR_B, WR_SHARED)}
+        self._change_all()
+        self.world.registry[SHEET_B]["last_sheet_version"] = None
+        price = self.world.sheets[SHEET_B][1]["Units Total Price"]
+        real, saved = fetch.parse_price, []
+
+        def parse(value: Any) -> float:
+            if value == price:
+                raise ValueError("bad row")
+            return real(value)
+
+        def record(sheet: int, _run: str, bucket: list) -> dict[str, Any]:
+            if sheet == SHEET_B:
+                saved.append({r["Work Request #"] for r in bucket})
+            return write(sheet, _run, bucket)
+
+        writer = self.world.memory_writer()
+        write = writer.upsert_rows_bulk_result.side_effect
+        writer.upsert_rows_bulk_result.side_effect = record
+        with mock.patch.object(fetch, "parse_price", parse):
+            run = self.run_once(incremental=True, _mem_writer=writer)
+        self.assertIn("PHASE 2a/2b complete", run.text)
+        self.assertEqual(saved, [{WR_B}])
+        self.assertEqual(run.uploaded, [WR_A, WR_C])
+        self.assertEqual(
+            {wr: self.world.names(wr) for wr in before}, before)
+        self.assertEqual(run.checkin, MonitorStatus.ERROR)
+        recovered = self.run_once(incremental=True)
+        self.assertEqual(recovered.uploaded, [WR_SHARED])
+
+    def test_saving_rows_never_removes_a_recorded_row(self) -> None:
+        # Why a partial save cannot narrow the hold (and what the fake
+        # "row_state" above copies).
+        sql = (Path(__file__).parents[1] / "pipeline_memory"
+               / "schema.sql").read_text(encoding="utf-8")
+        body = sql.split(
+            "CREATE OR REPLACE FUNCTION pipeline_memory.upsert_rows_bulk("
+        )[1].split("$$;")[0]
+        body = re.sub(r"--[^\n]*", "", body)
+        self.assertIn("ON CONFLICT (sheet_id, row_id) DO UPDATE", body)
+        self.assertNotRegex(body, r"(?i)\b(DELETE|TRUNCATE)\b")
+
 
 class FetchSecondTryTests(unittest.TestCase):
     """``get_all_source_rows`` against the in-memory Smartsheet."""

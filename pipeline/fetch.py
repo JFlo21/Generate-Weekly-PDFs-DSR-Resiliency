@@ -82,8 +82,9 @@ _RATES_FINGERPRINT: str = ''   # rebound inside get_all_source_rows via `global`
 
 # Fingerprint of the parsed rate tables the most recent
 # ``get_all_source_rows()`` call priced rows with ('' = unknown). Taken
-# where they are loaded, inside ``rate_loading_scope()``, so a loader's
-# ERROR log can never carry source rows to Sentry as frame locals.
+# right after ``rate_loading_scope()`` closes. It needs no scope of its
+# own: a failure is caught here and logged as a WARNING with the exception
+# type only, and Sentry makes events from ERROR logs.
 _LAST_RATE_TABLES_FP: str = ''
 
 

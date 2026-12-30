@@ -10351,7 +10351,8 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
 - Reports: the end-of-run line is a WARNING plus a tagged Sentry message
   (`error_location=failed_sheet_hold`, frames scrubbed). RULE - no `logging.error` from `main()`'s
   call tree for this: the logging integration would attach `all_rows` as frame locals.
-- A run with zero rows still raises "No valid data rows found" (red), after naming the sheets.
+- A run with zero rows still raises "No valid data rows found" (red), after naming the sheets. The
+  exception for an incremental run with no change does not apply when a sheet failed every read.
 - A held group gets no freeze, workbook, upload, hash or skip confirmation, so it stays
   regeneration debt. A group of a held WR whose hash is unchanged is skipped as usual but gets no
   audit snapshot either: the week's totals would come from the rows that are left. `RESET_*` purge and the displaced-correction pass are skipped; sheet-wide

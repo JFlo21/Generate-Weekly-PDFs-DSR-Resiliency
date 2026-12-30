@@ -3962,6 +3962,10 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                     _phase2_result.get("candidate_pairs") or _mem_affected
                 )
                 _incremental_empty_affected_run = not _mem_candidate_pairs
+                # A sheet that failed every read may hide a change, so
+                # this is not a no-change run (Copilot, PR #468).
+                if _fetch.get_last_full_read_failed_sheet_ids():
+                    _incremental_empty_affected_run = False
                 _mem_sheets_written = _mem_result["sheets_written"]
                 _mem_sheets_errored = _mem_result["sheets_errored"]
                 _mem_rows_sent = _mem_result["rows_sent"]
@@ -4047,8 +4051,11 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             ]
             _corr_held_rows = []
 
-        # Decide which billing files a failed source sheet feeds. Before
-        # the memory write, so the saved rows are still the last run's.
+        # Decide which billing files a failed source sheet feeds. In full
+        # mode this is before the memory write. In incremental mode the
+        # write already happened, which cannot narrow the hold: it only
+        # adds or updates rows, and the saved rows are used only when the
+        # sheet has not changed since its last complete read.
         _src_rules = "" if TEST_MODE else _fsh.rules_fingerprint()
         if not TEST_MODE:
             _src_hold = _fsh.resolve_hold_scope(
