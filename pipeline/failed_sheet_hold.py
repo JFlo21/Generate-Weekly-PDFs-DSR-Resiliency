@@ -143,6 +143,7 @@ def rules_fingerprint() -> str:
             bool(engine.SUBCONTRACTOR_RATE_RECALC_PREACCEPTANCE_ENABLED),
             bool(engine.SUBCONTRACTOR_RATE_VARIANTS_ENABLED),
             sorted(str(s) for s in engine.SUBCONTRACTOR_SHEET_IDS),
+            sorted(str(s) for s in engine._FOLDER_DISCOVERED_SUB_IDS),
             sorted(str(s) for s in engine._FOLDER_DISCOVERED_ORIG_IDS),
         ]
         digest.update(json.dumps(settings).encode())

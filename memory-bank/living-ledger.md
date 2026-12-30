@@ -10353,12 +10353,15 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   call tree for this: the logging integration would attach `all_rows` as frame locals.
 - A run with zero rows still raises "No valid data rows found" (red), after naming the sheets.
 - A held group gets no freeze, workbook, upload, hash or skip confirmation, so it stays
-  regeneration debt. `RESET_*` purge and the displaced-correction pass are skipped; sheet-wide
+  regeneration debt. A group of a held WR whose hash is unchanged is skipped as usual but gets no
+  audit snapshot either: the week's totals would come from the rows that are left. `RESET_*` purge and the displaced-correction pass are skipped; sheet-wide
   cleanup leaves held WRs alone (`held_wrs`), or is skipped when the scope is everything.
 - RULE - a finally failed sheet must not save this run's `Sheet.version`: a partial read would look
   unchanged next run. A sheet proven current keeps its recorded version so a repeat failure stays
   scoped (`registry_versions`; not under `RUN_MEMORY_INCREMENTAL_ENABLED`, where a NULL version is
   what forces the full re-read). Its stored read times are written back too (`registry_read_times`).
+- RULE - rate files load inside `observability.rate_loading_scope()`. In incremental mode the fetch
+  runs twice, so a loader's plain `logging.error` could carry the first read's rows to Sentry.
 - RULE - an over-limit sheet still unread after the second try stops the run, whichever error the
   second try raised.
 - RULE - new code that generates, replaces or deletes an attachment must respect `_src_hold`.

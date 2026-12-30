@@ -68,6 +68,7 @@ from pipeline.utils import (
 )
 from pipeline.observability import (
     _redact_exception_message,
+    rate_loading_scope,
     sentry_add_breadcrumb,
     sentry_capture_sheet_over_cell_limit,
     sentry_capture_with_context,
@@ -81,8 +82,8 @@ _RATES_FINGERPRINT: str = ''   # rebound inside get_all_source_rows via `global`
 
 # Fingerprint of the parsed rate tables the most recent
 # ``get_all_source_rows()`` call priced rows with ('' = unknown). Taken
-# where they are loaded, before any row is in memory, so a loader's ERROR
-# log can never carry source rows to Sentry as frame locals.
+# where they are loaded, inside ``rate_loading_scope()``, so a loader's
+# ERROR log can never carry source rows to Sentry as frame locals.
 _LAST_RATE_TABLES_FP: str = ''
 
 
@@ -562,14 +563,18 @@ def get_all_source_rows(client, source_sheets):
     with _LAST_FULL_READ_FAILED_LOCK:
         _LAST_FULL_READ_FAILED_SHEET_IDS.clear()
     global_row_counter = 0
-    original_rates = load_contract_rates(OLD_RATES_CSV)
     # Load new rate versions if rate cutoff is configured
     global _RATES_FINGERPRINT
     _rate_cu_to_group = {}
     _rate_new_primary = {}
     _rate_new_arrowhead = {}
-    if RATE_CUTOFF_DATE:
-        _rate_cu_to_group, _rate_new_primary, _rate_new_arrowhead, _RATES_FINGERPRINT = load_rate_versions()
+    with rate_loading_scope():
+        original_rates = load_contract_rates(OLD_RATES_CSV)
+        if RATE_CUTOFF_DATE:
+            (
+                _rate_cu_to_group, _rate_new_primary,
+                _rate_new_arrowhead, _RATES_FINGERPRINT,
+            ) = load_rate_versions()
     _record_rate_tables(
         original_rates, _rate_cu_to_group, _rate_new_primary)
     exclusion_counts = {

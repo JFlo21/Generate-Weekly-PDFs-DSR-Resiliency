@@ -12,6 +12,7 @@ import contextlib
 import datetime
 import io
 import logging
+import os
 import re
 import sys
 import tempfile
@@ -64,12 +65,27 @@ COLUMNS = {
     "Work Type": 11, "Customer Name": 12, "Scope #": 13,
 }
 WR_RE = re.compile(r"WR_(\d+)_")
+WEEK = "2026-07-26"
+PPP_ROWS = 1_000_000  # added to a target row id on the PPP sheet
+
+
+def _sentry_client(events: list[Any]) -> Any:
+    """A Sentry client set up like production that keeps its events."""
+    return sentry_sdk.Client(
+        dsn="https://key@example.invalid/1",
+        transport=lambda event: None,
+        before_send=lambda event, _hint: events.append(
+            observability._scrub_sheet_drop_frame_vars(event)),
+        attach_stacktrace=True, include_local_variables=True,
+        integrations=[LoggingIntegration(
+            level=logging.INFO, event_level=logging.ERROR)],
+    )
 
 
 class World:
     """In-memory Smartsheet plus the saved state between runs."""
 
-    def __init__(self) -> None:
+    def __init__(self, ppp: int | None = None) -> None:
         self.sheets: dict[int, list[dict[str, Any]]] = {
             SHEET_A: [], SHEET_B: [], SHEET_C: [],
         }
@@ -80,11 +96,15 @@ class World:
         self.unsaved: set[int] = set()
         self.limited_to: set[int] | None = None
         self.after_discovery: Any = None
-        self.ppp: int | None = None
+        self.ppp = ppp
+        self.no_mapping = False
+        self.audit_on = False
         self.reads: list[int] = []
         self.attachments: dict[int, list[NS]] = {
-            int(wr): [] for wr in ALL_WRS
+            int(wr) + offset: [] for wr in ALL_WRS
+            for offset in (0, PPP_ROWS)
         }
+        self.saved_rows: set[int] = set()
         self._next_id = 1
         # Supabase
         self.registry: dict[int, dict[str, Any]] = {}
@@ -108,7 +128,7 @@ class World:
         row_id = self.new_id()
         self.sheets[sheet].append({
             "id": row_id, "Work Request #": wr,
-            "Weekly Reference Logged Date": "2026-07-26",
+            "Weekly Reference Logged Date": WEEK,
             "Snapshot Date": "2026-07-21", "CU": "ZZ-1", "Quantity": 2,
             "Units Total Price": f"${50 + row_id}.00",
             "Units Completed?": True,
@@ -121,9 +141,10 @@ class World:
     # -- Smartsheet ------------------------------------------------------
     def get_sheet(self, sheet_id: int, **kw: Any) -> NS:
         if sheet_id in (TARGET, self.ppp):
+            offset = PPP_ROWS if sheet_id == self.ppp else 0
             return NS(
                 columns=[NS(id=1, title="Work Request #")],
-                rows=[NS(id=int(wr), cells=[
+                rows=[NS(id=int(wr) + offset, cells=[
                     NS(column_id=1, value=wr, display_value=wr)
                 ]) for wr in ALL_WRS],
             )
@@ -136,9 +157,11 @@ class World:
             raise RuntimeError("temporary failure")
         if sheet_id in self.broken:
             raise RuntimeError("still failing")
+        if kw.get("if_version_after") == self.live_version[sheet_id]:
+            return NS(version=self.live_version[sheet_id], rows=None)
         return NS(version=self.live_version[sheet_id], rows=[
             NS(id=row["id"], modified_at=None, cells=[
-                NS(column_id=cid, value=row[name], display_value=None)
+                NS(column_id=cid, value=row.get(name), display_value=None)
                 for name, cid in COLUMNS.items()
             ]) for row in self.sheets[sheet_id]
         ])
@@ -211,7 +234,12 @@ class World:
         reader.get_sheet_watermarks.side_effect = lambda _ids: {
             sid: dict(row) for sid, row in self.registry.items()
         }
-        reader.get_last_run_ledger_status.return_value = None
+        reader.get_last_run_ledger_status.side_effect = (
+            lambda: self.ledger[0] if self.ledger else None)
+        reader.map_affected_to_sheets.side_effect = lambda pairs: {
+            sid for sid, wrs in self.row_state.items()
+            if not self.no_mapping and wrs & {wr for wr, _week in pairs}
+        }
         reader.get_recent_run_ledger_rows.side_effect = (
             lambda _n: list(self.ledger))
         reader.get_group_state_attachments_by_wr.return_value = {}
@@ -226,7 +254,11 @@ class World:
                         "rows_errored": len(bucket)}
             self.row_state.setdefault(sheet_id, set()).update(
                 str(r["Work Request #"]) for r in bucket)
-            return {"status": "ok", "affected": set(), "rows_errored": 0}
+            new = {
+                (str(r["Work Request #"]), WEEK) for r in bucket
+                if r["__row_id"] not in self.saved_rows}
+            self.saved_rows.update(r["__row_id"] for r in bucket)
+            return {"status": "ok", "affected": new, "rows_errored": 0}
 
         def registry(sheets: list, _run: str, _kind: Any, versions: dict,
                      capture_times: dict, **_kw: Any) -> None:
@@ -259,6 +291,8 @@ class World:
         writer.run_ledger_start.return_value = True
         writer.UPSERT_CONFIRMED_STATUSES = (
             mem_writer.UPSERT_CONFIRMED_STATUSES)
+        writer._sanitized_wr = mem_writer._sanitized_wr
+        writer._coerce_date = mem_writer._coerce_date
         writer.upsert_rows_bulk_result.side_effect = rows
         writer.upsert_sheet_registry.side_effect = registry
         writer.upsert_group_state.side_effect = groups
@@ -273,7 +307,10 @@ class EndToEndHoldTests(unittest.TestCase):
         self.addCleanup(discovery._set_last_discovery_skip_sids, [])
         self.world = World()
 
-    def run_once(self, **overrides: Any) -> NS:
+    def run_once(
+        self, *, incremental: bool = False,
+        engine: dict[str, Any] | None = None, **overrides: Any,
+    ) -> NS:
         """One full pipeline run; what it uploaded, logged, reported."""
         from pipeline import orchestrate as orch
 
@@ -283,7 +320,7 @@ class EndToEndHoldTests(unittest.TestCase):
         world.reads.clear()
         world.recorded_wr_reads.clear()
         audit = mock.MagicMock()
-        audit.any_flag_enabled.return_value = False
+        audit.any_flag_enabled.return_value = world.audit_on
         audit.lookup_group_hash.return_value = None
         checkin, stdout = mock.MagicMock(), io.StringIO()
         alert = mock.MagicMock()
@@ -292,7 +329,7 @@ class EndToEndHoldTests(unittest.TestCase):
             (config, "TEST_MODE", False), (gwp, "TEST_MODE", False),
             (orch, "API_TOKEN", "fake-token"),
             (gwp, "SENTRY_DSN", "https://key@example.invalid/1"),
-            (gwp, "BILLING_AUDIT_AVAILABLE", False),
+            (gwp, "BILLING_AUDIT_AVAILABLE", world.audit_on),
             (gwp, "_billing_audit_writer", audit),
             (gwp, "RATE_CUTOFF_DATE", None),
             (gwp, "TARGET_SHEET_ID", TARGET),
@@ -302,6 +339,7 @@ class EndToEndHoldTests(unittest.TestCase):
             (orch, "SKIP_UPLOAD", False), (orch, "PARALLEL_WORKERS", 1),
             (orch, "RUN_MEMORY_WRITE_ENABLED", True),
             (orch, "GITHUB_ACTIONS_MODE", True),
+            (orch, "RUN_MEMORY_INCREMENTAL_ENABLED", incremental),
             (orch, "_mem_writer", world.memory_writer()),
             (orch, "_mem_reader", world.memory_reader()),
             (orch, "capture_checkin", checkin),
@@ -309,9 +347,13 @@ class EndToEndHoldTests(unittest.TestCase):
             (fsh, "sentry_capture_failed_sheet_hold", alert),
         ]
         values += [(orch, name, value) for name, value in overrides.items()]
+        values += [(gwp, *item) for item in (engine or {}).items()]
         with contextlib.ExitStack() as stack:
             out = stack.enter_context(tempfile.TemporaryDirectory())
             stack.enter_context(golden.pinned_env(output_folder=out))
+            if incremental:
+                stack.enter_context(mock.patch.dict(
+                    os.environ, {"EXECUTION_TYPE": "production_frequent"}))
             for module, name, value in values:
                 stack.enter_context(mock.patch.object(module, name, value))
             stack.enter_context(mock.patch.object(
@@ -329,6 +371,10 @@ class EndToEndHoldTests(unittest.TestCase):
                     orch.main()
                 except SystemExit as exc:
                     exit_code = exc.code
+        audited: dict[str, set[int]] = {}
+        for call in audit.emit_run_fingerprint.call_args_list:
+            audited.setdefault(call.kwargs["wr"], set()).add(
+                call.kwargs["total_count"])
         uploaded = sorted(
             WR_RE.match(a.name).group(1)  # type: ignore[union-attr]
             for atts in world.attachments.values() for a in atts
@@ -337,6 +383,10 @@ class EndToEndHoldTests(unittest.TestCase):
             uploaded=uploaded,
             built=sorted(str(c.args[1][0]["Work Request #"])
                          for c in excel.call_args_list),
+            row_counts={
+                str(c.args[1][0]["Work Request #"]): len(c.args[1])
+                for c in excel.call_args_list},
+            audited=audited,
             records=logs.records,
             text="\n".join(r.getMessage() for r in logs.records),
             stdout=stdout.getvalue(),
@@ -432,7 +482,7 @@ class EndToEndHoldTests(unittest.TestCase):
     ) -> None:
         from pipeline import orchestrate as orch
 
-        self.world.ppp = TARGET + 1
+        self.world = World(ppp=TARGET + 1)
         with mock.patch.object(
             orch, "cleanup_untracked_sheet_attachments",
         ) as cleanup:
@@ -445,6 +495,198 @@ class EndToEndHoldTests(unittest.TestCase):
             self.world.broken.add(SHEET_B)
             self.run_once()
             cleanup.assert_not_called()
+
+    # -- Copilot review of f465cb7 (PR #468), one group per finding -------
+    def test_rate_file_error_never_carries_rows_to_sentry(self) -> None:
+        # Finding 1. The rate file has no "Compatible Unit Group" column.
+        # An incremental run loads the rates a second time, while the rows
+        # of its first read are in the calling frame.
+        for incremental in (False, True):
+            with self.subTest(incremental=incremental), (
+                tempfile.TemporaryDirectory()
+            ) as tmp:
+                self.world = World()
+                self._baseline()
+                self._change_all()
+                rates = Path(tmp) / "old.csv"
+                rates.write_text(
+                    "CU,Install Price,Removal Price,Transfer Price\n"
+                    "ZZ-9,1,1,1\n", encoding="utf-8")
+                events: list[Any] = []
+                with mock.patch.object(
+                    fn, "mapping_enabled", return_value=False,
+                ), mock.patch.object(
+                    fetch, "OLD_RATES_CSV", str(rates),
+                ), mock.patch.object(
+                    pricing, "OLD_RATES_CSV", str(rates),
+                ), sentry_sdk.isolation_scope() as iso:
+                    iso.set_client(_sentry_client(events))
+                    run = self.run_once(
+                        incremental=incremental,
+                        engine={
+                            "RATE_CUTOFF_DATE": datetime.date(2031, 1, 1)})
+                sent = [e for e in events if "for mapping" in repr(
+                    e.get("logentry"))]
+                self.assertEqual(len(sent), 1)
+                self.assertIn("build_cu_to_group_mapping", repr(sent))
+                self.assertNotIn("Pat Example", repr(sent))
+                self.assertEqual(
+                    "PHASE 2a/2b complete" in run.text, incremental)
+
+    def test_new_folder_sheet_makes_a_record_untrusted(self) -> None:
+        # Finding 2. Sheet B is in the static subcontractor list all along
+        # and only the folder listing changes.
+        with mock.patch.object(
+            discovery, "SUBCONTRACTOR_SHEET_IDS", {SHEET_B},
+        ), mock.patch.object(
+            discovery, "_FOLDER_DISCOVERED_SUB_IDS", set(),
+        ):
+            self._baseline()
+            self.world.add_row(SHEET_C, WR_C)
+            self.world.broken.add(SHEET_B)
+            with mock.patch.object(
+                discovery, "_FOLDER_DISCOVERED_SUB_IDS", {SHEET_B},
+            ):
+                run = self.run_once()
+        self.assertEqual(run.uploaded, [])
+        self.assertIn("rates, settings or code changed", run.text)
+
+    def test_incremental_fallback_reads_the_failed_sheet_again(self) -> None:
+        # Finding 3. Sheet B fails the first read, then PHASE 2a gives up.
+        # The full read that follows decides: its result replaces every
+        # row, so a sheet it reads is complete and one it cannot is held.
+        from pipeline import orchestrate as orch
+
+        real = orch._run_memory_write_phase
+
+        def gives_up(how: str) -> Any:
+            calls: list[int] = []
+
+            def write(*args: Any) -> dict[str, Any]:
+                calls.append(1)
+                if len(calls) > 1:
+                    return real(*args)
+                self.assertEqual(
+                    fetch.get_last_full_read_failed_sheet_ids(), {SHEET_B})
+                if how == "raises":
+                    raise RuntimeError("memory down")
+                result = real(*args)
+                if how == "unconfirmed":
+                    result["memory_confirmed"] = False
+                return result
+            return write
+
+        for how in ("raises", "unconfirmed", "no sheets mapped"):
+            for recovers in (True, False):
+                with self.subTest(how, recovers=recovers):
+                    world = self.world = World()
+                    self._baseline()
+                    self._change_all()
+                    # No saved version: read whole in PHASE 2a.
+                    world.registry.pop(SHEET_B)
+                    if recovers:
+                        world.add_row(SHEET_B, WR_B)
+                        world.fail_next[SHEET_B] = 2
+                    else:
+                        world.broken.add(SHEET_B)
+                    world.no_mapping = how == "no sheets mapped"
+                    run = self.run_once(
+                        incremental=True,
+                        _run_memory_write_phase=gives_up(how))
+                    self.assertIn("fell back to full mode", run.text)
+                    if recovers:
+                        self.assertEqual(run.uploaded, ALL_WRS)
+                        self.assertEqual(run.row_counts, {
+                            WR_A: 2, WR_B: 2, WR_SHARED: 3, WR_C: 2})
+                        self.assertEqual(run.checkin, MonitorStatus.OK)
+                    else:
+                        self.assertEqual(run.uploaded, [WR_A, WR_C])
+                        self.assertEqual(run.checkin, MonitorStatus.ERROR)
+
+    def test_unchanged_hash_on_part_of_the_rows_is_not_final(self) -> None:
+        # Finding 4. Sheet B's first row for WR_SHARED is missing, so the
+        # rows that are left hash like the published file.
+        for seen_before in (False, True):
+            for incremental in (False, True):
+                with self.subTest(
+                    seen_before=seen_before, incremental=incremental,
+                ):
+                    world = self.world = World()
+                    world.sheets[SHEET_B] = [
+                        r for r in world.sheets[SHEET_B]
+                        if r["Work Request #"] != WR_SHARED]
+                    self._baseline()
+                    before = world.names(WR_SHARED)
+                    world.add_row(SHEET_B, WR_SHARED)
+                    if seen_before:
+                        # Sheet A fails: B's row is saved, the file waits.
+                        world.broken = {SHEET_A}
+                        self.assertEqual(self.run_once().uploaded, [])
+                    world.broken = {SHEET_B}
+                    failed = self.run_once()
+                    self.assertIn(
+                        "Skip (unchanged + attachment exists) primary WR "
+                        + WR_SHARED, failed.text)
+                    self.assertEqual(failed.uploaded, [])
+                    self.assertEqual(world.names(WR_SHARED), before)
+                    world.broken = set()
+                    clean = self.run_once(incremental=incremental)
+                    self.assertEqual(
+                        "PHASE 2a/2b complete" in clean.text, incremental)
+                    self.assertEqual(clean.uploaded, [WR_SHARED])
+                    self.assertEqual(clean.row_counts, {WR_SHARED: 2})
+
+    def test_unchanged_file_records_no_audit_from_part_of_the_rows(
+        self,
+    ) -> None:
+        # Finding 4, side effect. WR_SHARED has a primary file (sheet A)
+        # and a VAC crew file (sheet B). With B missing, the unchanged
+        # primary file must not record the week as if A were all of it.
+        vac = {
+            "VAC Crew Helping?": 21, "Vac Crew Completed Unit?": 22,
+            "VAC Crew Dept #": 23, "Vac Crew Job #": 24,
+        }
+        with mock.patch.dict(COLUMNS, vac):
+            for row in self.world.sheets[SHEET_B]:
+                if row["Work Request #"] == WR_SHARED:
+                    row.update({
+                        "VAC Crew Helping?": "Vic Example",
+                        "Vac Crew Completed Unit?": True,
+                        "VAC Crew Dept #": "521", "Vac Crew Job #": "J-2",
+                    })
+            self.world.audit_on = True
+            first = self.run_once()
+            self.assertEqual(first.audited[WR_SHARED], {2})
+            self.world.broken.add(SHEET_B)
+            run = self.run_once()
+            self.assertIn(WR_A, run.audited)
+            self.assertNotIn(WR_SHARED, run.audited)
+            self.world.broken.clear()
+            self.assertEqual(self.run_once().audited[WR_SHARED], {2})
+
+    def test_ppp_cleanup_keeps_reduced_files_of_a_failed_sheet(self) -> None:
+        # Finding 5, with the real cleanup and history not kept.
+        self.world = World(ppp=TARGET + 1)
+        world = self.world
+        self._baseline()
+        both = [
+            f"WR_{WR_B}_WeekEnding_072626_{stamp}_ReducedSub_User_"
+            f"Pat_Example_{'a' * 16}.xlsx" for stamp in ("110000", "120000")]
+        row_id = int(WR_B) + PPP_ROWS
+
+        def after_run() -> list[str]:
+            world.attachments[row_id] = [
+                NS(id=world.new_id(), name=name, created_at=None)
+                for name in both]
+            self.run_once(engine={"KEEP_HISTORICAL_WEEKS": False})
+            return [a.name for a in world.attachments[row_id]]
+
+        # Control: with every sheet read, this cleanup deletes the older one.
+        self.assertEqual(after_run(), both[1:])
+        world.broken.add(SHEET_B)
+        self.assertEqual(after_run(), both)  # affected files known
+        world.row_state.pop(SHEET_B)
+        self.assertEqual(after_run(), both)  # affected files unknown
 
     def test_logs_name_the_sheet_and_files_without_wr_in_errors(self) -> None:
         self._baseline()
@@ -945,6 +1187,8 @@ class RulesFingerprintTests(unittest.TestCase):
                 (gwp, "SUBCONTRACTOR_RATE_RECALC_PREACCEPTANCE_ENABLED",
                  not gwp.SUBCONTRACTOR_RATE_RECALC_PREACCEPTANCE_ENABLED),
                 (gwp, "SUBCONTRACTOR_SHEET_IDS", {SHEET_B}),
+                (gwp, "_FOLDER_DISCOVERED_SUB_IDS", {SHEET_B}),
+                (gwp, "_FOLDER_DISCOVERED_ORIG_IDS", {SHEET_B}),
                 (fetch, "_LAST_RATE_TABLES_FP", "other rates"),
                 (fsh, "_REPO_ROOT", code),
             ]
@@ -966,15 +1210,7 @@ class SentryAlertTests(unittest.TestCase):
         # Greptile, PR #468: Foreman Notes mapping is off, so only the
         # event's own tag can remove the caller's local variables.
         events: list[Any] = []
-        client = sentry_sdk.Client(
-            dsn="https://key@example.invalid/1",
-            transport=lambda event: None,
-            before_send=lambda event, _hint: events.append(
-                observability._scrub_sheet_drop_frame_vars(event)),
-            attach_stacktrace=True, include_local_variables=True,
-            integrations=[LoggingIntegration(
-                level=logging.INFO, event_level=logging.ERROR)],
-        )
+        client = _sentry_client(events)
         scope = fsh.HoldScope(fsh.MODE_ALL, frozenset({SHEET_B}))
 
         def caller() -> None:

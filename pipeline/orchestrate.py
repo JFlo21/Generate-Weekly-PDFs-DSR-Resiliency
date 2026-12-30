@@ -5370,17 +5370,23 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                     continue
 
                 # A failed source sheet may feed this file: do not build
-                # it from the rows that are left. An unchanged hash means
-                # the published file is already what these rows give, so
-                # the normal skip below still applies to it. Not
-                # skip-confirmed: it stays regeneration debt, and its
-                # stored hash is untouched, so the next clean run
-                # generates it.
+                # it from the rows that are left. Not skip-confirmed: it
+                # stays regeneration debt, and its stored hash is
+                # untouched, so the next clean run generates it.
+                # An unchanged hash means the published file is already
+                # what these rows give, so the normal skip below applies.
+                # That skip never settles the week: a failed sheet makes
+                # ``_regen_debt_coverage_complete`` False, which carries
+                # every pending pair to the next run.
                 if _src_hold.holds(wr_num) and not _hash_unchanged:
                     _src_held_groups[group_key] = (
                         wr_num, week_raw, variant,
                     )
                     continue
+
+                # No audit snapshot for a Work Request a failed sheet feeds:
+                # the week's totals would come from the rows that are left.
+                # Its rows stay uncached; the next clean run records them.
 
                 # ── Billing audit snapshot: freeze personnel + emit run fingerprint ──
                 # Runs when the group hash has changed/is new, OR when some rows
@@ -5391,6 +5397,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                 if (
                     BILLING_AUDIT_AVAILABLE
                     and not TEST_MODE
+                    and not _src_hold.holds(wr_num)
                     and (not _hash_unchanged or _has_uncached_freeze_candidates)
                     and _billing_audit_writer.any_flag_enabled()
                 ):

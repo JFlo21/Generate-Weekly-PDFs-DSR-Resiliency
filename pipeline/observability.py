@@ -187,6 +187,7 @@ def _strip_frame_vars(event: Any, hint: Any = None) -> Any:
 _FRAME_SCRUB_LOCATIONS = frozenset({
     "discovery_sheet_drop",
     "failed_sheet_hold",
+    "rate_loading",
     "sheet_over_cell_limit",
     "sheet_row_processing",
 })
@@ -248,6 +249,20 @@ def sentry_capture_sheet_drop(sheet_id: object, exc: BaseException) -> None:
             f"({type(exc).__name__})",
             level="error",
         )
+
+
+@contextlib.contextmanager
+def rate_loading_scope() -> Iterator[None]:
+    """Tag every event sent while the rate tables load, so
+    ``before_send_filter`` strips its frame locals.
+
+    The loaders report a bad rate file with a plain ``logging.error``. In
+    incremental mode the fetch runs twice, so the calling frame can already
+    hold source rows (Copilot, PR #468).
+    """
+    with sentry_sdk.new_scope() as scope:
+        scope.set_tag("error_location", "rate_loading")
+        yield
 
 
 def sentry_capture_failed_sheet_hold(message: str) -> None:
