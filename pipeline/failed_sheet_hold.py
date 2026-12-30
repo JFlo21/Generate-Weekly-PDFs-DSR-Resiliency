@@ -114,12 +114,12 @@ def rules_fingerprint() -> str:
     change can make a row billable without an edit on the sheet, so a
     record made under other rules may miss a Work Request. Covers the
     engine's source, the rate tables, the settings the fetch reads and how
-    sheets are classified. Call it after discovery. Returns "" when it
+    sheets are classified. Call it after the fetch. Returns "" when it
     cannot be computed, which never matches a record.
     """
     try:
         import generate_weekly_pdfs as _gwp  # noqa: PLC0415
-        from pipeline import pricing  # noqa: PLC0415
+        from pipeline import fetch, pricing  # noqa: PLC0415
 
         # Any: the sheet-id sets are live proxies mypy cannot see.
         engine: Any = _gwp
@@ -130,19 +130,12 @@ def rules_fingerprint() -> str:
         for path in sources:
             digest.update(str(path.relative_to(_REPO_ROOT)).encode())
             digest.update(hashlib.sha256(path.read_bytes()).digest())
-        # The parsed tables the fetch prices rows with, from its loaders.
-        rates: list[Any] = [
-            pricing.load_contract_rates(pricing.OLD_RATES_CSV),
-            pricing.build_cu_to_group_mapping(pricing.OLD_RATES_CSV),
-            pricing._SUBCONTRACTOR_RATES,
-        ]
-        if engine.RATE_CUTOFF_DATE:
-            rates.append(
-                pricing.load_new_contract_rates(pricing.NEW_RATES_CSV)
-            )
-        digest.update(
-            json.dumps(rates, sort_keys=True, default=str).encode()
-        )
+        # Taken by the fetch when it loaded them; loading them here, with
+        # every source row in the caller's frame, could leak rows to Sentry.
+        rates = fetch.get_last_rate_tables_fingerprint()
+        if not rates:
+            return ""
+        digest.update(rates.encode())
         settings = [
             str(engine.RATE_CUTOFF_DATE),
             bool(engine.RATE_RECALC_SKIP_ORIGINAL_CONTRACT),

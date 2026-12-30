@@ -2346,10 +2346,18 @@ def _run_phase2_incremental(
         narrowed_sheets = [
             s for s in source_sheets if s.get('id') in mapped_sheet_ids
         ]
+        # The second call resets the fetch's failure list; a sheet that
+        # failed the first one must still count as failed (PR #468).
+        _first_failed = (
+            _fetch.get_last_full_read_failed_sheet_ids()
+            if full_read_sources else set()
+        )
         all_rows = (
             get_all_source_rows(client, narrowed_sheets)
             if narrowed_sheets else []
         )
+        if _first_failed:
+            _fetch.keep_full_read_failures(_first_failed)
 
         return {
             "ok": True,

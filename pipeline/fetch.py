@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import collections
 import datetime
+import hashlib
+import json
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -40,6 +42,7 @@ from pipeline.config import (
     PER_CELL_DEBUG_ENABLED,
 )
 from pipeline import foreman_notes as _fn
+from pipeline import pricing
 from pipeline import reporting_corrections as _rc
 from pipeline.types import normalize_helper_value
 from pipeline.retry import (
@@ -75,6 +78,34 @@ logger = logging.getLogger(__name__)
 # ── Live-proxy global (D-01) — served to the facade via __getattr__ ──────────
 # GUARD: do NOT statically re-export this from the facade (see module docstring).
 _RATES_FINGERPRINT: str = ''   # rebound inside get_all_source_rows via `global`
+
+# Fingerprint of the parsed rate tables the most recent
+# ``get_all_source_rows()`` call priced rows with ('' = unknown). Taken
+# where they are loaded, before any row is in memory, so a loader's ERROR
+# log can never carry source rows to Sentry as frame locals.
+_LAST_RATE_TABLES_FP: str = ''
+
+
+def _record_rate_tables(*tables: Any) -> None:
+    global _LAST_RATE_TABLES_FP
+    try:
+        payload = json.dumps(
+            [*tables, pricing._SUBCONTRACTOR_RATES],
+            sort_keys=True, default=str,
+        )
+        _LAST_RATE_TABLES_FP = hashlib.sha256(
+            payload.encode('utf-8')).hexdigest()
+    except Exception as exc:  # noqa: BLE001 - never break a fetch
+        _LAST_RATE_TABLES_FP = ''
+        logging.warning(
+            f"⚠️ Rate tables fingerprint unavailable ({type(exc).__name__})"
+        )
+
+
+def get_last_rate_tables_fingerprint() -> str:
+    """See ``_LAST_RATE_TABLES_FP``."""
+    return _LAST_RATE_TABLES_FP
+
 
 # Phase 10 (MEM-01): per-sheet Sheet.version watermark, captured inside the
 # fetch loop below (the only place a Sheet object is in scope this run).
@@ -153,6 +184,22 @@ def get_last_full_read_failed_sheet_ids() -> set:
     """
     with _LAST_FULL_READ_FAILED_LOCK:
         return set(_LAST_FULL_READ_FAILED_SHEET_IDS)
+
+
+def keep_full_read_failures(sheet_ids: Any) -> None:
+    """Add sheets that failed an EARLIER ``get_all_source_rows()`` call.
+
+    An incremental run calls it twice and each call resets the failure
+    list. A sheet that failed the first call stays failed, even if the
+    second read it: the rows the first call missed never reached run
+    memory, so its version is dropped too and the next run reads it all.
+    """
+    failed = set(sheet_ids)
+    with _LAST_FULL_READ_FAILED_LOCK:
+        _LAST_FULL_READ_FAILED_SHEET_IDS.update(failed)
+    with _LAST_SHEET_VERSIONS_LOCK:
+        for sheet_id in failed:
+            _LAST_SHEET_VERSIONS.pop(sheet_id, None)
 
 
 def _is_auth_api_error(exc: Exception) -> bool:
@@ -523,6 +570,8 @@ def get_all_source_rows(client, source_sheets):
     _rate_new_arrowhead = {}
     if RATE_CUTOFF_DATE:
         _rate_cu_to_group, _rate_new_primary, _rate_new_arrowhead, _RATES_FINGERPRINT = load_rate_versions()
+    _record_rate_tables(
+        original_rates, _rate_cu_to_group, _rate_new_primary)
     exclusion_counts = {
         'missing_work_request': 0,
         'missing_weekly_reference_logged_date': 0,

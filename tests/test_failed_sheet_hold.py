@@ -9,6 +9,7 @@ Work Request numbers are fictional.
 from __future__ import annotations
 
 import contextlib
+import datetime
 import io
 import logging
 import re
@@ -79,6 +80,7 @@ class World:
         self.unsaved: set[int] = set()
         self.limited_to: set[int] | None = None
         self.after_discovery: Any = None
+        self.ppp: int | None = None
         self.reads: list[int] = []
         self.attachments: dict[int, list[NS]] = {
             int(wr): [] for wr in ALL_WRS
@@ -118,7 +120,7 @@ class World:
 
     # -- Smartsheet ------------------------------------------------------
     def get_sheet(self, sheet_id: int, **kw: Any) -> NS:
-        if sheet_id == TARGET:
+        if sheet_id in (TARGET, self.ppp):
             return NS(
                 columns=[NS(id=1, title="Work Request #")],
                 rows=[NS(id=int(wr), cells=[
@@ -296,7 +298,7 @@ class EndToEndHoldTests(unittest.TestCase):
             (gwp, "TARGET_SHEET_ID", TARGET),
             (orch, "TARGET_SHEET_ID", TARGET),
             (gwp, "PRIMARY_CLAIM_ATTRIBUTION_ENABLED", False),
-            (gwp, "SUBCONTRACTOR_PPP_SHEET_ID", None),
+            (gwp, "SUBCONTRACTOR_PPP_SHEET_ID", world.ppp),
             (orch, "SKIP_UPLOAD", False), (orch, "PARALLEL_WORKERS", 1),
             (orch, "RUN_MEMORY_WRITE_ENABLED", True),
             (orch, "GITHUB_ACTIONS_MODE", True),
@@ -424,6 +426,25 @@ class EndToEndHoldTests(unittest.TestCase):
         self.world.broken.add(SHEET_B)
         self.run_once()
         self.assertIn(copy, self.world.names(WR_C))
+
+    def test_no_target_sheet_is_cleaned_when_the_files_are_unknown(
+        self,
+    ) -> None:
+        from pipeline import orchestrate as orch
+
+        self.world.ppp = TARGET + 1
+        with mock.patch.object(
+            orch, "cleanup_untracked_sheet_attachments",
+        ) as cleanup:
+            self._baseline()
+            self.assertEqual(
+                [c.args[1] for c in cleanup.call_args_list],
+                [TARGET, TARGET + 1])
+            cleanup.reset_mock()
+            self.world.row_state.pop(SHEET_B)
+            self.world.broken.add(SHEET_B)
+            self.run_once()
+            cleanup.assert_not_called()
 
     def test_logs_name_the_sheet_and_files_without_wr_in_errors(self) -> None:
         self._baseline()
@@ -704,6 +725,40 @@ class FetchSecondTryTests(unittest.TestCase):
         self.assertNotIn(SHEET_B, fetch.get_last_sheet_versions())
         capture.assert_called_once()
 
+    def test_a_later_call_can_keep_the_earlier_failures(self) -> None:
+        self.world.broken.add(SHEET_B)
+        self.fetch()
+        failed = fetch.get_last_full_read_failed_sheet_ids()
+        self.world.broken.clear()
+        self.fetch()
+        self.assertEqual(fetch.get_last_full_read_failed_sheet_ids(), set())
+        fetch.keep_full_read_failures(failed)
+        self.assertEqual(
+            fetch.get_last_full_read_failed_sheet_ids(), {SHEET_B})
+        self.assertNotIn(SHEET_B, fetch.get_last_sheet_versions())
+        self.assertIn(SHEET_A, fetch.get_last_sheet_versions())
+
+    def test_rate_tables_are_fingerprinted_before_any_row(self) -> None:
+        self.fetch()
+        first = fetch.get_last_rate_tables_fingerprint()
+        self.assertTrue(first)
+        self.fetch()
+        self.assertEqual(fetch.get_last_rate_tables_fingerprint(), first)
+        with mock.patch.object(
+            fetch, "load_contract_rates", return_value={"ZZ-1": 1},
+        ):
+            self.fetch()
+        second = fetch.get_last_rate_tables_fingerprint()
+        versions = ({"ZZ-1": "G"}, {"G": {"install": 1}}, {}, "fp")
+        with mock.patch.object(
+            gwp, "RATE_CUTOFF_DATE", datetime.date(2031, 1, 1),
+        ), mock.patch.object(
+            fetch, "load_rate_versions", return_value=versions,
+        ), mock.patch.object(fetch, "_RATES_FINGERPRINT", ""):
+            self.fetch()
+        third = fetch.get_last_rate_tables_fingerprint()
+        self.assertEqual(len({first, second, third}), 3)
+
     def test_over_limit_sheet_stops_the_run_whatever_fails_second(
         self,
     ) -> None:
@@ -869,6 +924,11 @@ class ResolveScopeTests(unittest.TestCase):
 
 
 class RulesFingerprintTests(unittest.TestCase):
+    def setUp(self) -> None:
+        patcher = mock.patch.object(fetch, "_LAST_RATE_TABLES_FP", "rates")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_stable_and_sensitive_to_each_input(self) -> None:
         base = fsh.rules_fingerprint()
         self.assertTrue(base)
@@ -885,10 +945,7 @@ class RulesFingerprintTests(unittest.TestCase):
                 (gwp, "SUBCONTRACTOR_RATE_RECALC_PREACCEPTANCE_ENABLED",
                  not gwp.SUBCONTRACTOR_RATE_RECALC_PREACCEPTANCE_ENABLED),
                 (gwp, "SUBCONTRACTOR_SHEET_IDS", {SHEET_B}),
-                (pricing, "load_contract_rates", lambda _p: {"ZZ-1": 1}),
-                (pricing, "build_cu_to_group_mapping",
-                 lambda _p: {"ZZ-1": "G"}),
-                (pricing, "_SUBCONTRACTOR_RATES", {"ZZ-1": {"p": 1}}),
+                (fetch, "_LAST_RATE_TABLES_FP", "other rates"),
                 (fsh, "_REPO_ROOT", code),
             ]
             for module, name, value in changes:
@@ -897,19 +954,10 @@ class RulesFingerprintTests(unittest.TestCase):
                 ):
                     self.assertNotEqual(fsh.rules_fingerprint(), base)
 
-    def test_new_rate_table_counts_once_a_cutoff_is_set(self) -> None:
-        with mock.patch.object(gwp, "RATE_CUTOFF_DATE", "2031-01-01"):
-            seen = set()
-            for table in ({"G": {"install": 1}}, {"G": {"install": 2}}):
-                with mock.patch.object(
-                    pricing, "load_new_contract_rates",
-                    return_value=table,
-                ):
-                    seen.add(fsh.rules_fingerprint())
-        self.assertEqual(len(seen), 2)
-
     def test_failure_is_empty_not_an_error(self) -> None:
         with mock.patch.object(fsh, "_REPO_ROOT", Path("/nonexistent")):
+            self.assertEqual(fsh.rules_fingerprint(), "")
+        with mock.patch.object(fetch, "_LAST_RATE_TABLES_FP", ""):
             self.assertEqual(fsh.rules_fingerprint(), "")
 
 
