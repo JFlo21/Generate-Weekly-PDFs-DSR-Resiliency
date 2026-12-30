@@ -16,6 +16,7 @@ from generate_weekly_pdfs import (
     discover_source_sheets, get_all_source_rows, 
     parse_price, is_checked, excel_serial_to_date
 )
+from pipeline.retry import RateLimitAwareBackoff
 
 # Enable comprehensive diagnostics
 os.environ['TEST_MODE'] = 'true'
@@ -41,7 +42,8 @@ def analyze_pricing_issues():
             analyze_filtering_logic()
             return
         
-        client = smartsheet.Smartsheet(API_TOKEN)
+        client = smartsheet.Smartsheet(
+            API_TOKEN, max_retry_time=RateLimitAwareBackoff())
         client.errors_as_exceptions(True)
         
         source_sheets = discover_source_sheets(client)

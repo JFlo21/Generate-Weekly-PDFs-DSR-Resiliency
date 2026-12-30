@@ -169,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
             excel_serial_to_date,
             is_checked,
         )
+        from pipeline.retry import RateLimitAwareBackoff
         import smartsheet  # type: ignore
     except Exception as exc:
         logging.error(
@@ -182,7 +183,8 @@ def main(argv: list[str] | None = None) -> int:
         logging.error("❌ SMARTSHEET_API_TOKEN is not set.")
         return 4
 
-    ss_client = smartsheet.Smartsheet(token)
+    ss_client = smartsheet.Smartsheet(
+        token, max_retry_time=RateLimitAwareBackoff())
     ss_client.errors_as_exceptions(True)
 
     logging.info("🔎 Discovering source sheets …")
