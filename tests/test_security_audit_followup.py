@@ -2823,10 +2823,8 @@ class TestPppCleanupUntrackedAttachments(unittest.TestCase):
     def test_ppp_invocation_passes_shared_cleanup_cache(self):
         src = self._read_source()
         # Both invocations pass attachment_cache=_cleanup_cache —
-        # consistent cache semantics across both passes (the
-        # variable's value depends on the _upload_tasks branch:
-        # None when uploads ran, the prefetch dict when no
-        # uploads ran).
+        # consistent cache semantics across both passes (one live
+        # bulk listing per sheet, read after the uploads).
         # Count ``attachment_cache=_cleanup_cache`` — must appear
         # at least twice (TARGET + PPP).
         self.assertGreaterEqual(

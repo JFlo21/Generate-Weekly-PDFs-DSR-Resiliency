@@ -12,7 +12,8 @@ Smartsheet SDK does not itself drive to success:
   * the typed ``should_retry`` exceptions (ServerTimeout 4002, Maintenance
     4001, UnexpectedShouldRetry 4004) for the case where the SDK's own retry
     window is exhausted
-  * ``RateLimitExceededError`` 4003 (back off long, do not hammer)
+  * ``RateLimitExceededError`` 4003 is waited out by ``RateLimitAwareBackoff``
+    inside the SDK (about 60s), and not retried again by the helper
   * network drops detected by class name (RemoteDisconnected, Timeout, …)
   * ``json.JSONDecodeError`` — a 5xx labelled application/json whose body is
     not JSON, which escapes the SDK's response logger (PR #128)
@@ -47,6 +48,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from pipeline.retry import (  # noqa: E402
     MalformedResponseError,
+    RateLimitAwareBackoff,
     smartsheet_call_with_retry,
 )
 from pipeline.upload import (  # noqa: E402
@@ -191,30 +193,15 @@ def test_raises_after_exhausting_attempts_on_status_503():
     assert func.call_count == 4  # all attempts used
 
 
-def test_rate_limit_uses_long_backoff_schedule():
+def test_rate_limit_is_not_retried_again_by_the_helper():
+    # RateLimitAwareBackoff already waited inside the SDK; retrying here too
+    # would multiply the requests sent while over the limit.
     func = mock.Mock(side_effect=_rate_limit_error())
     with mock.patch("pipeline.retry.time.sleep") as slept:
         with pytest.raises(ss_exc.RateLimitExceededError):
-            smartsheet_call_with_retry(func, max_attempts=4,
-                                       max_total_sleep=90.0)
-    # Up to 15s, 30s, 45s. Jitter only shortens a rate-limit backoff: the
-    # full schedule equals max_total_sleep, so lengthening it would silently
-    # drop the third retry.
-    delays = [c.args[0] for c in slept.call_args_list]
-    assert len(delays) == 3
-    for delay, ceiling in zip(delays, (15.0, 30.0, 45.0), strict=True):
-        assert ceiling - 1.0 <= delay <= ceiling
-    assert sum(delays) <= 90.0
-
-
-@pytest.mark.parametrize("spread", [0.0, 1.0])
-def test_rate_limit_keeps_every_retry_at_jitter_extremes(spread):
-    func = mock.Mock(side_effect=_rate_limit_error())
-    with mock.patch("pipeline.retry.time.sleep"), \
-            mock.patch("pipeline.retry.random.uniform", return_value=spread):
-        with pytest.raises(ss_exc.RateLimitExceededError):
-            smartsheet_call_with_retry(func)
-    assert func.call_count == 4
+            smartsheet_call_with_retry(func, max_attempts=4)
+    func.assert_called_once()
+    slept.assert_not_called()
 
 
 @pytest.mark.parametrize("make_exc", [
@@ -293,10 +280,10 @@ def test_real_sdk_503_with_malformed_json_body_is_retried(body):
     slept.assert_called_once()
 
 
-def _client_with_replies(replies):
+def _client_with_replies(replies, **client_kwargs):
     """Real SDK client whose HTTP session answers with ``replies``, a list
     of ``(status, content_type, body)``; the last one repeats."""
-    client = smartsheet.Smartsheet("fake-token")
+    client = smartsheet.Smartsheet("fake-token", **client_kwargs)
     client.errors_as_exceptions(True)
     requested = []
 
@@ -373,6 +360,100 @@ def test_target_sheet_map_persistent_failure_does_not_stop_the_run():
         result = create_target_sheet_map_with_quarantine(client, 1)
     assert result == ({}, None, frozenset())
     assert len(requested) == 4
+
+
+class _FakeClock:
+    """Stands in for the SDK's ``time`` module: sleeping moves the clock."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def _error_reply(status, code):
+    body = json.dumps({"errorCode": code, "message": "nope"}).encode()
+    return (status, "application/json", body)
+
+
+def test_real_sdk_429_waits_a_minute_once_then_succeeds():
+    backoff = RateLimitAwareBackoff()
+    client, requested = _client_with_replies(
+        [_error_reply(429, 4003), _target_sheet_reply()],
+        max_retry_time=backoff)
+    clock = _FakeClock()
+    with mock.patch("smartsheet.smartsheet.time", clock):
+        result = client.Sheets.get_sheet(1)
+    assert result.version == 3
+    assert len(requested) == 2
+    assert len(clock.sleeps) == 1
+    assert 60.0 <= clock.sleeps[0] <= 61.0
+    assert backoff.rate_limit_hits == 1
+
+
+def test_real_sdk_persistent_429_stops_after_two_waits():
+    backoff = RateLimitAwareBackoff()
+    client, requested = _client_with_replies(
+        [_error_reply(429, 4003)], max_retry_time=backoff)
+    clock = _FakeClock()
+    with mock.patch("smartsheet.smartsheet.time", clock), \
+            mock.patch("pipeline.retry.time.sleep") as helper_slept:
+        with pytest.raises(ss_exc.RateLimitExceededError):
+            smartsheet_call_with_retry(client.Sheets.get_sheet, 1)
+    assert len(requested) == 3
+    assert len(clock.sleeps) == 2
+    helper_slept.assert_not_called()
+    assert backoff.rate_limit_hits == 3
+
+
+def test_real_sdk_4004_keeps_the_sdk_default_backoff():
+    backoff = RateLimitAwareBackoff()
+    client, requested = _client_with_replies(
+        [_error_reply(500, 4004), _target_sheet_reply()],
+        max_retry_time=backoff)
+    clock = _FakeClock()
+    with mock.patch("smartsheet.smartsheet.time", clock):
+        client.Sheets.get_sheet(1)
+    assert len(requested) == 2
+    assert 2.0 <= clock.sleeps[0] <= 3.0
+    assert backoff.rate_limit_hits == 0
+
+
+def test_real_sdk_upload_retried_after_429_resends_the_whole_file(tmp_path):
+    workbook = tmp_path / "x.xlsx"
+    workbook.write_bytes(b"workbook-bytes")
+    ok = json.dumps({"message": "SUCCESS", "resultCode": 0, "result": {
+        "id": 7, "name": "x.xlsx"}}).encode()
+    client, _ = _client_with_replies([], max_retry_time=RateLimitAwareBackoff())
+    replies = [_error_reply(429, 4003), (200, "application/json", ok)]
+    bodies = []
+
+    def send(request, **_kwargs):
+        status, content_type, content = replies[len(bodies)]
+        body = request.body
+        bodies.append(body if isinstance(body, bytes) else body.read())
+        response = requests.Response()
+        response.status_code = status
+        response._content = content
+        response.headers["Content-Type"] = content_type
+        response.request = request
+        return response
+
+    client._session.send = send
+    with mock.patch("smartsheet.smartsheet.time", _FakeClock()), \
+            open(workbook, "rb") as file:
+        result = client.Attachments.attach_file_to_row(
+            1, 2, ("x.xlsx", file, "application/octet-stream"))
+    assert result.data.id == 7
+    assert len(bodies) == 2
+    assert b"workbook-bytes" in bodies[0]
+    assert bodies[0] == bodies[1]
 
 
 def test_retries_unexpected_request_error_sdk_transport_wrapper():

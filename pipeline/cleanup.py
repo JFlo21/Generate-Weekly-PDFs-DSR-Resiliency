@@ -31,6 +31,7 @@ Symbols relocated from ``generate_weekly_pdfs.py`` (W5):
 from __future__ import annotations
 
 import collections
+import datetime
 import logging
 import os
 
@@ -669,7 +670,15 @@ def cleanup_untracked_sheet_attachments(
             # keep_historical sees byte-identical behaviour here.
             if ident not in valid_wr_weeks and _effective_keep_historical:
                 continue
-            # Sort attachments newest first based on timestamp token
+            # Sort attachments newest first based on timestamp token.
+            # Clean filenames carry no token, so same-named duplicates tie
+            # on it; the upload date decides which one is newest instead of
+            # the order the listing happened to return them in.
+            def _uploaded_at(a):
+                created = getattr(a, 'created_at', None)
+                if isinstance(created, datetime.datetime):
+                    return created.timestamp()
+                return 0.0
             def _ts(a):
                 parts = a.name.split('_')
                 # Find timestamp (should be after WeekEnding_{week})
@@ -679,7 +688,9 @@ def cleanup_untracked_sheet_attachments(
                         if ts_candidate.isdigit() and len(ts_candidate) == 6:
                             return ts_candidate
                 return '000000'
-            atts_sorted = sorted(atts, key=_ts, reverse=True)
+            atts_sorted = sorted(
+                atts, key=lambda a: (_ts(a), _uploaded_at(a)), reverse=True,
+            )
             # Keep newest; remove others
             for old in atts_sorted[1:]:
                 try:
@@ -875,9 +886,20 @@ def purge_existing_hashed_outputs(
         return
     purged = 0
     scanned = 0
+    # One bulk listing for the sheet instead of one call per row; a row it
+    # did not seed (the bulk listing failed) is looked up on its own.
+    # Imported here because pipeline.orchestrate imports this module.
+    from pipeline.orchestrate import (  # noqa: PLC0415
+        _preseed_live_attachment_listings,
+    )
+    listings: dict = {}
+    _preseed_live_attachment_listings(
+        client, target_sheet_id, {row.id for row in sheet.rows}, listings,
+    )
     for row in sheet.rows:
         try:
-            attachments = client.Attachments.list_row_attachments(target_sheet_id, row.id).data
+            attachments = listings[row.id] if row.id in listings else (
+                client.Attachments.list_row_attachments(target_sheet_id, row.id).data)
         except Exception:
             continue
         for att in attachments:

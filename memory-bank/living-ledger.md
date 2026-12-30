@@ -10354,3 +10354,27 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   site. The SDK already retries 4001-4004 itself, so each extra layer multiplies requests.
 - Tests: `tests/test_smartsheet_retry.py` (includes the real SDK with a stubbed HTTP session),
   `tests/test_upload_malformed_response.py` (real `main()` driver).
+
+## [2026-12-29 21:20] One 60 s wait per 429, every 429 logged, cleanup lists attachments in bulk.
+
+- Gap: a 429 was retried in two layers, the SDK's (about 15 s) inside the helper's (15/30/45 s), so
+  one call could send 16 requests while the token was already over its limit. The 429s the SDK
+  recovered from by itself were invisible, because the facade silences the SDK's logger.
+- Change: `main()` builds the client with `pipeline.retry.RateLimitAwareBackoff`. It waits 60-61 s per
+  429, at most twice per request, logs a `🚦` WARNING each time and counts every 429. The run logs the
+  count for the upload phase and for the session. Codes 4001/4002/4004 keep the SDK's default backoff.
+- RULE - this replaces the "rate-limit jitter is SUBTRACTED" rule in `[2026-12-29 15:53]`:
+  `smartsheet_call_with_retry` no longer retries `RateLimitExceededError`. A new Smartsheet client that
+  relies on the helper must be built with `max_retry_time=RateLimitAwareBackoff()`, or it gets only the
+  SDK's 15 s window.
+- No upload limiter was added. Smartsheet documents 30 file uploads per minute, but five runs on
+  2026-12-28/29 uploaded 10,018 files at 104-161 per minute with 0 upload errors. A strict cap would
+  add 42-65 minutes to each of them. Use the new counts before revisiting this.
+- Gap: the end-of-run cleanup made one `list_row_attachments` call per target-sheet row (956 + 1,166)
+  on every run: 3.7-5.8 minutes across eight runs. The reset purge did the same for 956 rows.
+- Change: both use `_preseed_live_attachment_listings` (one count probe and one bulk listing per
+  sheet). The cleanup listing is read after the uploads. If it fails, or the sheet is over
+  `BULK_ATTACHMENT_LISTING_MAX_TOTAL`, every row falls back to the per-row call.
+- RULE - cleanup must never depend on listing order. Clean filenames carry no timestamp token, so
+  same-named duplicates tied and the first one listed was kept. The upload date now breaks the tie.
+- Tests: `tests/test_bulk_cleanup_listing.py`, `tests/test_smartsheet_retry.py` (real SDK, stubbed HTTP).

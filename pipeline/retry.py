@@ -34,8 +34,11 @@ Design contract
     - ``ServerTimeoutExceededError`` / ``UnexpectedErrorShouldRetryError`` —
       the SDK retries these inside its own ~15s window; we add a bounded
       secondary backoff for the case where that window is exhausted.
-    - ``RateLimitExceededError`` — back off long (15/30/45s) rather than
-      hammer; backing off is the correct response to a 429.
+    - ``RateLimitExceededError`` — NOT retried by this helper. The client is
+      built with ``RateLimitAwareBackoff``, which waits about 60s inside the
+      SDK (Smartsheet's documented advice for a 429) for every call, wrapped
+      or not. Retrying here as well would multiply the requests sent while
+      the token is already over its limit.
     - transport-layer drops: the SDK's ``_request`` WRAPS every
       ``requests.RequestException`` (connection reset / read timeout) as
       ``UnexpectedRequestError`` and a ``requests.SSLError`` as a bare
@@ -54,9 +57,7 @@ Design contract
       a success. ``raise_if_malformed`` converts it; the helper applies it
       to whatever ``func`` returns.
 * Every backoff is jittered (up to ``_BACKOFF_JITTER_SECONDS``) so parallel
-  workers that fail together do not all retry together. A rate-limit
-  backoff is jittered DOWNWARD: 15+30+45 already equals the default
-  ``max_total_sleep``, so adding to it would drop the last retry.
+  workers that fail together do not all retry together.
 * NEVER retry a non-transient error (e.g. a programming ``ValueError``): it is
   re-raised immediately so real bugs surface fast.
 * Total sleep across all attempts is bounded by ``max_total_sleep`` so a
@@ -77,16 +78,22 @@ from __future__ import annotations
 import json
 import logging
 import random
+import threading
 import time
 from typing import Any, Callable
 
 import smartsheet.exceptions as ss_exc
-from smartsheet.smartsheet import OperationErrorResult
+from smartsheet.smartsheet import (
+    AbstractUserCalcBackoff,
+    DefaultCalcBackoff,
+    OperationErrorResult,
+)
 
 __all__ = [
     "smartsheet_call_with_retry",
     "raise_if_malformed",
     "MalformedResponseError",
+    "RateLimitAwareBackoff",
     "is_transient_network_error",
     "is_cell_limit_error",
     "get_sheet_paged",
@@ -120,6 +127,15 @@ _ROW_FILTER_KWARGS: frozenset[str] = frozenset(
 
 # Width (seconds) of the random spread applied to every backoff.
 _BACKOFF_JITTER_SECONDS: float = 1.0
+
+# Smartsheet API code 4003 (HTTP 429). The limit is counted per minute, so
+# Smartsheet advises sleeping 60s. The elapsed ceiling leaves room for two
+# such waits per request; a third 429 is raised to the caller.
+RATE_LIMIT_API_CODE: int = 4003
+_RATE_LIMIT_WAIT_SECONDS: float = 60.0
+_RATE_LIMIT_MAX_ELAPSED_SECONDS: float = 150.0
+# The SDK's own default window for its other retryable codes (4001/4002/4004).
+_SDK_MAX_RETRY_SECONDS: int = 30
 
 
 class MalformedResponseError(Exception):
@@ -241,6 +257,55 @@ def raise_if_malformed(result: Any) -> Any:
     return result
 
 
+class RateLimitAwareBackoff(AbstractUserCalcBackoff):
+    """SDK retry policy: one long wait per 429, SDK defaults otherwise.
+
+    Pass an instance as ``smartsheet.Smartsheet(max_retry_time=...)``. The
+    SDK calls ``calc_backoff`` for every retryable error, including the ones
+    it later recovers from by itself, so this is also the only place that
+    sees every 429: the SDK's own logger is silenced in the facade.
+    Thread-safe, because the parallel workers share one client.
+    """
+
+    def __init__(self) -> None:
+        self._default = DefaultCalcBackoff(_SDK_MAX_RETRY_SECONDS)
+        self._lock = threading.Lock()
+        self._rate_limit_hits = 0
+
+    @property
+    def rate_limit_hits(self) -> int:
+        """Number of 429 replies seen by this client so far."""
+        with self._lock:
+            return self._rate_limit_hits
+
+    def calc_backoff(
+        self,
+        previous_attempts: int,
+        total_elapsed_time: float,
+        error_result: Any,
+    ) -> float:
+        """Return the seconds to sleep, or a negative number to give up."""
+        if getattr(error_result, "code", None) != RATE_LIMIT_API_CODE:
+            return self._default.calc_backoff(
+                previous_attempts, total_elapsed_time, error_result
+            )
+        with self._lock:
+            self._rate_limit_hits += 1
+        wait = _RATE_LIMIT_WAIT_SECONDS + _jitter()
+        if total_elapsed_time + wait > _RATE_LIMIT_MAX_ELAPSED_SECONDS:
+            logging.warning(
+                "🚦 Smartsheet rate limit (429): still limited after %.0fs, "
+                "giving up on this request",
+                total_elapsed_time,
+            )
+            return -1
+        logging.warning(
+            "🚦 Smartsheet rate limit (429): waiting %.0fs before retrying",
+            wait,
+        )
+        return wait
+
+
 def smartsheet_call_with_retry(
     func: Callable[..., Any],
     *args: Any,
@@ -265,18 +330,16 @@ def smartsheet_call_with_retry(
     Raises:
         The last transient exception once ``max_attempts`` or
         ``max_total_sleep`` is exhausted, or any non-transient exception
-        immediately (never retried).
+        immediately (never retried). A ``RateLimitExceededError`` is raised
+        immediately too: ``RateLimitAwareBackoff`` has already waited.
     """
     slept = 0.0
     last_exc: BaseException | None = None
     for attempt in range(1, max_attempts + 1):
         try:
             return raise_if_malformed(func(*args, **kwargs))
-        except ss_exc.RateLimitExceededError as exc:
-            last_exc = exc
-            # Up to 15s, 30s, 45s — do not hammer a 429.
-            backoff = 15.0 * attempt - _jitter()
-            kind = "rate limit"
+        except ss_exc.RateLimitExceededError:
+            raise  # RateLimitAwareBackoff already waited inside the SDK.
         except _TRANSIENT_EXC as exc:
             last_exc = exc
             backoff = float(2 ** (attempt - 1)) + _jitter()  # 1-2, 2-3, 4-5

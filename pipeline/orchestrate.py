@@ -58,7 +58,11 @@ from pipeline import upload as _upload
 from pipeline import attribution as _attr
 from pipeline import foreman_notes as _fn
 from pipeline import reporting_corrections as _rc
-from pipeline.retry import raise_if_malformed, smartsheet_call_with_retry
+from pipeline.retry import (
+    RateLimitAwareBackoff,
+    raise_if_malformed,
+    smartsheet_call_with_retry,
+)
 # Phase 10 (MEM-01/MEM-03): independent run-memory shadow-write package --
 # NOT a ``pipeline`` submodule (deliberately outside the D-04 import-cycle
 # rule's scope; see pipeline_memory/__init__.py). Off by default via
@@ -1428,6 +1432,10 @@ def _preseed_live_attachment_listings(
                 label=f"attachment total_count probe sheet {sheet_id}",
             )
             _total = getattr(_probe, 'total_count', None)
+            if _total is not None and not isinstance(_total, int):
+                raise TypeError(
+                    f"total_count is {type(_total).__name__}, not int"
+                )
         except Exception as e:
             logging.warning(
                 f"⚠️ Attachment total_count probe failed for sheet "
@@ -3621,7 +3629,10 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             _run_synthetic_test_mode(session_start)
             return
         
-        client = smartsheet.Smartsheet(API_TOKEN)
+        _rate_limit_backoff = RateLimitAwareBackoff()
+        client = smartsheet.Smartsheet(
+            API_TOKEN, max_retry_time=_rate_limit_backoff,
+        )
         client.errors_as_exceptions(True)
 
         # ── Phase 2 Plan 03: isolated garbage-attachment remediation mode ──
@@ -4530,7 +4541,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
         # wrote), so cleanup_untracked_sheet_attachments -- which prunes
         # off-contract / duplicate / legacy attachments group_state was
         # never told about -- deliberately never reads this cache; see
-        # the `_cleanup_cache = None` assignment below.
+        # the `_cleanup_cache` assignment below.
         #
         # Existence is different from identity (PR #373 review): the
         # unchanged-group skip gate (_has_existing_week_attachment) never
@@ -6325,6 +6336,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
         # This is the primary runtime optimization — reduces upload time by ~Nx with N workers.
         if _upload_tasks:
             _upload_start = datetime.datetime.now()
+            _upload_429_before = _rate_limit_backoff.rate_limit_hits
             logging.info(f"\n{'='*60}")
             logging.info(f"📤 PARALLEL UPLOAD PHASE: {len(_upload_tasks)} files with {PARALLEL_WORKERS} workers")
             logging.info(f"{'='*60}")
@@ -6500,6 +6512,13 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
 
             _upload_elapsed = (datetime.datetime.now() - _upload_start).total_seconds()
             logging.info(f"⚡ Upload phase complete: {_groups_uploaded} uploaded, {_upload_errors} errors in {_upload_elapsed:.1f}s (parallel w/{PARALLEL_WORKERS} workers)")
+            _upload_429 = (
+                _rate_limit_backoff.rate_limit_hits - _upload_429_before
+            )
+            logging.info(
+                f"🚦 Smartsheet rate limits (429) during uploads: "
+                f"{_upload_429}"
+            )
             # Upload deadline (2026-12-21): 'deferred' is neither an
             # upload nor an error. ONE counts-only summary (no file /
             # WR / foreman names -- logs can carry PII). The flag holds
@@ -6708,6 +6727,10 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
         logging.info(f"   • Files generated: {generated_files_count}")
         logging.info(f"   • Duration: {session_duration}")
         logging.info(f"   • Mode: {'TEST' if TEST_MODE else 'PRODUCTION'}")
+        logging.info(
+            f"   • Smartsheet rate limits (429): "
+            f"{_rate_limit_backoff.rate_limit_hits}"
+        )
 
         # Reporting corrections: stale attachments of displaced / stale
         # correction identities absent today (no-op when off). Skipped in
@@ -6795,12 +6818,26 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             # carries no OTHER (off-contract / duplicate / legacy)
             # attachment, which is exactly what
             # cleanup_untracked_sheet_attachments exists to find. This
-            # consumer therefore always resolves via its per-row
-            # on-demand `list_row_attachments` fallback (T-11-41) rather
-            # than ever reading the group_state-seeded cache -- strictly
-            # safer than the retired bulk-Smartsheet-prefetch cache it
-            # used to (conditionally) receive.
-            _cleanup_cache = None
+            # consumer therefore never reads the group_state-seeded cache.
+            # It gets its own LIVE listing, read here, after the uploads:
+            # one bulk listing per sheet instead of one
+            # `list_row_attachments` call per row (~2,100 calls and 4-6
+            # minutes on every run). A sheet whose bulk listing fails is
+            # not seeded and falls back to the per-row lookup (T-11-41).
+            _cleanup_cache: dict = {}
+            if not SKIP_UPLOAD:  # a dry run prunes nothing
+                for _cleanup_sheet_id, _cleanup_sheet in (
+                    (TARGET_SHEET_ID, _target_sheet_obj),
+                    (SUBCONTRACTOR_PPP_SHEET_ID, _target_sheet_ppp_obj),
+                ):
+                    _preseed_live_attachment_listings(
+                        client, _cleanup_sheet_id,
+                        {
+                            _cleanup_row.id for _cleanup_row in
+                            (getattr(_cleanup_sheet, 'rows', None) or [])
+                        },
+                        _cleanup_cache,
+                    )
             # Phase 1.1 Bug B2 (D-09): TARGET_SHEET_ID cleanup is UNCHANGED —
             # accepts every variant currently routed to it (primary, helper,
             # vac_crew, aep_billable, reduced_sub, aep_billable_helper,
@@ -6912,15 +6949,13 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             # included so live attachments are not pruned.
             #
             # Cache semantics (Phase 11 Plan 08, INC-05 retirement):
-            # ``_cleanup_cache`` is set ABOVE, unconditionally, to
-            # ``None`` for BOTH passes -- ``cleanup_untracked_sheet_
-            # attachments`` always resolves via its per-row on-demand
-            # `list_row_attachments` fallback rather than the
+            # ``_cleanup_cache`` is seeded ABOVE for BOTH passes from a
+            # live bulk listing of each sheet, never from the
             # group_state-seeded ``attachment_cache`` the identity-check
             # consumers above use, since group_state cannot prove a row
             # carries no OTHER (off-contract / legacy) attachment. See
-            # the ``_cleanup_cache = None`` assignment's comment above
-            # for the full rationale.
+            # the ``_cleanup_cache`` assignment's comment above for the
+            # full rationale.
             #
             # Gates (in order, short-circuit on first False):
             #   1. SUBCONTRACTOR_RATE_VARIANTS_ENABLED (kill switch)

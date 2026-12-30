@@ -194,14 +194,16 @@ class TestAttachmentPrefetchRetirement(unittest.TestCase):
         )
 
     def test_cleanup_untracked_never_reads_group_state_cache(self):
-        # cleanup_untracked_sheet_attachments must always resolve via its
-        # own per-row on-demand fallback — group_state only knows what
-        # THIS pipeline wrote, never an off-contract / legacy attachment
-        # it needs to prune.
+        # cleanup_untracked_sheet_attachments must only read a live
+        # listing (bulk, or its per-row fallback) — group_state only knows
+        # what THIS pipeline wrote, never an off-contract / legacy
+        # attachment it needs to prune.
         import inspect
         import pipeline.orchestrate
         src = inspect.getsource(pipeline.orchestrate)
-        self.assertIn('_cleanup_cache = None', src)
+        self.assertIn('_cleanup_cache: dict = {}', src)
+        self.assertNotIn('_cleanup_cache = attachment_cache', src)
+        self.assertNotIn('attachment_cache=attachment_cache, target_sheet', src)
 
     def test_has_existing_week_attachment_falls_back_on_no_cache(self):
         # Acceptance criterion: the cleanup consumers still resolve
