@@ -10378,7 +10378,11 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
 - Follow-up, same PR - the TARGET and PPP cleanups shared one cache keyed by row ID alone. A row ID on
   both sheets would have let one sheet's cleanup act on the other's files, and hidden a failed listing.
   Smartsheet does not document how far a row ID is unique, and no overlap was seen in production logs.
-  Each sheet now has its own cache.
+  Each sheet now has its own cache. The same applies to the two older group-loop caches, the skip
+  check's live listings and the upload delete step's `group_state` stubs: both are now keyed by sheet
+  ID, then row ID.
+- Follow-up, same PR - `_is_row_attachment` without the SDK's enum import compares the parent type's
+  name. A bare enum member never equals `'ROW'`, so every row would have been recorded as empty.
 - RULE - an attachment cache keyed by row ID holds ONE sheet. A cache for several sheets needs the sheet
   ID in its key.
 - Follow-up, same PR - the bulk listing helpers moved from `orchestrate.py` to

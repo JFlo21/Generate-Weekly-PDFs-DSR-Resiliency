@@ -187,10 +187,11 @@ class TestAttachmentPrefetchRetirement(unittest.TestCase):
         src = inspect.getsource(pipeline.orchestrate)
         self.assertIn('get_group_state_attachments_by_wr', src)
         self.assertIn('_GroupStateAttachmentStub', src)
-        # Both identity-check consumers still key the shared cache by
-        # target_row.id, unchanged since before the retirement.
-        self.assertIn(
-            'cached_attachments=attachment_cache.get(target_row.id)', src,
+        # The upload delete step reads the stubs of its own sheet only.
+        self.assertRegex(
+            src,
+            r"cached_attachments=attachment_cache\[\s*"
+            r"task\['target_sheet_id'\]\s*\]\.get\(target_row\.id\)",
         )
 
     def test_cleanup_untracked_never_reads_group_state_cache(self):

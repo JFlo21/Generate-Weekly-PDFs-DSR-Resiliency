@@ -123,7 +123,7 @@ class IsRowAttachmentBehaviorTests(unittest.TestCase):
 
     def test_degrades_to_string_comparison_when_import_unavailable(self) -> None:
         """If the deep SDK path is unavailable, _is_row_attachment must
-        degrade to the plain string comparison instead of raising, and
+        degrade to comparing the parent type's name instead of raising, and
         the module must still import (WR-01 fail-safe)."""
         import builtins
 

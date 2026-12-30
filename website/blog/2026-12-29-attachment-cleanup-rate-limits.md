@@ -13,7 +13,7 @@ date: 2026-12-29T22:00:00-06:00
 ## What changed
 
 - **Cleanup lists attachments in bulk.** The end-of-run cleanup and the `RESET_*` purge read each sheet's attachments in one bulk listing instead of one call per row. If a sheet's listing fails, that sheet falls back to one call per row.
-- **Each sheet's cleanup uses its own listing.** The target sheet and the subcontractor PPP sheet never share attachment data, so one sheet's cleanup cannot act on the other's files.
+- **Each sheet uses its own attachment data.** The target sheet and the subcontractor PPP sheet no longer share it, in the check that skips unchanged files, in the replacement of old files on upload, or in the cleanup. One sheet's files can never decide what happens on the other.
 - **A rate limit (429) has one retry policy.** The request waits about 60 seconds and tries again, at most twice, then fails. Before, two retry layers could send up to 16 requests for one call while the limit was already exceeded.
 - **Every 429 is logged and counted.**
 - **Same-named duplicates keep the last upload.** Before, the cleanup kept whichever copy Smartsheet listed first.

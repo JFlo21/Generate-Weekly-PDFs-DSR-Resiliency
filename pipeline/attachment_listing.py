@@ -65,11 +65,10 @@ _ATTACHMENT_PARENT_TYPE_FALLBACK_WARNED = False
 def _warn_attachment_parent_type_fallback() -> None:
     """Log ONCE when ``AttachmentParentType`` cannot be imported.
 
-    Review fix (Phase 12 plan 02): the string-comparison fallback in
-    ``_is_row_attachment`` is fail-safe (an enum that is not a ``str``
-    subclass buckets every attachment as non-row, so attachment-identity
-    seeding quietly stops) but it must never be silent -- the SDK
-    breakage used to fail loudly at module import.
+    Review fix (Phase 12 plan 02): the name-comparison fallback in
+    ``_is_row_attachment`` reads every parent-type form the SDK is known
+    to return, but it must never be silent -- the SDK breakage used to
+    fail loudly at module import.
     """
     global _ATTACHMENT_PARENT_TYPE_FALLBACK_WARNED
     if _ATTACHMENT_PARENT_TYPE_FALLBACK_WARNED:
@@ -77,8 +76,8 @@ def _warn_attachment_parent_type_fallback() -> None:
     _ATTACHMENT_PARENT_TYPE_FALLBACK_WARNED = True
     logging.warning(
         "⚠️ smartsheet.models.enums AttachmentParentType import failed; "
-        "_is_row_attachment is falling back to plain-string comparison "
-        "(attachment-identity seeding may stop for enum parent types)"
+        "_is_row_attachment is falling back to comparing the parent "
+        "type's name (check the SDK version if attachments go missing)"
     )
 
 
@@ -111,7 +110,9 @@ def _is_row_attachment(att: Any) -> bool:
         )
     except Exception:  # defensive: SDK path unavailable
         _warn_attachment_parent_type_fallback()
-        return parent_type == 'ROW'
+        # A bare enum member never equals a string, so compare its name.
+        # Missing it would record every row as having no attachments.
+        return getattr(parent_type, 'name', parent_type) == 'ROW'
     return parent_type == AttachmentParentType.ROW or parent_type == 'ROW'
 
 

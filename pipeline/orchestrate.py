@@ -4350,10 +4350,15 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
         # with its billing report missing. That gate confirms against
         # _live_row_attachments (one memoized live listing per row).
         # ──────────────────────────────────────────────────────────
-        attachment_cache = {}  # row_id -> list of attachment-like objects
-        # row_id -> LIVE list_row_attachments listing (skip-gate
-        # confirmation; populated lazily by _live_row_attachments)
-        _live_attachment_listings: dict = {}
+        #
+        # Both caches are split by sheet ID first. A row ID alone could
+        # match a row on the other sheet, and what these return decides
+        # whether a file is skipped and which old file is deleted.
+        # sheet_id -> row_id -> list of attachment-like objects
+        attachment_cache: dict = collections.defaultdict(dict)
+        # sheet_id -> row_id -> LIVE list_row_attachments listing
+        # (skip-gate confirmation; filled lazily by _live_row_attachments)
+        _live_attachment_listings: dict = collections.defaultdict(dict)
         # ──────────────────────────────────────────────────────────
         # Phase 11.1 (D-11.1-02): pre-seed the memo just declared above
         # from two bulk sheet-level attachment listings, instead of
@@ -4393,7 +4398,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                             _preseed_live_attachment_listings(
                                 client, _preseed_sheet_id,
                                 _preseed_row_ids,
-                                _live_attachment_listings,
+                                _live_attachment_listings[_preseed_sheet_id],
                             )
                         )
                         logging.info(
@@ -4452,7 +4457,9 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                                     _stub_row_id = _stub_row.id
                             if _stub_row_id is None:
                                 continue
-                            attachment_cache.setdefault(_stub_row_id, []).append(
+                            attachment_cache[
+                                _entry['target_sheet_id']
+                            ].setdefault(_stub_row_id, []).append(
                                 _GroupStateAttachmentStub(
                                     _entry['attachment_id'],
                                     _entry['attachment_name'],
@@ -5464,7 +5471,9 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                                     cached_attachments=_live_row_attachments(
                                         client, TARGET_SHEET_ID,
                                         target_row.id,
-                                        _live_attachment_listings,
+                                        _live_attachment_listings[
+                                            TARGET_SHEET_ID
+                                        ],
                                     ),
                                 )
                                 if not has_attachment:
@@ -5509,7 +5518,9 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                                                 client,
                                                 SUBCONTRACTOR_PPP_SHEET_ID,
                                                 _ppp_skip_row.id,
-                                                _live_attachment_listings,
+                                                _live_attachment_listings[
+                                                    SUBCONTRACTOR_PPP_SHEET_ID
+                                                ],
                                             )
                                         ),
                                     )
@@ -6204,7 +6215,9 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         task['week_raw'], task['data_hash'],
                         variant=task['variant'], identifier=task['file_identifier'],
                         force_generation=force_this,
-                        cached_attachments=attachment_cache.get(target_row.id),
+                        cached_attachments=attachment_cache[
+                            task['target_sheet_id']
+                        ].get(target_row.id),
                         dry_run=SKIP_UPLOAD
                     )
                     if force_this and skipped:
@@ -6542,7 +6555,8 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
         if not TEST_MODE and not _mem_groups_truncated:
             try:
                 _remove_empty_displaced_attachments(
-                    client, groups, target_map, attachment_cache,
+                    client, groups, target_map,
+                    attachment_cache[TARGET_SHEET_ID],
                     _identity_switches,
                     target_sheet_id=TARGET_SHEET_ID,
                     skip_upload=SKIP_UPLOAD,
@@ -6552,7 +6566,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                     },
                     settled_group_keys=_corr_settled,
                     time_budget_exceeded=_time_budget_exceeded,
-                    live_listings=_live_attachment_listings,
+                    live_listings=_live_attachment_listings[TARGET_SHEET_ID],
                 )
             except Exception as _corr_del_exc:
                 _corr_pass_failed = True

@@ -249,6 +249,128 @@ class PerSheetCleanupCacheTests(reserve_tests._MainDriver):
         self.assertEqual(log.row, [(self.TARGET, 1), (self.TARGET, 2)])
 
 
+class PerSheetGroupLoopCacheTests(reserve_tests._MainDriver):
+    """The skip check and the upload delete step read their own sheet.
+
+    One reduced_sub group whose target row has ID 1 on both sheets.
+    """
+
+    TARGET, PPP = 1, 2  # the driver's upload legs use these sheet IDs
+
+    def _run(self, *, unchanged: bool, failing: int | None = None,
+             ) -> list[tuple[int, list[int]]]:
+        from pipeline import orchestrate as orch
+
+        wr = reserve_tests.WR_A
+        rows = reserve_tests._group(wr)
+        for row in rows:
+            row["__variant"] = "reduced_sub"
+        read: list[tuple[int, list[int]]] = []
+
+        def bulk(sheet_id: int, page_size: Any = None,
+                 include_all: Any = None) -> NS:
+            if sheet_id == failing:
+                raise ValueError("bulk listing down")
+            return NS(total_count=1, data=[_att(sheet_id * 100, 1)])
+
+        def record(_client: Any, sheet_id: int, *_a: Any,
+                   **k: Any) -> None:
+            read.append(
+                (sheet_id, [a.id for a in k["cached_attachments"]]))
+
+        def exists(*a: Any, **k: Any) -> bool:
+            record(*a, **k)
+            return True
+
+        def delete(*a: Any, **k: Any) -> tuple[int, bool]:
+            record(*a, **k)
+            return 0, False
+
+        client = mock.MagicMock()
+        client.Attachments.list_all_attachments.side_effect = bulk
+        client.Attachments.list_row_attachments.side_effect = (
+            lambda sheet_id, row_id: NS(data=[_att(sheet_id * 100, row_id)]))
+        stubs = {wr: [
+            {"target_sheet_id": sid, "attachment_id": sid * 100,
+             "attachment_name": NAME_A}
+            for sid in (self.TARGET, self.PPP)
+        ]}
+        sheet = NS(rows=[NS(id=1)])
+        self._drive(rate=0.0, base=0.0, legs=2, extra=(
+            (orch, "TARGET_SHEET_ID", self.TARGET),
+            (gwp, "SUBCONTRACTOR_PPP_SHEET_ID", self.PPP),
+            (orch, "SUBCONTRACTOR_RATE_VARIANTS_ENABLED", True),
+            (orch, "ATTACHMENT_REQUIRED_FOR_SKIP", True),
+        ), fakes_extra=(
+            (orch.smartsheet, "Smartsheet", {"return_value": client}),
+            (orch, "group_source_rows", {"return_value": {"g": rows}}),
+            (orch, "create_target_sheet_map_with_quarantine",
+             {"return_value": ({wr: NS(id=1)}, sheet, frozenset())}),
+            (orch, "create_target_sheet_map_for",
+             {"return_value": ({wr: NS(id=1)}, sheet)}),
+            (orch._mem_reader, "get_group_state_attachments_by_wr",
+             {"return_value": stubs}),
+            (orch, "_resolve_unchanged_for_skip",
+             {"return_value": unchanged}),
+            (orch, "_has_existing_week_attachment", {"side_effect": exists}),
+            (orch, "delete_old_excel_attachments", {"side_effect": delete}),
+            (orch, "cleanup_untracked_sheet_attachments", {}),
+        ))
+        return read
+
+    def test_skip_check_reads_each_sheets_own_listing(self) -> None:
+        own = [(self.TARGET, [100]), (self.PPP, [200])]
+        for failing in (None, self.TARGET, self.PPP):
+            with self.subTest(failing=failing):
+                self.assertEqual(
+                    self._run(unchanged=True, failing=failing), own)
+
+    def test_upload_delete_reads_each_sheets_own_files(self) -> None:
+        self.assertEqual(
+            sorted(self._run(unchanged=False)),
+            [(self.TARGET, [100]), (self.PPP, [200])])
+
+
+class EnumFallbackSeedingTests(unittest.TestCase):
+    def test_rows_are_not_recorded_empty_without_the_enum_import(
+        self,
+    ) -> None:
+        """Without the SDK's enum module, every parent-type form the SDK
+        can return still puts a row's attachments on that row."""
+        import builtins
+
+        from smartsheet.models.attachment import Attachment
+        from smartsheet.models.enums.attachment_parent_type import (
+            AttachmentParentType,
+        )
+
+        real_import = builtins.__import__
+
+        def blocked(name: str, *a: Any, **k: Any) -> Any:
+            if name.endswith("attachment_parent_type"):
+                raise ImportError("simulated SDK relocation")
+            return real_import(name, *a, **k)
+
+        wrapped = Attachment({"id": 1, "parentId": 1, "parentType": "ROW"})
+        for parent_type in (
+            AttachmentParentType.ROW, wrapped.parent_type, "ROW",
+        ):
+            atts = [
+                NS(id=1, parent_id=1, parent_type=parent_type),
+                NS(id=2, parent_id=1,
+                   parent_type=AttachmentParentType.SHEET),
+            ]
+            client = mock.MagicMock()
+            client.Attachments.list_all_attachments.return_value = NS(
+                total_count=2, data=atts)
+            memo: dict = {}
+            with self.subTest(parent_type=type(parent_type).__name__), \
+                    mock.patch.object(builtins, "__import__", blocked):
+                cleanup._preseed_live_attachment_listings(
+                    client, SHEET, {1}, memo)
+                self.assertEqual([a.id for a in memo[1]], [1])
+
+
 class ClientRateLimitWiringTests(reserve_tests._MainDriver):
     def test_client_gets_the_backoff_and_the_run_logs_the_count(self) -> None:
         from pipeline import orchestrate as orch
