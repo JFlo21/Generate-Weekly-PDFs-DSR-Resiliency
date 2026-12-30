@@ -34,6 +34,7 @@ import collections
 import datetime
 import logging
 import os
+from typing import Any
 
 from pipeline.attachment_listing import _preseed_live_attachment_listings
 from pipeline.change_detection import (
@@ -675,7 +676,8 @@ def cleanup_untracked_sheet_attachments(
             # Clean filenames carry no token, so same-named duplicates tie
             # on it; the upload date decides which one is newest instead of
             # the order the listing happened to return them in.
-            def _uploaded_at(a):
+            def _uploaded_at(a: Any) -> float:
+                """Return the upload time in seconds, or 0.0 if unknown."""
                 created = getattr(a, 'created_at', None)
                 if isinstance(created, datetime.datetime):
                     return created.timestamp()
@@ -896,7 +898,10 @@ def purge_existing_hashed_outputs(
     for row in sheet.rows:
         try:
             attachments = listings[row.id] if row.id in listings else (
-                client.Attachments.list_row_attachments(target_sheet_id, row.id).data)
+                client.Attachments.list_row_attachments(
+                    target_sheet_id, row.id,
+                ).data
+            )
         except Exception:
             continue
         for att in attachments:

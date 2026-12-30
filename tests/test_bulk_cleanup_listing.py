@@ -267,13 +267,21 @@ class ClientRateLimitWiringTests(reserve_tests._MainDriver):
             client.Attachments.attach_file_to_row.side_effect = attach
             return client
 
+        def limited_cleanup(*_a: Any, **_k: Any) -> None:
+            made[0].calc_backoff(1, 0.0, NS(code=4003))
+
         seen = self._drive(rate=0.0, base=0.0, fakes_extra=(
             (orch.smartsheet, "Smartsheet", {"side_effect": make}),
+            (orch, "cleanup_untracked_sheet_attachments",
+             {"side_effect": limited_cleanup}),
         ))
         self.assertIsInstance(made[0], RateLimitAwareBackoff)
         self.assertTrue(any(
             "rate limits (429) during uploads: 2" in m
             for m in seen["logs"]))
+        # The run total includes the one hit during cleanup.
+        self.assertTrue(any(
+            "rate limits (429) this run: 3" in m for m in seen["logs"]))
 
 
 if __name__ == "__main__":

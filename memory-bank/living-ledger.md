@@ -10384,6 +10384,8 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
 - Follow-up, same PR - the bulk listing helpers moved from `orchestrate.py` to
   `pipeline/attachment_listing.py`, because `cleanup.py` had to import `orchestrate` inside a function.
   `cleanup.py` and `attachment_listing.py` must never import `orchestrate`.
+- Follow-up, same PR - the run's 429 total is logged after the attachment cleanups, not in the session
+  summary, which is written before them and would miss their 429s.
 - RULE - cleanup must never depend on listing order. Clean filenames carry no timestamp token, so
   same-named duplicates tied and the first one listed was kept. The upload date now breaks the tie.
 - Tests: `tests/test_bulk_cleanup_listing.py`, `tests/test_smartsheet_retry.py` (real SDK, stubbed HTTP).

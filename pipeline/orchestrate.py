@@ -6527,10 +6527,6 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
         logging.info(f"   • Files generated: {generated_files_count}")
         logging.info(f"   • Duration: {session_duration}")
         logging.info(f"   • Mode: {'TEST' if TEST_MODE else 'PRODUCTION'}")
-        logging.info(
-            f"   • Smartsheet rate limits (429): "
-            f"{_rate_limit_backoff.rate_limit_hits}"
-        )
 
         # Reporting corrections: stale attachments of displaced / stale
         # correction identities absent today (no-op when off). Skipped in
@@ -6822,6 +6818,13 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         dry_run=SKIP_UPLOAD,
                         held_wr_weeks=_fn_held_wr_weeks,
                     )
+
+        # Logged here, not in the session summary above: the attachment
+        # cleanups are the run's last Smartsheet calls.
+        logging.info(
+            f"🚦 Smartsheet rate limits (429) this run: "
+            f"{_rate_limit_backoff.rate_limit_hits}"
+        )
 
         # Cleanup legacy / stale Excel files so only current system outputs remain
         try:
