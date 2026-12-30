@@ -393,9 +393,9 @@ class UnreadableRateLimitTests(unittest.TestCase):
             client, SHEET, {1}, {}, raise_on_rate_limit=True), (0, 0))
 
 
-class RateLimitedDeleteTests(unittest.TestCase):
-    """A delete still rate limited after its waits ends that sheet's
-    deletes: each further one could wait two more minutes."""
+class RateLimitedSheetTests(unittest.TestCase):
+    """A delete or row lookup still rate limited after its waits ends the
+    work on that sheet: each further one could wait two more minutes."""
 
     LIMITED = RateLimitExceededError(None, "4003: rate limited")
     OLD = "WR_90101_WeekEnding_110126_User_Test_Person.xlsx"
@@ -435,10 +435,38 @@ class RateLimitedDeleteTests(unittest.TestCase):
                 calls, logs = self._calls(self.LIMITED, run)
                 self.assertEqual(calls, 1)
                 self.assertTrue(any(
-                    "Stopped deleting attachments" in m for m in logs))
+                    "Stopped removing attachments" in m for m in logs))
                 # Any other error still only skips its own file.
                 calls, logs = self._calls(ValueError("no"), run)
                 self.assertEqual(calls, others)
+
+    def test_the_first_rate_limited_row_lookup_is_the_last(self) -> None:
+        # Greptile + Copilot review (PR #466): the bulk listing failed for
+        # another reason, so each row is looked up on its own.
+        for run in (
+            self._purge,
+            lambda client: cleanup.cleanup_untracked_sheet_attachments(
+                client, SHEET, set(), False, keep_historical=False,
+                attachment_cache={}, target_sheet=client.sheet),
+        ):
+            for error, lookups in ((self.LIMITED, 2), (ValueError("no"), 3)):
+                with self.subTest(run=run, error=error):
+                    client = _Client(
+                        [_att(1, 1), _att(2, 1, day=2), _att(3, 3)],
+                        [1, 2, 3], bulk_fails=True)
+                    rows: list[int] = []
+
+                    def look_up(sheet_id: int, row_id: int) -> NS:
+                        rows.append(row_id)
+                        if row_id == 2:
+                            raise error
+                        return client._row(sheet_id, row_id)
+
+                    client.Attachments.list_row_attachments = look_up
+                    run(client)
+                    self.assertEqual(len(rows), lookups)
+                    # What was found before the limit was still removed.
+                    self.assertIn(1, client.deleted)
 
 
 class ResetPurgeRunTests(reserve_tests._MainDriver):

@@ -10434,8 +10434,9 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   `smartsheet.Smartsheet(...)`. `tests/test_smartsheet_client_backoff.py` enforces it.
 - `max_total_sleep` now counts the 429 waits (per thread). It decides whether a new attempt starts; it
   does not cut short the attempt that is running, which can add about two minutes.
-- A delete still rate limited after its waits ends that sheet's deletes in the cleanup or the purge.
+- A delete or per-row lookup still rate limited after its waits ends the cleanup or the purge on that sheet.
 - Upload replies that cannot be read (PR #128): the row is listed once. A same-named file counts as this
-  upload only if it was created at or after the upload started. One from the two minutes before is
-  reported as an error, because a copy whose delete failed looks the same. The next run uploads again.
+  upload only if it was created at or after the upload started. Any other unknown copy is reported as an
+  error and never retried over: it is an old file whose delete failed, or this upload if the clocks disagree
+  or it finished within the second it started in. The next run uploads again.
 - Tests stub the network at the transport adapter, not at `session.send`, which would bypass the hook.

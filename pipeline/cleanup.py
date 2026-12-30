@@ -200,14 +200,14 @@ def _is_real_name_identifier(identifier: str | None) -> bool:
     return not _is_sentinel_identifier(token)
 
 
-def _log_deletes_stopped(sheet_id: Any) -> None:
-    """Say why the rest of a sheet's deletes are left for a later run.
+def _log_sheet_stopped(sheet_id: Any) -> None:
+    """Say why the rest of a sheet's old attachments stay this run.
 
-    A delete still rate limited after its waits took about two minutes, and
-    each further one could take as long.
+    A lookup or delete still rate limited after its waits took about two
+    minutes, and each further one could take as long.
     """
     logging.warning(
-        f"🚦 Stopped deleting attachments on sheet {sheet_id}: still rate "
+        f"🚦 Stopped removing attachments on sheet {sheet_id}: still rate "
         "limited (429). The rest is left for a later run."
     )
 
@@ -371,6 +371,9 @@ def cleanup_untracked_sheet_attachments(
                 attachments = attachment_cache[row.id]
             else:
                 attachments = client.Attachments.list_row_attachments(target_sheet_id, row.id).data
+        except RateLimitExceededError:
+            _log_sheet_stopped(target_sheet_id)
+            return
         except Exception:
             continue
         identity_groups = collections.defaultdict(list)
@@ -674,7 +677,7 @@ def cleanup_untracked_sheet_attachments(
                     f"{target_sheet_id}: {att.name}"
                 )
             except RateLimitExceededError:
-                _log_deletes_stopped(target_sheet_id)
+                _log_sheet_stopped(target_sheet_id)
                 return
             except Exception as e:
                 logging.warning(
@@ -718,7 +721,7 @@ def cleanup_untracked_sheet_attachments(
                     removed_variants += 1
                     logging.info(f"🗑️ Removed older variant: {old.name}")
                 except RateLimitExceededError:
-                    _log_deletes_stopped(target_sheet_id)
+                    _log_sheet_stopped(target_sheet_id)
                     return
                 except Exception as e:
                     logging.warning(f"⚠️ Could not delete variant {old.name}: {e}")
@@ -937,6 +940,9 @@ def purge_existing_hashed_outputs(
                     target_sheet_id, row.id,
                 ).data
             )
+        except RateLimitExceededError:
+            _log_sheet_stopped(target_sheet_id)
+            return
         except Exception:
             continue
         for att in attachments:
@@ -954,7 +960,7 @@ def purge_existing_hashed_outputs(
                 purged += 1
                 logging.info(f"🗑️ Purged attachment: {name}")
             except RateLimitExceededError:
-                _log_deletes_stopped(target_sheet_id)
+                _log_sheet_stopped(target_sheet_id)
                 return
             except Exception as e:
                 logging.warning(f"⚠️ Failed to purge attachment {name}: {e}")
