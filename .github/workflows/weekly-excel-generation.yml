@@ -149,7 +149,7 @@ jobs:
         # the FIRST step so the reading covers every later step.
         run: echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: Compute Sentry release
         # Sentry release versions disallow slashes, so sanitize the
         # `owner/repo` form into `owner-repo` before composing the
