@@ -10369,5 +10369,15 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   here); a forced run must
   be repeated for held groups whose data did not change.
 - Tests: `tests/test_failed_sheet_hold.py` (real `main()` over several runs, in-memory services).
+- 2026-12-30, found by running the real entry point several times against a local HTTP Smartsheet and
+  PostgREST with the repo schemas:
+  - `cleanup_untracked_sheet_attachments` ranked same-identity attachments by the timestamp in the
+    file name. Production names have none, so with two copies on a row it kept the first one listed
+    and could delete the fresh upload while its hash was saved. Two copies appear when the
+    `group_state` write failed on the previous run (outdated attachment id) or the old file could
+    not be deleted. RULE - age comes from Smartsheet's `created_at`; a copy not shown to be older
+    is kept.
+  - The `failed_sheet_hold` Sentry event also inherited `audit_results` and Supabase URL
+    breadcrumbs (WRs, foremen). `before_send_filter` now drops both from that event.
 
 PR: #468

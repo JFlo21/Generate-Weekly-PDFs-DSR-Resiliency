@@ -31,6 +31,7 @@ Symbols relocated from ``generate_weekly_pdfs.py`` (W5):
 from __future__ import annotations
 
 import collections
+import datetime
 import logging
 import os
 
@@ -677,19 +678,8 @@ def cleanup_untracked_sheet_attachments(
             # keep_historical sees byte-identical behaviour here.
             if ident not in valid_wr_weeks and _effective_keep_historical:
                 continue
-            # Sort attachments newest first based on timestamp token
-            def _ts(a):
-                parts = a.name.split('_')
-                # Find timestamp (should be after WeekEnding_{week})
-                for i, p in enumerate(parts):
-                    if p == 'WeekEnding' and i + 2 < len(parts):
-                        ts_candidate = parts[i + 2]
-                        if ts_candidate.isdigit() and len(ts_candidate) == 6:
-                            return ts_candidate
-                return '000000'
-            atts_sorted = sorted(atts, key=_ts, reverse=True)
             # Keep newest; remove others
-            for old in atts_sorted[1:]:
+            for old in _older_duplicates(atts):
                 try:
                     client.Attachments.delete_attachment(target_sheet_id, old.id)
                     removed_variants += 1
@@ -700,6 +690,39 @@ def cleanup_untracked_sheet_attachments(
         f"🧹 Variant pruning done: removed_variants={removed_variants}, "
         f"removed_off_contract={removed_off_contract}"
     )
+
+def _name_timestamp(name: str) -> str:
+    """HHMMSS token after ``WeekEnding_{week}``; '000000' for clean names."""
+    parts = name.split('_')
+    for i, p in enumerate(parts):
+        if p == 'WeekEnding' and i + 2 < len(parts):
+            ts_candidate = parts[i + 2]
+            if ts_candidate.isdigit() and len(ts_candidate) == 6:
+                return ts_candidate
+    return '000000'
+
+
+def _older_duplicates(atts: list) -> list:
+    """Same-identity attachments that are older than the newest one.
+
+    Age is Smartsheet's own upload time (``created_at``). Production file
+    names carry no timestamp, so two copies of one billing file have the
+    SAME name: ranking by name alone kept whichever Smartsheet listed
+    first and could delete the file this run had just uploaded. The name
+    token only decides when an upload time is missing. A copy that cannot
+    be shown to be older is kept.
+    """
+    created = [getattr(a, 'created_at', None) for a in atts]
+    if all(isinstance(c, datetime.datetime) for c in created):
+        ages: list = [
+            c if c.tzinfo else c.replace(tzinfo=datetime.timezone.utc)
+            for c in created
+        ]
+    else:
+        ages = [_name_timestamp(a.name) for a in atts]
+    newest = max(ages, default=None)
+    return [a for a, age in zip(atts, ages) if age != newest]
+
 
 def delete_old_excel_attachments(client, target_sheet_id, target_row, wr_num, week_raw, current_data_hash, variant='primary', identifier=None, force_generation=False, cached_attachments: list | None = None, dry_run: bool = False):
     """Delete prior Excel attachment(s) ONLY for the specific (WR, week, variant, identifier) identity.

@@ -193,6 +193,13 @@ _FRAME_SCRUB_LOCATIONS = frozenset({
 })
 
 
+# Contexts the failed-sheet alert may keep. Everything else attached to the
+# run's scope is dropped (``audit_results`` lists WRs, CUs and prices).
+_HOLD_EVENT_CONTEXTS = frozenset({
+    "configuration", "runtime", "runtime_info", "trace",
+})
+
+
 def _notes_may_be_in_frames() -> bool:
     """Whether frame locals can hold ``Foreman Notes`` text.
 
@@ -219,6 +226,15 @@ def _scrub_sheet_drop_frame_vars(event: Any) -> Any:
     _location = (event.get("tags") or {}).get("error_location")
     if _location in _FRAME_SCRUB_LOCATIONS or _notes_may_be_in_frames():
         _strip_frame_vars(event)
+    if _location == "failed_sheet_hold":
+        # Sent late in the run, so the scope already carries the audit
+        # results and breadcrumbs of Supabase request URLs (WR numbers and
+        # foreman names in the query string).
+        event.pop("breadcrumbs", None)
+        event["contexts"] = {
+            k: v for k, v in (event.get("contexts") or {}).items()
+            if k in _HOLD_EVENT_CONTEXTS
+        }
     return event
 
 
@@ -266,12 +282,12 @@ def rate_loading_scope() -> Iterator[None]:
 
 
 def sentry_capture_failed_sheet_hold(message: str) -> None:
-    """Send the failed-source-sheet alert without any frame data.
+    """Send the failed-source-sheet alert without any row data.
 
     ``main()`` holds every source row when this fires, and
     ``attach_stacktrace`` would serialize its locals. The
-    ``error_location`` tag makes ``before_send_filter`` strip them (see
-    ``sentry_capture_sheet_drop``). ``message`` must hold sheet ids and
+    ``error_location`` tag makes ``before_send_filter`` strip them, plus
+    the run's breadcrumbs and audit results. ``message`` must hold sheet ids and
     counts only.
     """
     if not SENTRY_DSN:

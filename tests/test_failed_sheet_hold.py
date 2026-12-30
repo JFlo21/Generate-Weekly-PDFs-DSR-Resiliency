@@ -1226,6 +1226,14 @@ class SentryAlertTests(unittest.TestCase):
             observability, "SENTRY_DSN", "https://key@example.invalid/1",
         ), sentry_sdk.isolation_scope() as iso:
             iso.set_client(client)
+            # What a real run has already attached by the time this fires.
+            sentry_sdk.set_context(
+                "audit_results", {"rows": [{"work_request": WR_A}]})
+            sentry_sdk.set_context("configuration", {"max_groups": 0})
+            sentry_sdk.add_breadcrumb(
+                category="httpx",
+                message=f"GET /group_content_hash?wr=eq.{WR_A}"
+                        "&identifier=eq.Private_Person")
             caller()
         self.assertEqual(len(events), 2)
         sent = repr(events)
@@ -1233,6 +1241,9 @@ class SentryAlertTests(unittest.TestCase):
         self.assertIn("1 billing file(s) held", sent)
         self.assertIn("'function': 'caller'", sent)
         self.assertNotIn("Private Person", sent)
+        self.assertNotIn("Private_Person", sent)
+        self.assertNotIn(WR_A, sent)
+        self.assertIn("max_groups", sent)
 
 
 class RecordedWrReaderTests(unittest.TestCase):
@@ -1287,6 +1298,56 @@ class CleanupHeldWrTests(unittest.TestCase):
         deleted = [c.args[1] for c in
                    client.Attachments.delete_attachment.call_args_list]
         self.assertEqual(deleted, [int(WR_A) * 10])
+
+
+class CleanupKeepsNewestUploadTests(unittest.TestCase):
+    """Two copies of one billing file share a name; upload time decides.
+
+    When the saved attachment record is out of date (its write failed) or
+    the old file could not be deleted, the new upload lands beside the old
+    one. Cleanup must remove the OLD copy, however Smartsheet lists them.
+    """
+
+    NAME = f"WR_{WR_A}_WeekEnding_072626_User_Pat.xlsx"
+    OLD = datetime.datetime(2026, 7, 26, 9, tzinfo=datetime.timezone.utc)
+    NEW = datetime.datetime(2026, 7, 26, 11, tzinfo=datetime.timezone.utc)
+
+    def _deleted(self, *atts: NS) -> list[int]:
+        client = mock.MagicMock()
+        client.Attachments.list_row_attachments.return_value = NS(
+            data=list(atts))
+        cleanup_untracked_sheet_attachments(
+            client, TARGET, {(WR_A, "072626", "primary", "Pat")}, False,
+            target_sheet=NS(rows=[NS(id=1)]))
+        return [c.args[1] for c in
+                client.Attachments.delete_attachment.call_args_list]
+
+    def test_same_name_keeps_newest_in_either_listing_order(self) -> None:
+        old = NS(id=1, name=self.NAME, created_at=self.OLD)
+        new = NS(id=2, name=self.NAME, created_at=self.NEW)
+        self.assertEqual(self._deleted(old, new), [1])
+        self.assertEqual(self._deleted(new, old), [1])
+
+    def test_old_file_with_time_in_its_name_loses_to_new_clean_name(
+        self,
+    ) -> None:
+        old = NS(id=1, created_at=self.OLD, name=(
+            f"WR_{WR_A}_WeekEnding_072626_235959_User_Pat_{'a' * 16}.xlsx"))
+        new = NS(id=2, name=self.NAME, created_at=self.NEW)
+        self.assertEqual(self._deleted(old, new), [1])
+
+    def test_unknown_age_deletes_nothing(self) -> None:
+        self.assertEqual(self._deleted(
+            NS(id=1, name=self.NAME, created_at=None),
+            NS(id=2, name=self.NAME, created_at=self.NEW)), [])
+
+    def test_real_sdk_attachments_carry_the_upload_time(self) -> None:
+        from smartsheet.models import Attachment
+        old, new = (
+            Attachment({"id": i, "name": self.NAME, "createdAt": at})
+            for i, at in ((1, "2026-07-26T09:00:00Z"),
+                          (2, "2026-07-26T11:00:00Z")))
+        self.assertEqual(self._deleted(old, new), [1])
 
 
 if __name__ == "__main__":
