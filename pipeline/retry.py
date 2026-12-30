@@ -96,6 +96,7 @@ __all__ = [
     "RateLimitAwareBackoff",
     "is_transient_network_error",
     "is_cell_limit_error",
+    "as_rate_limit_error",
     "get_sheet_paged",
     "CELL_LIMIT_API_CODE",
     "CELL_LIMIT",
@@ -404,6 +405,22 @@ def is_cell_limit_error(exc: BaseException) -> bool:
         isinstance(exc, ss_exc.ApiError)
         and _api_error_code(exc) == CELL_LIMIT_API_CODE
     )
+
+
+def as_rate_limit_error(
+    exc: BaseException,
+) -> ss_exc.RateLimitExceededError | None:
+    """Return ``exc`` as a ``RateLimitExceededError`` if it is a 429.
+
+    The SDK names the error from the JSON body's 4003 code. A 429 without
+    that code (an HTML page from a gateway, for example) arrives as a plain
+    ``ApiError`` that was never waited out, so check the HTTP status too.
+    """
+    if isinstance(exc, ss_exc.RateLimitExceededError):
+        return exc
+    if isinstance(exc, ss_exc.ApiError) and _http_status_code(exc) == 429:
+        return ss_exc.RateLimitExceededError(exc.error, exc.message)
+    return None
 
 
 def get_sheet_paged(

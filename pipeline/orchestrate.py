@@ -6668,7 +6668,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         logging.warning(
                             "🚦 Attachment cleanup skipped for sheet "
                             f"{_cleanup_sheet_id}: its attachment listing "
-                            "was still rate limited (429) after waiting. "
+                            "was still rate limited (429). "
                             "Nothing is deleted there this run; the next "
                             "full run checks it again."
                         )

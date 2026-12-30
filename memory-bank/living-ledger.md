@@ -10390,6 +10390,15 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   file that matches no current group and no cleanup rule stays until another reset or a manual delete.
   With `SUPABASE_HASH_STORE_AUTHORITATIVE` off (production has it on), an old file whose name carries the
   same data hash is kept instead of being uploaded again.
+- Follow-up, same PR - checked with the real SDK against a local HTTPS server. A persistent 4003 sends 3
+  requests in about 120 s and raises `RateLimitExceededError`. Gap: a 429 without the 4003 code (HTML, or
+  JSON with no `errorCode`) arrived as a plain `ApiError`, so cleanup and reset made one call per row (956
+  in the test). Change: `as_rate_limit_error` also checks the HTTP status, so both skip the sheet. Such a
+  429 is not waited out or counted. One labelled `application/json` with an unparsable body still falls
+  back per row, because the SDK raises `JSONDecodeError` and drops the status.
+- The SDK's HTTPS adapter (urllib3 `Retry(total=1)`) obeys `Retry-After` before `RateLimitAwareBackoff` sees
+  the 429: up to 6 requests per call, unlogged, and a wait as long as the header asks (6 h cap). The SDK
+  also sets no request timeout. Smartsheet's error-code page documents only 429/4003, with no header.
 - RULE - if incremental runs are ever enabled, a skipped cleanup waits for the next FULL run: an
   incremental run only prunes duplicates of the groups it processed.
 - Follow-up, same PR - the TARGET and PPP cleanups shared one cache keyed by row ID alone. A row ID on

@@ -26,6 +26,7 @@ for _p in (str(_TESTS.parent), str(_TESTS)):
         sys.path.insert(0, _p)
 
 import generate_weekly_pdfs as gwp  # noqa: E402
+import test_smartsheet_retry as retry_tests  # noqa: E402
 import test_upload_time_reserve as reserve_tests  # noqa: E402
 from pipeline import cleanup  # noqa: E402
 
@@ -330,6 +331,56 @@ class RateLimitedPreseedDefaultTests(unittest.TestCase):
         self.assertEqual(cleanup._preseed_live_attachment_listings(
             client, SHEET, {1}, memo), (0, 0))
         self.assertEqual(memo, {})
+
+
+class RateLimitWithoutSmartsheetCodeTests(unittest.TestCase):
+    """A 429 whose body lacks the 4003 code still skips the sheet.
+
+    The SDK reports it as a plain ``ApiError``. Runs the real SDK client
+    with only its HTTP session stubbed.
+    """
+
+    LIMITED = (
+        (429, "text/html", b"<html>Too Many Requests</html>"),
+        (429, "application/json", b'{"message": "Too Many Requests"}'),
+    )
+    PROBE = (200, "application/json", b'{"totalCount": 1, "data": []}')
+
+    def test_the_listing_reports_it_as_a_rate_limit(self) -> None:
+        for reply in self.LIMITED:
+            for before in ([], [self.PROBE]):
+                with self.subTest(reply=reply, before=before):
+                    client, requested = retry_tests._client_with_replies(
+                        [*before, reply])
+                    memo: dict = {}
+                    with self.assertRaises(RateLimitExceededError):
+                        cleanup._preseed_live_attachment_listings(
+                            client, SHEET, {1}, memo,
+                            raise_on_rate_limit=True)
+                    self.assertEqual(memo, {})
+                    self.assertEqual(len(requested), len(before) + 1)
+
+    def test_the_reset_purge_makes_no_per_row_call(self) -> None:
+        for reply in self.LIMITED:
+            with self.subTest(reply=reply), \
+                    tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(gwp, "OUTPUT_FOLDER", tmp), \
+                    self.assertLogs(level="WARNING") as cm:
+                client, requested = retry_tests._client_with_replies(
+                    [retry_tests._target_sheet_reply(), reply])
+                cleanup.purge_existing_hashed_outputs(
+                    client, SHEET, None, False)
+                # The sheet and one count probe, nothing after the 429.
+                self.assertEqual(len(requested), 2)
+                self.assertTrue(any(
+                    "Remote hash reset skipped" in r.getMessage()
+                    for r in cm.records))
+
+    def test_another_http_error_still_seeds_nothing(self) -> None:
+        client, _ = retry_tests._client_with_replies(
+            [(400, "text/html", b"<html>Bad Request</html>")])
+        self.assertEqual(cleanup._preseed_live_attachment_listings(
+            client, SHEET, {1}, {}, raise_on_rate_limit=True), (0, 0))
 
 
 class ResetPurgeRunTests(reserve_tests._MainDriver):
