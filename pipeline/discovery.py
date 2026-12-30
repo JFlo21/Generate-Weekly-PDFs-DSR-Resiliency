@@ -854,7 +854,10 @@ def discover_source_sheets(client):
             # incomplete set of billing rows — distinct from the strict-mode
             # column skip above, which is a legitimate disqualification.
             logging.warning(f"⚡ Failed to validate sheet {sid}: {e}")
-            sentry_capture_sheet_drop(sid, e)
+            # Only a failure that survives the second try below is a
+            # dropped sheet worth a Sentry event.
+            if _final_validation_try:
+                sentry_capture_sheet_drop(sid, e)
             _failed_validation_sids.append(sid)
             return None
 
@@ -868,6 +871,9 @@ def discover_source_sheets(client):
     # _validate_single_sheet's except branch, list.append is atomic under
     # the GIL so the parallel workers need no lock.
     _failed_validation_sids: list = []
+    # Read by _validate_single_sheet's except branch (closure); True only
+    # during the second try below.
+    _final_validation_try = False
     logging.info(f"🚀 Starting parallel discovery with {PARALLEL_WORKERS_DISCOVERY} workers for {len(base_sheet_ids)} sheets...")
     _discovery_start = datetime.datetime.now()
     with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS_DISCOVERY) as executor:
@@ -880,6 +886,22 @@ def discover_source_sheets(client):
                 logging.info(f"   ✅ [{i}/{len(futures)}] Discovered: {result['name']} (ID: {sid})")
             else:
                 logging.info(f"   ❌ [{i}/{len(futures)}] Skipped sheet ID {sid}")
+    if _failed_validation_sids:
+        # Second try, once every other sheet is validated. A sheet that
+        # fails again still aborts the run below (INC-05); no Smartsheet
+        # call is added when every sheet validated.
+        _retry_sids = list(_failed_validation_sids)
+        _failed_validation_sids.clear()
+        _final_validation_try = True
+        logging.warning(
+            f"🔁 {len(_retry_sids)} sheet(s) failed validation; trying "
+            "them once more before continuing..."
+        )
+        with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS_DISCOVERY) as executor:
+            for result in executor.map(_validate_single_sheet, _retry_sids):
+                if result is not None:
+                    discovered.append(result)
+                    logging.info(f"   ✅ Second try discovered: {result['name']} (ID: {result['id']})")
     _discovery_elapsed = (datetime.datetime.now() - _discovery_start).total_seconds()
     logging.info(f"⚡ Discovery complete: {len(discovered)} sheets validated in {_discovery_elapsed:.1f}s (parallel w/{PARALLEL_WORKERS_DISCOVERY} workers)")
     # Phase 11.1 (D-11.1-01): operator-visible validation split. Additive

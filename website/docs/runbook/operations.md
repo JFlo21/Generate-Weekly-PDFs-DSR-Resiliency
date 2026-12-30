@@ -53,7 +53,7 @@ Actions).
 6. A session-level failure fails the "Generate reports" step, so the
    run shows red. Search the step log for `💥 Session failed` to get
    the cause. `Source-sheet validation failed for N sheet(s)` means
-   discovery could not read a source sheet and stopped the run before
+   discovery could not read a source sheet, twice, and stopped the run before
    any purge, generation or upload; the sheet IDs are in the message.
    Fix the sheet and re-run. No reset is needed, because nothing was
    written.
@@ -64,6 +64,39 @@ runs showed green. Duration alone does not tell you whether reports
 were generated: check `files_generated` in `run_summary.json` (a
 session that failed writes no summary) or inspect the generated
 artifacts.
+
+## A source sheet failed: held billing files
+
+**Owned by:** Python billing pipeline (`pipeline/fetch.py`,
+`pipeline/failed_sheet_hold.py`).
+
+A sheet whose rows cannot be read is tried once more after every other
+sheet is done (`🔁 … source sheet(s) did not read cleanly`). If the
+second try works, the run is normal. If it fails too, the run stays
+green but holds the billing files that sheet could feed: they are not
+generated or uploaded, and their current attachments stay. All other
+files are generated.
+
+- **What was held:** the run page shows a "Billing files held" warning
+  with the sheet ID and the number of files. In the step log, search for
+  `held (source sheet failed)` for the list. Sentry gets one error with
+  the sheet ID and counts, and the cron monitor shows a failed check-in.
+- **Only that sheet's work requests are held** when the pipeline can
+  prove which ones they are: the sheet has not changed since the last
+  run, and that run saved every sheet's rows.
+- **Every file that would have been generated is held** when it cannot
+  (`cannot prove which billing files they feed`, with the reason). The
+  sheet-wide attachment cleanup is skipped too.
+- **What to do:** nothing if it happened once. The next run that reads
+  the sheet generates the held files. If the same sheet keeps failing,
+  fix it (sharing, a broken cell, sheet size); until then changed files
+  stay held.
+- **After a reset, `FORCE_GENERATION` or `REGEN_WEEKS` run:** the purge
+  is skipped, and a held file whose data has not changed is not picked
+  up later. Run the reset or forced run again.
+
+A sheet that fails during discovery, or a sheet over the cell limit that
+cannot be read in pages, still stops the whole run.
 
 ## Source sheet at Smartsheet's cell limit
 

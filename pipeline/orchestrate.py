@@ -51,6 +51,7 @@ from pipeline import pricing as _pricing
 from pipeline import change_detection as _cd
 from pipeline import discovery as _discovery
 from pipeline import fetch as _fetch
+from pipeline import failed_sheet_hold as _fsh
 from pipeline import grouping as _grouping
 from pipeline import excel as _excel
 from pipeline import cleanup as _cleanup
@@ -3307,7 +3308,7 @@ def _notes_token_held_wrs(groups: Any) -> set[str]:
 
 def _run_reset_purge(
     client: Any, hold_active: bool, *, test_mode: bool,
-    groups: Any = None,
+    groups: Any = None, source_sheet_failed: bool = False,
 ) -> bool:
     """Run the RESET_HASH_HISTORY / RESET_WR_LIST purge unless held.
 
@@ -3318,12 +3319,22 @@ def _run_reset_purge(
     hold will hold (``_notes_token_held_wrs`` over ``groups``) are left
     out of the purge; if that leaves a WR subset empty the purge is not
     called (an empty subset would purge every WR), and if the preflight
-    raises the whole purge is skipped (fail closed). Otherwise
-    byte-identical to the former inline block in ``main()``.
+    raises the whole purge is skipped (fail closed). It is also skipped
+    when a source sheet failed every read attempt
+    (``source_sheet_failed``): the held files would lose attachments
+    this run cannot rebuild. Otherwise byte-identical to the former
+    inline block in ``main()``.
     Returns True when a requested purge was skipped.
     """
     if not (RESET_HASH_HISTORY or RESET_WR_LIST):
         return False
+    if source_sheet_failed:
+        logging.warning(
+            "⚠️ RESET_* purge skipped because a source sheet failed; no "
+            "attachment was deleted. Run the reset again after a run "
+            "that reads every sheet."
+        )
+        return True
     if hold_active:
         logging.warning(
             "⚠️ Foreman notes: RESET_* purge skipped because the GF "
@@ -3593,6 +3604,11 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
     _fn_held_groups = {}
     _fn_run_report = {}
     _fn_purge_skipped = False
+    # Files held because a source sheet failed every read attempt:
+    # {group_key: (wr, week_raw, variant)}. Inactive on a clean run.
+    # Hoisted for the finally-block cron check-in, like the above.
+    _src_hold = _fsh.NO_HOLD
+    _src_held_groups = {}
 
     # Sentry cron check-in: signal "in_progress" at session start
     _cron_monitor_slug = os.getenv("SENTRY_CRON_MONITOR_SLUG", "weekly-excel-generation")
@@ -4015,6 +4031,19 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             ]
             _corr_held_rows = []
 
+        # Decide which billing files a failed source sheet feeds. Before
+        # the memory write, so the saved rows are still the last run's.
+        if not TEST_MODE:
+            _src_hold = _fsh.resolve_hold_scope(
+                _fetch.get_last_full_read_failed_sheet_ids(),
+                unchanged_sheet_ids=_discovery.get_last_discovery_skip_sids(),
+                ledger_rows=_mem_ledger_rows,
+                rows=all_rows,
+                correction_pairs=_rc.active_pairs,
+                read_recorded_wrs=_mem_reader.get_row_state_wrs,
+            )
+            _fsh.log_scope(_src_hold)
+
         # Phase 10 (MEM-02/MEM-03): per-sheet row-state shadow write.
         # Full mode ONLY (Phase 11 Plan 04) -- in incremental mode this
         # already happened inside _run_phase2_incremental (PHASE 2a fed
@@ -4116,7 +4145,12 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                 if not _fn.memory_write_blocked('sheet_registry'):
                     _mem_writer.upsert_sheet_registry(
                         _registry_sheets, _mem_run_id, _resolve_mem_sheet_kind,
-                        _fetch.get_last_sheet_versions(),
+                        _fetch.get_last_sheet_versions()
+                        if RUN_MEMORY_INCREMENTAL_ENABLED
+                        else _fsh.registry_versions(
+                            _src_hold, _fetch.get_last_sheet_versions(),
+                            _watermarks,
+                        ),
                         capture_times=_registry_capture_times,
                         full_read_sheets=_registry_full_read_ids,
                         column_mapping_sheets=_registry_mapping_sheets,
@@ -4428,7 +4462,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
         # 2026-11-04: WRs the notes-token hold will hold are spared too.
         _fn_purge_skipped = _run_reset_purge(
             client, _fn.gf_lookup_failed(), test_mode=TEST_MODE,
-            groups=groups,
+            groups=groups, source_sheet_failed=_src_hold.active,
         )
 
         if not groups and not _incremental_empty_affected_run:
@@ -5302,6 +5336,19 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                     )
                     continue
 
+                # A failed source sheet may feed this file: do not build
+                # it from the rows that are left. An unchanged hash means
+                # the published file is already what these rows give, so
+                # the normal skip below still applies to it. Not
+                # skip-confirmed: it stays regeneration debt, and its
+                # stored hash is untouched, so the next clean run
+                # generates it.
+                if _src_hold.holds(wr_num) and not _hash_unchanged:
+                    _src_held_groups[group_key] = (
+                        wr_num, week_raw, variant,
+                    )
+                    continue
+
                 # ── Billing audit snapshot: freeze personnel + emit run fingerprint ──
                 # Runs when the group hash has changed/is new, OR when some rows
                 # were not successfully frozen in a prior run (transient failure
@@ -5712,6 +5759,13 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                                 "wr": wr_num, "week": week_raw, "variant": variant, "hash": data_hash,
                             })
                             continue
+                        elif _src_hold.holds(wr_num):
+                            # Unchanged, but its attachment is missing:
+                            # still not rebuilt from incomplete rows.
+                            _src_held_groups[group_key] = (
+                                wr_num, week_raw, variant,
+                            )
+                            continue
                         else:
                             _mem_attachment_repair_keys.add(group_key)
                             logging.info(f"🔁 Regenerating {variant} WR {wr_num} week {week_raw} despite unchanged hash (attachment missing or verification failed)")
@@ -5924,6 +5978,12 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             + (f", {len(_fn_held_groups)} held "
                f"({_fn.held_reason_label(_fn_held_groups.values())})"
                if _fn_held_groups else "")
+            + (f", {len(_src_held_groups)} held (source sheet failed)"
+               if _src_hold.active else "")
+        )
+        _fsh.report_run_end(
+            _src_hold, _src_held_groups.values(),
+            github_actions=GITHUB_ACTIONS_MODE,
         )
         if _no_target_row_groups:
             _nt_error_line, _nt_values_line = format_no_target_row_summary(
@@ -6149,7 +6209,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         # Quick 261030-suf F5: groups held after a GF
                         # lookup failure are never generated this run.
                         unobservable=set(_no_target_row_groups)
-                        | set(_fn_held_groups),
+                        | set(_fn_held_groups) | set(_src_held_groups),
                     )
                     _shadow_group_result = _parity.compare_shadow_parity(
                         _shadow_candidate_hashes, _shadow_actual_hashes,
@@ -6716,7 +6776,13 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             if _ok or SKIP_UPLOAD
         }
         _corr_pass_failed = False
-        if not TEST_MODE and not _mem_groups_truncated:
+        # Also skipped when a source sheet failed: an absent key may only
+        # mean its rows were on that sheet.
+        if (
+            not TEST_MODE
+            and not _mem_groups_truncated
+            and not _src_hold.active
+        ):
             try:
                 _remove_empty_displaced_attachments(
                     client, groups, target_map, attachment_cache,
@@ -6742,7 +6808,8 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
         _corr_unsettled = _corr_unsettled_pairs(
             groups, _corr_settled,
             hold_all=(TEST_MODE or _mem_groups_truncated
-                      or _time_budget_exceeded or _corr_pass_failed),
+                      or _time_budget_exceeded or _corr_pass_failed
+                      or _src_hold.active),
         )
         if _corr_unsettled:
             logging.info(
@@ -6784,7 +6851,12 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                 _, file_id = derive_group_identity(
                     _first, **_identity_switches)
                 valid_wr_weeks.add((wr, week_raw, variant, file_id))
-        if not TEST_MODE:
+        if _src_hold.holds_everything:
+            logging.warning(
+                "🧷 Sheet-wide attachment cleanup skipped: a source sheet "
+                "failed and the files it feeds are not known"
+            )
+        elif not TEST_MODE:
             # Phase 11 Plan 08 (INC-05 retirement): attachment_cache is now
             # sourced from pipeline_memory.group_state, which only knows
             # the identities THIS pipeline wrote -- it cannot prove a row
@@ -6875,6 +6947,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                     vac_legacy_wr_scope=_vac_scope,
                     primary_wr_scope=_primary_scope,
                     held_wr_weeks=_fn_held_wr_weeks,
+                    held_wrs=_src_hold.wrs,
                     # Phase 11 Plan 03 (CONTEXT.md D-06 — highest-severity
                     # finding of the phase): in incremental mode `groups`
                     # is a strict subset of the live groups, so
@@ -6974,6 +7047,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         keep_historical=True if _resolved_mode == 'incremental' else None,
                         dry_run=SKIP_UPLOAD,
                         held_wr_weeks=_fn_held_wr_weeks,
+                        held_wrs=_src_hold.wrs,
                     )
 
         # Cleanup legacy / stale Excel files so only current system outputs remain
@@ -7569,6 +7643,8 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                     (not _session_failed)
                     and _groups_errored == 0
                     and not _fn_held_groups
+                    # A source sheet that failed every read attempt too.
+                    and not _src_hold.active
                 )
                 capture_checkin(
                     monitor_slug=_cron_monitor_slug,

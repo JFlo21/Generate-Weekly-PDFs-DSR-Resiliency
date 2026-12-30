@@ -211,6 +211,7 @@ def cleanup_untracked_sheet_attachments(
     dry_run: bool = False,
     keep_historical: bool | None = None,
     held_wr_weeks: set[tuple[str, str]] | None = None,
+    held_wrs: frozenset[str] | None = None,
 ):
     """Prune only older variants for identities processed this run (VARIANT-AWARE).
 
@@ -317,6 +318,11 @@ def cleanup_untracked_sheet_attachments(
         The per-sheet ``variant_whitelist`` gate still applies. None or
         empty (every run without a hold) is byte-identical.
 
+    held_wrs: Work Requests fed by a source sheet that failed this run
+        (``pipeline.failed_sheet_hold``). Their attachments are not
+        touched at all, older duplicates included. None or empty (every
+        run whose sheets all read cleanly) is byte-identical.
+
     CRITICAL: Identity includes variant dimension to prevent primary/helper cross-deletion.
               Each (wr, week, variant, identifier) is treated as independent.
     """
@@ -378,6 +384,8 @@ def cleanup_untracked_sheet_attachments(
                 ident = build_group_identity(name)
                 if ident:
                     wr, week, variant, _identifier = ident
+                    if held_wrs and wr in held_wrs:
+                        continue
                     # Quick 261030-suf F7: a held (wr, week) keeps its
                     # files until its replacement is actually uploaded.
                     # Checked before every prune rule, including the

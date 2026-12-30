@@ -1,0 +1,728 @@
+"""A source sheet that fails every read attempt holds only its files.
+
+``EndToEndHoldTests`` drives the real ``orchestrate.main()`` (fetch,
+grouping, Excel generation, upload, attachment cleanup) against an
+in-memory Smartsheet and in-memory saved state, over several runs. Only
+discovery and the outside services are faked. Everything is offline;
+Work Request numbers are fictional.
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+from typing import Any
+from unittest import mock
+
+_TESTS = Path(__file__).resolve().parent
+_REPO_ROOT = _TESTS.parent
+for _p in (str(_REPO_ROOT), str(_TESTS)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import _foreman_notes_golden as golden  # noqa: E402
+import sentry_sdk  # noqa: E402
+from sentry_sdk.crons.consts import MonitorStatus  # noqa: E402
+
+import generate_weekly_pdfs as gwp  # noqa: E402
+from pipeline import (  # noqa: E402
+    config,
+    discovery,
+    fetch,
+)
+from pipeline import failed_sheet_hold as fsh  # noqa: E402
+from pipeline import foreman_notes as fn  # noqa: E402
+from pipeline.cleanup import (  # noqa: E402
+    cleanup_untracked_sheet_attachments,
+)
+from pipeline_memory import reader as mem_reader  # noqa: E402
+from pipeline_memory import writer as mem_writer  # noqa: E402
+
+SHEET_A, SHEET_B, SHEET_C = 7101, 7102, 7103
+TARGET = 7900
+WR_A = "90101"       # only on sheet A
+WR_B = "90102"       # only on sheet B
+WR_SHARED = "90103"  # on sheets A and B
+WR_C = "90104"       # only on sheet C
+ALL_WRS = [WR_A, WR_B, WR_SHARED, WR_C]
+COLUMNS = {
+    "Work Request #": 1, "Weekly Reference Logged Date": 2,
+    "Snapshot Date": 3, "CU": 4, "Quantity": 5, "Units Total Price": 6,
+    "Units Completed?": 7, "Foreman": 8, "Dept #": 9, "Job #": 10,
+    "Work Type": 11, "Customer Name": 12, "Scope #": 13,
+}
+WR_RE = re.compile(r"WR_(\d+)_")
+
+
+class World:
+    """In-memory Smartsheet plus the saved state between runs."""
+
+    def __init__(self) -> None:
+        self.sheets: dict[int, list[dict[str, Any]]] = {
+            SHEET_A: [], SHEET_B: [], SHEET_C: [],
+        }
+        self.live_version = dict.fromkeys(self.sheets, 1)
+        self.broken: set[int] = set()
+        self.fail_next: dict[int, int] = {}
+        self.reads: list[int] = []
+        self.attachments: dict[int, list[NS]] = {
+            int(wr): [] for wr in ALL_WRS
+        }
+        self._next_id = 1
+        # Supabase
+        self.registry: dict[int, dict[str, Any]] = {}
+        self.row_state: dict[int, set[str]] = {}
+        self.hashes: dict[tuple, str] = {}
+        self.ledger: list[dict[str, Any]] = []
+        self.recorded_wr_reads: list[int] = []
+        for sheet, wrs in (
+            (SHEET_A, (WR_A, WR_SHARED)), (SHEET_B, (WR_B, WR_SHARED)),
+            (SHEET_C, (WR_C,)),
+        ):
+            for wr in wrs:
+                self.add_row(sheet, wr)
+        self.live_version = dict.fromkeys(self.sheets, 1)
+
+    def new_id(self) -> int:
+        self._next_id += 1
+        return self._next_id
+
+    def add_row(self, sheet: int, wr: str) -> None:
+        row_id = self.new_id()
+        self.sheets[sheet].append({
+            "id": row_id, "Work Request #": wr,
+            "Weekly Reference Logged Date": "2026-07-26",
+            "Snapshot Date": "2026-07-21", "CU": "ZZ-1", "Quantity": 2,
+            "Units Total Price": f"${50 + row_id}.00",
+            "Units Completed?": True,
+            "Foreman": "Pat Example", "Dept #": "520", "Job #": "J-1",
+            "Work Type": "Install", "Customer Name": "Example Utility",
+            "Scope #": "S-1",
+        })
+        self.live_version[sheet] += 1
+
+    # -- Smartsheet ------------------------------------------------------
+    def get_sheet(self, sheet_id: int, **kw: Any) -> NS:
+        if sheet_id == TARGET:
+            return NS(
+                columns=[NS(id=1, title="Work Request #")],
+                rows=[NS(id=int(wr), cells=[
+                    NS(column_id=1, value=wr, display_value=wr)
+                ]) for wr in ALL_WRS],
+            )
+        # Count the row fetch only. The billing audit ("include") and the
+        # parity check ("if_version_after") do their own reads.
+        if "include" not in kw and "if_version_after" not in kw:
+            self.reads.append(sheet_id)
+        if self.fail_next.get(sheet_id, 0) > 0:
+            self.fail_next[sheet_id] -= 1
+            raise RuntimeError("temporary failure")
+        if sheet_id in self.broken:
+            raise RuntimeError("still failing")
+        return NS(version=self.live_version[sheet_id], rows=[
+            NS(id=row["id"], modified_at=None, cells=[
+                NS(column_id=cid, value=row[name], display_value=None)
+                for name, cid in COLUMNS.items()
+            ]) for row in self.sheets[sheet_id]
+        ])
+
+    def attach(self, _sheet: int, row_id: int, spec: tuple) -> NS:
+        att = NS(id=self.new_id(), name=spec[0])
+        self.attachments[row_id].append(att)
+        return NS(data=att)
+
+    def list_attachments(self, _sheet: int, row_id: int) -> NS:
+        return NS(data=list(self.attachments[row_id]))
+
+    def delete_attachment(self, _sheet: int, att_id: int) -> None:
+        for row_id, atts in self.attachments.items():
+            self.attachments[row_id] = [a for a in atts if a.id != att_id]
+
+    def client(self) -> mock.MagicMock:
+        client = mock.MagicMock()
+        client.Sheets.get_sheet.side_effect = self.get_sheet
+        att = client.Attachments
+        att.attach_file_to_row.side_effect = self.attach
+        att.list_row_attachments.side_effect = self.list_attachments
+        att.delete_attachment.side_effect = self.delete_attachment
+        att.list_all_attachments.side_effect = RuntimeError("no bulk list")
+        return client
+
+    def names(self, wr: str) -> list[str]:
+        return sorted(a.name for a in self.attachments[int(wr)])
+
+    # -- discovery (its version check only) ------------------------------
+    def discover(self, _client: Any) -> list[dict[str, Any]]:
+        discovery._set_last_discovery_skip_sids([
+            sid for sid, version in self.live_version.items()
+            if self.registry.get(sid, {}).get("last_sheet_version")
+            == version
+        ])
+        return [
+            {"id": sid, "name": f"Sheet {sid}",
+             "column_mapping": dict(COLUMNS)} for sid in self.sheets
+        ]
+
+    # -- Supabase --------------------------------------------------------
+    def memory_reader(self) -> mock.MagicMock:
+        def by_wr(wrs: Any) -> dict[str, list[dict[str, Any]]]:
+            out: dict[str, list[dict[str, Any]]] = {}
+            for (wr, week, variant, ident), digest in self.hashes.items():
+                if wr in wrs:
+                    out.setdefault(wr, []).append({
+                        "week_ending": week, "variant": variant,
+                        "identifier": ident, "content_hash": digest,
+                    })
+            return out
+
+        def recorded(sheet_id: int) -> set[str]:
+            self.recorded_wr_reads.append(sheet_id)
+            return set(self.row_state.get(sheet_id, set()))
+
+        reader = mock.MagicMock()
+        reader.get_sheet_watermarks.side_effect = lambda _ids: {
+            sid: dict(row) for sid, row in self.registry.items()
+        }
+        reader.get_last_run_ledger_status.return_value = None
+        reader.get_recent_run_ledger_rows.side_effect = (
+            lambda _n: list(self.ledger))
+        reader.get_group_state_attachments_by_wr.return_value = {}
+        reader.get_group_state_content_hashes_by_wr.side_effect = by_wr
+        reader.get_row_state_wrs.side_effect = recorded
+        return reader
+
+    def memory_writer(self) -> mock.MagicMock:
+        def rows(sheet_id: int, _run: str, bucket: list) -> dict[str, Any]:
+            self.row_state.setdefault(sheet_id, set()).update(
+                str(r["Work Request #"]) for r in bucket)
+            return {"status": "ok", "affected": set(), "rows_errored": 0}
+
+        def registry(sheets: list, _run: str, _kind: Any, versions: dict,
+                     **_kw: Any) -> None:
+            for sheet in sheets:
+                self.registry[sheet["id"]] = {
+                    "last_sheet_version": versions.get(sheet["id"]),
+                    "column_mapping": sheet["column_mapping"],
+                }
+
+        def groups(records: list, _run: str) -> None:
+            for r in records:
+                self.hashes[(
+                    r["wr"], str(r["week_ending"]), r["variant"],
+                    r["identifier"],
+                )] = r["content_hash"]
+
+        def finish(_run: str, **counters: Any) -> None:
+            self.ledger.insert(0, {
+                "run_id": _run, "started_at": "2026-07-27T00:00:00Z",
+                "finished_at": "2026-07-27T01:00:00Z",
+                "status": counters.pop("status", "success"),
+                "notes": counters,
+            })
+
+        writer = mock.MagicMock()
+        writer.resolve_run_id.return_value = "run-1"
+        writer.run_ledger_start.return_value = True
+        writer.UPSERT_CONFIRMED_STATUSES = (
+            mem_writer.UPSERT_CONFIRMED_STATUSES)
+        writer.upsert_rows_bulk_result.side_effect = rows
+        writer.upsert_sheet_registry.side_effect = registry
+        writer.upsert_group_state.side_effect = groups
+        writer.run_ledger_finish.side_effect = finish
+        return writer
+
+
+class EndToEndHoldTests(unittest.TestCase):
+    def setUp(self) -> None:
+        fn.reset_state()
+        self.addCleanup(fn.reset_state)
+        self.addCleanup(discovery._set_last_discovery_skip_sids, [])
+        self.world = World()
+
+    def run_once(self, **overrides: Any) -> NS:
+        """One full pipeline run; what it uploaded, logged, reported."""
+        from pipeline import orchestrate as orch
+
+        world = self.world
+        before = {
+            a.id for atts in world.attachments.values() for a in atts}
+        world.reads.clear()
+        world.recorded_wr_reads.clear()
+        audit = mock.MagicMock()
+        audit.any_flag_enabled.return_value = False
+        audit.lookup_group_hash.return_value = None
+        checkin, stdout = mock.MagicMock(), io.StringIO()
+        excel = mock.MagicMock(side_effect=orch.generate_excel)
+        values: list[tuple[Any, str, Any]] = [
+            (config, "TEST_MODE", False), (gwp, "TEST_MODE", False),
+            (orch, "API_TOKEN", "fake-token"),
+            (gwp, "SENTRY_DSN", "https://key@example.invalid/1"),
+            (gwp, "BILLING_AUDIT_AVAILABLE", False),
+            (gwp, "_billing_audit_writer", audit),
+            (gwp, "RATE_CUTOFF_DATE", None),
+            (gwp, "TARGET_SHEET_ID", TARGET),
+            (orch, "TARGET_SHEET_ID", TARGET),
+            (gwp, "PRIMARY_CLAIM_ATTRIBUTION_ENABLED", False),
+            (gwp, "SUBCONTRACTOR_PPP_SHEET_ID", None),
+            (orch, "SKIP_UPLOAD", False), (orch, "PARALLEL_WORKERS", 1),
+            (orch, "RUN_MEMORY_WRITE_ENABLED", True),
+            (orch, "GITHUB_ACTIONS_MODE", True),
+            (orch, "_mem_writer", world.memory_writer()),
+            (orch, "_mem_reader", world.memory_reader()),
+            (orch, "capture_checkin", checkin),
+            (orch, "generate_excel", excel),
+        ]
+        values += [(orch, name, value) for name, value in overrides.items()]
+        with contextlib.ExitStack() as stack:
+            out = stack.enter_context(tempfile.TemporaryDirectory())
+            stack.enter_context(golden.pinned_env(output_folder=out))
+            for module, name, value in values:
+                stack.enter_context(mock.patch.object(module, name, value))
+            stack.enter_context(mock.patch.object(
+                orch, "_sentry_cron_checkin_start", return_value="c1"))
+            stack.enter_context(mock.patch.object(
+                orch.smartsheet, "Smartsheet",
+                return_value=world.client()))
+            stack.enter_context(mock.patch.object(
+                orch, "discover_source_sheets", side_effect=world.discover))
+            stack.enter_context(sentry_sdk.isolation_scope())
+            stack.enter_context(contextlib.redirect_stdout(stdout))
+            with self.assertLogs(level="INFO") as logs:
+                orch.main()
+        uploaded = sorted(
+            WR_RE.match(a.name).group(1)  # type: ignore[union-attr]
+            for atts in world.attachments.values() for a in atts
+            if a.id not in before)
+        return NS(
+            uploaded=uploaded,
+            built=sorted(str(c.args[1][0]["Work Request #"])
+                         for c in excel.call_args_list),
+            records=logs.records,
+            text="\n".join(r.getMessage() for r in logs.records),
+            stdout=stdout.getvalue(),
+            checkin=checkin.call_args.kwargs["status"],
+            reads=sorted(world.reads),
+            recorded_reads=list(world.recorded_wr_reads),
+        )
+
+    def _baseline(self) -> None:
+        first = self.run_once()
+        self.assertEqual(first.uploaded, ALL_WRS)
+
+    def _change_all(self) -> None:
+        """Every work request gets a new row on a sheet that works."""
+        self.world.add_row(SHEET_A, WR_A)
+        self.world.add_row(SHEET_A, WR_SHARED)
+        self.world.add_row(SHEET_C, WR_C)
+
+    def test_clean_run_reads_each_sheet_once_and_holds_nothing(self) -> None:
+        self._baseline()
+        self._change_all()
+        run = self.run_once()
+        self.assertEqual(run.uploaded, [WR_A, WR_SHARED, WR_C])
+        self.assertEqual(run.reads, [SHEET_A, SHEET_B, SHEET_C])
+        self.assertEqual(run.recorded_reads, [])
+        self.assertNotIn("source sheet failed", run.text)
+        self.assertNotIn("::warning", run.stdout)
+        self.assertEqual(run.checkin, MonitorStatus.OK)
+
+    def test_second_try_recovers_the_sheet(self) -> None:
+        self._baseline()
+        self._change_all()
+        self.world.fail_next[SHEET_B] = 1
+        run = self.run_once()
+        self.assertEqual(run.uploaded, [WR_A, WR_SHARED, WR_C])
+        self.assertEqual(run.reads, [SHEET_A, SHEET_B, SHEET_B, SHEET_C])
+        self.assertEqual(run.checkin, MonitorStatus.OK)
+        self.assertEqual(
+            [r for r in run.records if r.levelname == "ERROR"], [])
+
+    def test_only_the_failed_sheets_files_are_held(self) -> None:
+        self._baseline()
+        before = {wr: self.world.names(wr) for wr in ALL_WRS}
+        hashes = dict(self.world.hashes)
+        self._change_all()
+        self.world.broken.add(SHEET_B)
+
+        run = self.run_once()
+
+        # WR_SHARED also has rows on the healthy sheet A: built from those
+        # alone it would be short, so it is held. WR_A and WR_C are not.
+        self.assertEqual(run.uploaded, [WR_A, WR_C])
+        self.assertEqual(run.built, [WR_A, WR_C])
+        for wr in (WR_B, WR_SHARED):
+            self.assertEqual(self.world.names(wr), before[wr])
+            key = next(k for k in hashes if k[0] == wr)
+            self.assertEqual(self.world.hashes[key], hashes[key])
+        self.assertEqual(run.checkin, MonitorStatus.ERROR)
+        self.assertIn("::warning title=Billing files held", run.stdout)
+
+    def _add_older_copy(self, wr: str) -> str:
+        """A duplicate the sheet-wide cleanup removes on a clean run."""
+        name = f"WR_{wr}_WeekEnding_072626_000001_{'0' * 16}.xlsx"
+        self.world.attachments[int(wr)].insert(0, NS(
+            id=self.world.new_id(), name=name, created_at=None))
+        return name
+
+    def test_cleanup_leaves_a_failed_sheets_attachments_alone(self) -> None:
+        self._baseline()
+        copies = {wr: self._add_older_copy(wr) for wr in (WR_B, WR_C)}
+        self.world.broken.add(SHEET_B)
+        self.run_once()
+        self.assertIn(copies[WR_B], self.world.names(WR_B))
+        self.assertNotIn(copies[WR_C], self.world.names(WR_C))
+        self.world.broken.clear()
+        self.run_once()
+        self.assertNotIn(copies[WR_B], self.world.names(WR_B))
+
+    def test_cleanup_is_skipped_when_the_files_are_unknown(self) -> None:
+        self._baseline()
+        copy = self._add_older_copy(WR_C)
+        self.world.row_state.pop(SHEET_B)
+        self.world.broken.add(SHEET_B)
+        self.run_once()
+        self.assertIn(copy, self.world.names(WR_C))
+
+    def test_logs_name_the_sheet_and_files_without_wr_in_errors(self) -> None:
+        self._baseline()
+        self._change_all()
+        self.world.broken.add(SHEET_B)
+        run = self.run_once()
+        errors = [r.getMessage() for r in run.records
+                  if r.levelname == "ERROR"]
+        summary = [m for m in errors if "billing file(s) held" in m]
+        self.assertEqual(len(summary), 1)
+        self.assertIn(str(SHEET_B), summary[0])
+        self.assertIn("1 billing file(s) held", summary[0])
+        for wr in ALL_WRS:
+            self.assertNotIn(wr, "\n".join(errors) + run.stdout)
+        self.assertIn(
+            f"Work request {WR_SHARED} week 072626 primary held", run.text)
+        self.assertIn("1 held (source sheet failed)", run.text)
+
+    def test_next_clean_run_generates_the_held_files(self) -> None:
+        self._baseline()
+        self._change_all()
+        self.world.broken.add(SHEET_B)
+        self.run_once()
+        self.world.broken.clear()
+        run = self.run_once()
+        self.assertEqual(run.uploaded, [WR_SHARED])
+        self.assertEqual(run.checkin, MonitorStatus.OK)
+        self.assertEqual(self.run_once().uploaded, [])
+
+    def test_sheet_failing_twice_in_a_row_still_holds_only_its_files(
+        self,
+    ) -> None:
+        self._baseline()
+        self.world.broken.add(SHEET_B)
+        self.assertEqual(self.run_once().uploaded, [])
+        self._change_all()
+        self.assertEqual(self.run_once().uploaded, [WR_A, WR_C])
+
+    def _assert_everything_held(self) -> NS:
+        before = {wr: self.world.names(wr) for wr in ALL_WRS}
+        run = self.run_once()
+        self.assertEqual(run.uploaded, [])
+        self.assertEqual(run.built, [])
+        self.assertEqual(
+            {wr: self.world.names(wr) for wr in ALL_WRS}, before)
+        self.assertIn("cannot prove which billing files", run.text)
+        self.assertEqual(run.checkin, MonitorStatus.ERROR)
+        return run
+
+    def test_changed_failed_sheet_holds_every_changed_file(self) -> None:
+        # The new row may belong to any work request, so nothing the saved
+        # rows say can clear another file.
+        self._baseline()
+        self._change_all()
+        self.world.add_row(SHEET_B, WR_C)
+        self.world.broken.add(SHEET_B)
+        self._assert_everything_held()
+        # Everything held, and the unread row, arrives on the next run.
+        self.world.broken.clear()
+        self.assertEqual(self.run_once().uploaded, [WR_A, WR_SHARED, WR_C])
+
+    def test_missing_saved_rows_hold_every_changed_file(self) -> None:
+        self._baseline()
+        self._change_all()
+        self.world.row_state.pop(SHEET_B)
+        self.world.broken.add(SHEET_B)
+        self._assert_everything_held()
+
+    def test_unconfirmed_last_run_holds_every_changed_file(self) -> None:
+        self._baseline()
+        self._change_all()
+        self.world.ledger[0]["notes"]["mem_confirmed"] = False
+        self.world.broken.add(SHEET_B)
+        self._assert_everything_held()
+
+    def test_reset_run_deletes_nothing_and_builds_the_rest(self) -> None:
+        self._baseline()
+        before = {wr: self.world.names(wr) for wr in ALL_WRS}
+        self.world.broken.add(SHEET_B)
+        run = self.run_once(RESET_HASH_HISTORY=True)
+        self.assertEqual(run.built, [WR_A, WR_C])
+        self.assertIn("RESET_* purge skipped", run.text)
+        self.assertEqual(
+            {wr: self.world.names(wr) for wr in ALL_WRS}, before)
+
+    def test_missing_attachment_is_not_rebuilt_from_part_of_the_rows(
+        self,
+    ) -> None:
+        self._baseline()
+        self.world.attachments[int(WR_SHARED)] = []
+        self.world.broken.add(SHEET_B)
+        self.assertEqual(self.run_once().uploaded, [])
+        self.world.broken.clear()
+        self.assertEqual(self.run_once().uploaded, [WR_SHARED])
+
+    def test_unchanged_file_with_no_attachment_is_not_rebuilt(self) -> None:
+        # Which files the sheet feeds is unknown, so even a file whose
+        # rows look unchanged may not be built again.
+        self._baseline()
+        self.world.attachments[int(WR_C)] = []
+        self.world.row_state.pop(SHEET_B)
+        self.world.broken.add(SHEET_B)
+        run = self.run_once()
+        self.assertEqual(run.built, [])
+        self.assertIn(f"Work request {WR_C} week 072626", run.text)
+        self.world.broken.clear()
+        self.assertEqual(self.run_once().uploaded, [WR_C])
+
+    def test_partly_read_sheet_holds_its_files(self) -> None:
+        # The sheet answers, but processing stops after its first row.
+        self._baseline()
+        self._change_all()
+        self.world.sheets[SHEET_B][1]["Units Total Price"] = "bad"
+        real = fetch.parse_price
+
+        def parse(value: Any) -> float:
+            if value == "bad":
+                raise ValueError("bad row")
+            return real(value)
+
+        with mock.patch.object(fetch, "parse_price", parse):
+            run = self.run_once()
+        self.assertEqual(run.uploaded, [WR_A, WR_C])
+
+
+class FetchSecondTryTests(unittest.TestCase):
+    """``get_all_source_rows`` against the in-memory Smartsheet."""
+
+    def setUp(self) -> None:
+        self.world = World()
+        patcher = mock.patch.object(gwp, "RATE_CUTOFF_DATE", None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def fetch(self) -> list[dict[str, Any]]:
+        sources = [
+            {"id": s, "name": f"Sheet {s}", "column_mapping": dict(COLUMNS)}
+            for s in self.world.sheets
+        ]
+        return fetch.get_all_source_rows(self.world.client(), sources)
+
+    def test_recovered_sheet_is_complete_and_not_an_error(self) -> None:
+        self.world.fail_next[SHEET_B] = 1
+        with mock.patch.object(
+            fetch, "sentry_capture_with_context",
+        ) as capture:
+            rows = self.fetch()
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(fetch.get_last_full_read_failed_sheet_ids(), set())
+        self.assertIn(SHEET_B, fetch.get_last_sheet_versions())
+        capture.assert_not_called()
+
+    def test_partial_first_try_is_replaced_not_added(self) -> None:
+        self.world.sheets[SHEET_B][1]["Units Total Price"] = "bad"
+        real, seen = fetch.parse_price, []
+
+        def parse(value: Any) -> float:
+            if value == "bad":
+                seen.append(value)
+                if len(seen) == 1:
+                    raise ValueError("bad row")
+                return 60.0
+            return real(value)
+
+        with mock.patch.object(fetch, "parse_price", parse):
+            rows = self.fetch()
+        ids = [r["__row_id"] for r in rows]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(len(ids), 5)
+        self.assertEqual(fetch.get_last_full_read_failed_sheet_ids(), set())
+
+    def test_failed_twice_is_reported_once_without_a_version(self) -> None:
+        self.world.broken.add(SHEET_B)
+        with mock.patch.object(
+            fetch, "sentry_capture_with_context",
+        ) as capture:
+            rows = self.fetch()
+        self.assertEqual({r["__source_sheet_id"] for r in rows},
+                         {SHEET_A, SHEET_C})
+        self.assertEqual(
+            fetch.get_last_full_read_failed_sheet_ids(), {SHEET_B})
+        self.assertNotIn(SHEET_B, fetch.get_last_sheet_versions())
+        capture.assert_called_once()
+
+
+class DiscoverySecondTryTests(unittest.TestCase):
+    SHEET = 5551111
+
+    def discover(self, failures: int) -> tuple[Any, mock.MagicMock]:
+        good = NS(name="S", version=1, rows=[], columns=[
+            NS(id=55, title="Weekly Reference Logged Date", type="DATE"),
+            NS(id=56, title="Work Request #", type="TEXT_NUMBER"),
+        ])
+        client = mock.MagicMock()
+        client.Sheets.get_sheet.side_effect = (
+            [RuntimeError("temporary failure")] * failures + [good] * 3)
+        client.Sheets.list_sheets.return_value = NS(data=[])
+        env = {
+            "LIMITED_SHEET_IDS": str(self.SHEET),
+            "SUBCONTRACTOR_FOLDER_IDS": "", "ORIGINAL_CONTRACT_FOLDER_IDS": "",
+        }
+        with mock.patch.dict("os.environ", env), mock.patch.object(
+            gwp, "SUBCONTRACTOR_FOLDER_IDS", [],
+        ), mock.patch.object(
+            gwp, "ORIGINAL_CONTRACT_FOLDER_IDS", [],
+        ), mock.patch.object(
+            discovery, "sentry_capture_sheet_drop",
+        ) as capture:
+            try:
+                return discovery.discover_source_sheets(client), capture
+            except RuntimeError as exc:
+                return exc, capture
+
+    def test_second_try_keeps_the_sheet(self) -> None:
+        result, capture = self.discover(1)
+        self.assertEqual([s["id"] for s in result], [self.SHEET])
+        capture.assert_not_called()
+
+    def test_failing_twice_still_stops_the_run(self) -> None:
+        result, capture = self.discover(2)
+        self.assertIsInstance(result, RuntimeError)
+        self.assertIn(str(self.SHEET), str(result))
+        capture.assert_called_once()
+
+
+class ResolveScopeTests(unittest.TestCase):
+    LEDGER = [{"started_at": "t", "status": "success",
+               "notes": {"mem_confirmed": True}}]
+
+    def resolve(self, failed: set[int], **kw: Any) -> fsh.HoldScope:
+        args: dict[str, Any] = {
+            "unchanged_sheet_ids": {1, 2}, "ledger_rows": self.LEDGER,
+            "rows": [], "correction_pairs": lambda: set(),
+            "read_recorded_wrs": {1: {"11"}, 2: {"22"}}.get,
+        }
+        args.update(kw)
+        return fsh.resolve_hold_scope(failed, **args)
+
+    def test_no_failure_reads_nothing(self) -> None:
+        boom = mock.Mock(side_effect=AssertionError)
+        scope = self.resolve(
+            set(), read_recorded_wrs=boom, correction_pairs=boom)
+        self.assertIs(scope, fsh.NO_HOLD)
+        self.assertFalse(scope.active or scope.holds("11"))
+
+    def test_partial_rows_and_corrections_are_added(self) -> None:
+        scope = self.resolve(
+            {1}, rows=[
+                {"__source_sheet_id": 1, "Work Request #": 33.0},
+                {"__source_sheet_id": 2, "Work Request #": "44"},
+            ], correction_pairs=lambda: {("55", "072626")})
+        self.assertEqual(scope.mode, fsh.MODE_WRS)
+        self.assertEqual(scope.wrs, {"11", "33", "55"})
+
+    def test_anything_unproven_holds_everything(self) -> None:
+        def boom(*_a: Any) -> Any:
+            raise RuntimeError("down")
+
+        cases: dict[str, dict[str, Any]] = {
+            "one of two changed": {"unchanged_sheet_ids": {1}},
+            "no ledger": {"ledger_rows": None},
+            "empty ledger": {"ledger_rows": []},
+            "last run failed": {"ledger_rows": [
+                {**self.LEDGER[0], "status": "failed"}, *self.LEDGER]},
+            "nothing recorded": {"read_recorded_wrs": lambda _s: set()},
+            "unreadable": {"read_recorded_wrs": lambda _s: None},
+            "reader raises": {"read_recorded_wrs": boom},
+            "corrections raise": {"correction_pairs": boom},
+        }
+        for name, kw in cases.items():
+            with self.subTest(name):
+                scope = self.resolve({1, 2}, **kw)
+                self.assertTrue(scope.holds_everything)
+                self.assertTrue(scope.holds("any"))
+
+    def test_only_proven_sheets_keep_their_saved_version(self) -> None:
+        scope = self.resolve({1, 2}, unchanged_sheet_ids={1})
+        versions = fsh.registry_versions(
+            scope, {3: 9},
+            {1: {"last_sheet_version": 5}, 2: {"last_sheet_version": 6}})
+        self.assertEqual(versions, {1: 5, 3: 9})
+
+
+class RecordedWrReaderTests(unittest.TestCase):
+    def _read(self, pages: list[Any]) -> tuple[Any, mock.MagicMock]:
+        client = mock.MagicMock()
+        table = client.schema.return_value.table.return_value
+        query = table.select.return_value.eq.return_value.order.return_value
+        with mock.patch.object(
+            mem_reader, "get_client", return_value=client,
+        ), mock.patch.object(
+            mem_reader, "with_retry", side_effect=lambda fn, op: (
+                fn(), pages.pop(0))[1],
+        ), mock.patch.object(mem_reader, "_ROW_STATE_PAGE_SIZE", 2):
+            return mem_reader.get_row_state_wrs(1), query
+
+    def test_reads_every_page(self) -> None:
+        wrs, query = self._read([
+            NS(data=[{"wr": "1"}, {"wr": "2"}]), NS(data=[{"wr": "3"}])])
+        self.assertEqual(wrs, {"1", "2", "3"})
+        self.assertEqual(
+            [c.args for c in query.range.call_args_list], [(0, 1), (2, 3)])
+
+    def test_failed_page_is_unknown_not_partial(self) -> None:
+        for bad in (None, NS(data=None)):
+            wrs, _ = self._read([NS(data=[{"wr": "1"}, {"wr": "2"}]), bad])
+            self.assertIsNone(wrs)
+
+    def test_no_client_is_unknown(self) -> None:
+        with mock.patch.object(mem_reader, "get_client", return_value=None):
+            self.assertIsNone(mem_reader.get_row_state_wrs(1))
+
+
+class CleanupHeldWrTests(unittest.TestCase):
+    def test_held_wr_loses_nothing_others_are_cleaned(self) -> None:
+        def pair(wr: str) -> list[NS]:
+            return [
+                NS(id=int(wr) * 10 + n,
+                   name=f"WR_{wr}_WeekEnding_072626_{t}_{h}.xlsx",
+                   created_at=None)
+                for n, (t, h) in enumerate(
+                    (("120000", "a" * 16), ("130000", "b" * 16)))
+            ]
+
+        rows = {1: pair(WR_A), 2: pair(WR_B)}
+        client = mock.MagicMock()
+        client.Attachments.list_row_attachments.side_effect = (
+            lambda _s, row: NS(data=rows[row]))
+        cleanup_untracked_sheet_attachments(
+            client, TARGET, {(WR_A, "072626", "primary", "")}, False,
+            target_sheet=NS(rows=[NS(id=1), NS(id=2)]),
+            held_wrs=frozenset({WR_B}))
+        deleted = [c.args[1] for c in
+                   client.Attachments.delete_attachment.call_args_list]
+        self.assertEqual(deleted, [int(WR_A) * 10])
+
+
+if __name__ == "__main__":
+    unittest.main()

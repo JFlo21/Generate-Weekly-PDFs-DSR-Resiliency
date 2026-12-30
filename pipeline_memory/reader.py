@@ -542,6 +542,52 @@ def get_row_state_row_ids(sheet_id: Any) -> set:
     return row_ids
 
 
+def get_row_state_wrs(sheet_id: Any) -> set[str] | None:
+    """Return every Work Request ever recorded for *sheet_id*, or None.
+
+    Read only when a source sheet failed every read attempt
+    (``pipeline.failed_sheet_hold``), to find the billing files it feeds.
+    Rows marked deleted are INCLUDED on purpose: ``deleted_at`` is not
+    cleared when a row comes back, and an extra Work Request only holds a
+    file that did not need it.
+
+    CALLER CONTRACT: None means "cannot confirm" (no client, or any page
+    failed; pages already read are discarded). An empty set means nothing
+    is recorded, which is not proof that the sheet feeds nothing.
+    """
+    client = get_client()
+    if client is None or not sheet_id:
+        return None
+
+    wrs: set[str] = set()
+    offset = 0
+    while True:
+        def _invoke(_offset=offset):
+            return (
+                client.schema("pipeline_memory")
+                .table("row_state")
+                .select("wr")
+                .eq("sheet_id", sheet_id)
+                .order("row_id")
+                .range(_offset, _offset + _ROW_STATE_PAGE_SIZE - 1)
+                .execute()
+            )
+
+        result = with_retry(_invoke, op="row_state_wrs")
+        rows = getattr(result, "data", None)
+        if not isinstance(rows, list):
+            logging.warning(
+                "get_row_state_wrs: sheet %s page at offset %d could not "
+                "be read; its work requests are unknown",
+                sheet_id, offset,
+            )
+            return None
+        wrs.update(str(row["wr"]) for row in rows if row.get("wr"))
+        if len(rows) < _ROW_STATE_PAGE_SIZE:
+            return wrs
+        offset += _ROW_STATE_PAGE_SIZE
+
+
 def get_group_state_attachments_by_wr(
     wrs: 'set[Any] | list[Any]',
 ) -> dict:

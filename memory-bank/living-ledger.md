@@ -10327,3 +10327,29 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   otherwise hit the job ceiling. Not exercised on a live run at the time of writing.
 - Tests: `tests/test_publish_time_limit.py` (arithmetic, `main()`, workflow wiring).
 
+
+## [2026-12-29 21:30] A failed source sheet holds only the billing files it feeds.
+
+- Gap: `get_all_source_rows` logged a failed sheet and returned the other sheets' rows. A group
+  shared with a healthy sheet was then regenerated short and replaced the good attachment, and the
+  run ended green. Only discovery failures and over-limit sheets stopped the run.
+- Second try: discovery and the row fetch each retry their failed sheets once, after all other
+  sheets are done. Failure lists, ERROR lines and Sentry events come from the second try only. A
+  partial first read is replaced, never added to. No extra Smartsheet call on a clean run.
+- Hold: `pipeline/failed_sheet_hold.py::resolve_hold_scope`. Scope is the failed sheet's recorded
+  WRs (`row_state.wr`, deleted rows included) only when the sheet is in discovery's
+  version-unchanged set, the newest `run_ledger` row is `success` with `mem_confirmed`, and the
+  rows can be read. Anything else holds every group that would be generated. WR level on purpose:
+  a missing row can move other rows of the same WR to another variant.
+- A held group gets no freeze, workbook, upload, hash or skip confirmation, so it stays
+  regeneration debt. `RESET_*` purge and the displaced-correction pass are skipped; sheet-wide
+  cleanup leaves held WRs alone (`held_wrs`), or is skipped when the scope is everything.
+- RULE - a finally failed sheet must not save this run's `Sheet.version`: a partial read would look
+  unchanged next run. A sheet proven current keeps its recorded version so a repeat failure stays
+  scoped (`registry_versions`; not under `RUN_MEMORY_INCREMENTAL_ENABLED`, where a NULL version is
+  what forces the full re-read).
+- RULE - new code that generates, replaces or deletes an attachment must respect `_src_hold`.
+- Known limits: a folder-listing failure in discovery still drops sheets silently (not covered
+  here); edits made to a sheet after discovery's version check are not visible; a forced run must
+  be repeated for held groups whose data did not change.
+- Tests: `tests/test_failed_sheet_hold.py` (real `main()` over several runs, in-memory services).
