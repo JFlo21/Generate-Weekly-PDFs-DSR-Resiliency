@@ -32,13 +32,20 @@ step), upload_deadline_passed.
 from __future__ import annotations
 
 import datetime
+import json
 import logging
+from types import SimpleNamespace
+from typing import Any, Iterable
 
 import sentry_sdk
 
 from pipeline.config import _RE_SANITIZE_HELPER_NAME
 from pipeline.observability import _redact_exception_message
-from pipeline.retry import smartsheet_call_with_retry
+from pipeline.retry import (
+    MalformedResponseError,
+    json_error_http_status,
+    smartsheet_call_with_retry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -523,3 +530,102 @@ def upload_deadline_passed(
 ) -> bool:
     """True when *deadline* is set and *now* is at or past it."""
     return deadline is not None and now >= deadline
+
+
+# ── Ambiguous upload replies (Greptile + Copilot review, PR #128) ─────
+# An upload answered with a 2xx whose body is not JSON may already be
+# attached. Retrying the whole delete+upload then either deletes it (a
+# row with no cached attachments is listed live, and the new file has
+# the same clean name) or attaches a duplicate (the cached listing never
+# shows it). The worker re-reads the row once instead and treats the
+# upload as done when the file is there.
+
+# Clock skew allowed between the runner and Smartsheet when telling the
+# file this upload created from an older one with the same name.
+UPLOAD_CONFIRM_SKEW_SECONDS: int = 120
+
+
+class UploadUnconfirmedError(RuntimeError):
+    """An upload got an unreadable 2xx and the row could not confirm it.
+
+    Not a transient error, so the retry helper does not retry it: the
+    upload is reported as an error, its hash is not saved, and the next
+    run replaces whatever is on the row.
+    """
+
+
+def upload_may_have_committed(exc: BaseException) -> bool:
+    """True when *exc* came from a reply whose upload may have succeeded.
+
+    That is a 2xx with a non-JSON body (``MalformedResponseError``, or the
+    SDK's ``json.JSONDecodeError`` for one labelled application/json), or
+    such an error whose status is unknown. A non-2xx (e.g. an empty 503)
+    attached nothing, so it is retried as before.
+    """
+    if isinstance(exc, MalformedResponseError):
+        status = exc.status_code
+    elif isinstance(exc, json.JSONDecodeError):
+        status = json_error_http_status(exc)
+    else:
+        return False
+    return status is None or 200 <= status <= 299
+
+
+def find_committed_upload(
+    client: Any,
+    sheet_id: int,
+    row_id: int,
+    filename: str,
+    *,
+    started_at: datetime.datetime,
+    known_ids: Iterable[Any] = (),
+) -> Any | None:
+    """Look for the attachment an ambiguous upload may have created.
+
+    Lists the row's attachments once (with the shared retry) and returns
+    an object shaped like the SDK's attach result (``.data`` is the
+    attachment) for an attachment named *filename* that is not in
+    *known_ids* and was created no earlier than *started_at* minus
+    ``UPLOAD_CONFIRM_SKEW_SECONDS``. Returns None when there is none, so
+    the upload did not commit and is safe to retry.
+
+    Raises:
+        UploadUnconfirmedError: the listing failed, or a same-name
+            attachment has no creation time to compare, so the upload can
+            be neither confirmed nor safely retried.
+    """
+    try:
+        listing = smartsheet_call_with_retry(
+            client.Attachments.list_row_attachments,
+            sheet_id,
+            row_id,
+            include_all=True,
+            label=f"confirm upload on row {row_id}",
+        )
+        attachments = list(getattr(listing, "data", None) or [])
+    except Exception as exc:  # noqa: BLE001 -- any failure is "unconfirmed"
+        raise UploadUnconfirmedError(
+            f"could not re-read row {row_id} to confirm an upload whose "
+            f"reply was unreadable: {_redact_exception_message(exc)}"
+        ) from None
+    known = {str(i) for i in known_ids if i is not None}
+    cutoff = started_at - datetime.timedelta(
+        seconds=UPLOAD_CONFIRM_SKEW_SECONDS)
+    undated = False
+    for attachment in attachments:
+        if getattr(attachment, "name", None) != filename:
+            continue
+        if str(getattr(attachment, "id", None)) in known:
+            continue
+        created = getattr(attachment, "created_at", None)
+        if not isinstance(created, datetime.datetime) or created.tzinfo is None:
+            undated = True
+            continue
+        if created >= cutoff:
+            return SimpleNamespace(data=attachment)
+    if undated:
+        raise UploadUnconfirmedError(
+            f"row {row_id} has an attachment with the uploaded name but no "
+            f"creation time, so the upload cannot be confirmed"
+        )
+    return None

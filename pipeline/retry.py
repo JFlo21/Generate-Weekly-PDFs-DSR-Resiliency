@@ -47,7 +47,12 @@ Design contract
       ``json.loads`` on any body labelled ``application/json`` before it
       looks at the HTTP status, so a 503 with an empty or HTML body under
       that content type escapes as this raw error instead of the code-0
-      ``ApiError`` above (Sentry PYTHON-6X, PR #128).
+      ``ApiError`` above (Sentry PYTHON-6X, PR #128). The status is read
+      back from the logger's frame (``json_error_http_status``) and the
+      error is handled as that status would be: a 429 gets the rate-limit
+      backoff, a 2xx or transient 5xx the exponential one, and any other
+      status (e.g. a permanent 403) is re-raised at once. An error with no
+      recoverable status keeps the exponential retry.
     - ``MalformedResponseError`` — a 2xx whose body is not JSON. The SDK
       RETURNS an ``OperationErrorResult`` for it instead of raising, even
       with ``errors_as_exceptions(True)``, so it would otherwise count as
@@ -87,6 +92,7 @@ __all__ = [
     "smartsheet_call_with_retry",
     "raise_if_malformed",
     "MalformedResponseError",
+    "json_error_http_status",
     "is_transient_network_error",
     "is_cell_limit_error",
     "get_sheet_paged",
@@ -123,10 +129,18 @@ _BACKOFF_JITTER_SECONDS: float = 1.0
 
 
 class MalformedResponseError(Exception):
-    """Smartsheet answered with a success status but a non-JSON body."""
+    """Smartsheet answered with a success status but a non-JSON body.
+
+    ``status_code`` is the HTTP status of that reply, or None if unknown.
+    """
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
-# Typed exceptions that get an exponential backoff. Four groups:
+# Typed exceptions that get an exponential backoff. Three groups (a
+# ``json.JSONDecodeError`` has its own status-aware branch in the helper):
 #   (1) Smartsheet API codes the SDK marks should_retry=True — it retries them
 #       inside its own ~15s window; we add a bounded secondary backoff.
 #   (2) The SDK's transport-layer wrappers. This is the load-bearing fix: real
@@ -136,9 +150,7 @@ class MalformedResponseError(Exception):
 #       failures that the old class-name list silently missed. ``HttpError``
 #       also covers ``InternalServerError`` (HTTP 500, an ``HttpError`` subclass
 #       whose own constructor is broken in SDK 3.9.0, so it is rarely raised).
-#   (3) ``JSONDecodeError``: a malformed body labelled application/json, raised
-#       by the SDK's response logger before it checks the HTTP status.
-#   (4) ``MalformedResponseError``: a 2xx the SDK could not parse and handed
+#   (3) ``MalformedResponseError``: a 2xx the SDK could not parse and handed
 #       back as a return value instead of raising.
 _TRANSIENT_EXC: tuple[type[BaseException], ...] = (
     ss_exc.UnexpectedErrorShouldRetryError,  # API 4004
@@ -146,7 +158,6 @@ _TRANSIENT_EXC: tuple[type[BaseException], ...] = (
     ss_exc.SystemMaintenanceError,           # API 4001
     ss_exc.UnexpectedRequestError,           # SDK wrapper: requests.RequestException
     ss_exc.HttpError,                        # SDK wrapper: SSLError; base of 500
-    json.JSONDecodeError,                    # non-JSON body (e.g. a bare 503)
     MalformedResponseError,                  # 2xx with a non-JSON body
 )
 
@@ -219,6 +230,31 @@ def _http_status_code(exc: BaseException) -> int | None:
         return None
 
 
+def json_error_http_status(exc: BaseException) -> int | None:
+    """Return the HTTP status of the reply whose body raised ``exc``.
+
+    The pinned SDK's ``Smartsheet._log_request`` runs ``json.loads`` on a
+    body labelled ``application/json`` before it reads the status, so the
+    ``JSONDecodeError`` it raises says nothing about the status. The
+    traceback still holds that frame, whose ``response`` local carries it.
+    Only the integer status is read, never the body. Returns None when the
+    error did not come from that SDK frame.
+    """
+    status: int | None = None
+    tb = exc.__traceback__
+    while tb is not None:
+        frame = tb.tb_frame
+        if (
+            frame.f_code.co_name == "_log_request"
+            and frame.f_globals.get("__name__") == "smartsheet.smartsheet"
+        ):
+            code = getattr(frame.f_locals.get("response"), "status_code", None)
+            if isinstance(code, int) and not isinstance(code, bool):
+                status = code
+        tb = tb.tb_next
+    return status
+
+
 def _jitter() -> float:
     """Return a random spread in ``[0, _BACKOFF_JITTER_SECONDS]``."""
     return random.uniform(0.0, _BACKOFF_JITTER_SECONDS)
@@ -236,7 +272,8 @@ def raise_if_malformed(result: Any) -> Any:
     if isinstance(result, OperationErrorResult):
         status = getattr(result.resp, "status_code", None)
         raise MalformedResponseError(
-            f"Smartsheet returned HTTP {status} with a non-JSON body"
+            f"Smartsheet returned HTTP {status} with a non-JSON body",
+            status if isinstance(status, int) else None,
         )
     return result
 
@@ -277,6 +314,25 @@ def smartsheet_call_with_retry(
             # Up to 15s, 30s, 45s — do not hammer a 429.
             backoff = 15.0 * attempt - _jitter()
             kind = "rate limit"
+        except json.JSONDecodeError as exc:
+            # Greptile review (PR #128): the SDK raises this for ANY
+            # status whose application/json body is empty or not JSON,
+            # before its own 429 retry runs, so handle it by status.
+            status = json_error_http_status(exc)
+            if status == 429:
+                last_exc = exc
+                backoff = 15.0 * attempt - _jitter()
+                kind = "rate limit (HTTP 429, non-JSON body)"
+            elif (
+                status is None
+                or 200 <= status <= 299
+                or status in _RETRYABLE_HTTP_STATUS
+            ):
+                last_exc = exc
+                backoff = float(2 ** (attempt - 1)) + _jitter()
+                kind = f"JSONDecodeError http={status}"
+            else:
+                raise  # Permanent status (e.g. 403): fail fast.
         except _TRANSIENT_EXC as exc:
             last_exc = exc
             backoff = float(2 ** (attempt - 1)) + _jitter()  # 1-2, 2-3, 4-5

@@ -366,6 +366,62 @@ def test_target_sheet_map_survives_one_failed_read(bad_reply):
     assert len(requested) == 2
 
 
+def test_real_sdk_empty_429_gets_the_rate_limit_backoff():
+    # Greptile review (PR #128): the SDK's response logger raises
+    # JSONDecodeError on an empty application/json 429 before its own
+    # 429 retry runs; it must still back off like a rate limit.
+    client, requested = _client_with_replies(
+        [(429, "application/json", b""), _target_sheet_reply()])
+    with mock.patch("pipeline.retry.time.sleep") as slept:
+        result = smartsheet_call_with_retry(client.Sheets.get_sheet, 1)
+    assert result.version == 3
+    assert len(requested) == 2
+    (delay,) = [c.args[0] for c in slept.call_args_list]
+    assert 14.0 <= delay <= 15.0
+
+
+def test_real_sdk_persistent_empty_429_uses_the_long_schedule():
+    client, requested = _client_with_replies(
+        [(429, "application/json", b"")])
+    with mock.patch("pipeline.retry.time.sleep") as slept:
+        with pytest.raises(json.JSONDecodeError):
+            smartsheet_call_with_retry(client.Sheets.get_sheet, 1)
+    assert len(requested) == 4
+    delays = [c.args[0] for c in slept.call_args_list]
+    for delay, ceiling in zip(delays, (15.0, 30.0, 45.0), strict=True):
+        assert ceiling - 1.0 <= delay <= ceiling
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404])
+def test_real_sdk_malformed_permanent_4xx_is_not_retried(status):
+    client, requested = _client_with_replies(
+        [(status, "application/json", b"<html>denied</html>")])
+    with mock.patch("pipeline.retry.time.sleep") as slept:
+        with pytest.raises(json.JSONDecodeError):
+            smartsheet_call_with_retry(client.Sheets.get_sheet, 1)
+    assert len(requested) == 1
+    slept.assert_not_called()
+
+
+def test_real_sdk_200_labelled_json_with_bad_body_is_retried():
+    client, requested = _client_with_replies(
+        [(200, "application/json", b"<html></html>"), _target_sheet_reply()])
+    with mock.patch("pipeline.retry.time.sleep") as slept:
+        result = smartsheet_call_with_retry(client.Sheets.get_sheet, 1)
+    assert result.version == 3
+    assert len(requested) == 2
+    slept.assert_called_once()
+
+
+def test_json_error_status_is_none_outside_the_sdk_logger():
+    from pipeline.retry import json_error_http_status
+
+    try:
+        json.loads("")
+    except json.JSONDecodeError as exc:
+        assert json_error_http_status(exc) is None
+
+
 def test_target_sheet_map_persistent_failure_does_not_stop_the_run():
     client, requested = _client_with_replies(
         [(503, "text/html", b"<html>unavailable</html>")])
