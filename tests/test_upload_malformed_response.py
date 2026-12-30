@@ -94,59 +94,49 @@ class MalformedUploadResponseTests(reserve_tests._MainDriver):
             "2 uploaded, 0 errors" in m for m in seen["logs"]))
 
     def test_older_same_name_attachment_does_not_confirm(self) -> None:
-        def listing(attach: mock.Mock) -> Any:
-            def list_row_attachments(*_args: Any, **_kwargs: Any) -> Any:
-                old = datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc)
-                return NS(data=[
-                    NS(id=900 + i, name=c.args[2][0], created_at=old)
-                    for i, c in enumerate(attach.call_args_list)
-                ])
-            return list_row_attachments
+        # Graphify review (PR #128): a copy whose delete failed, however
+        # old, is neither counted as this upload nor retried over.
+        for age in (datetime.timedelta(seconds=30),
+                    datetime.timedelta(days=2000)):
+            def listing(attach: mock.Mock, age: Any = age) -> Any:
+                def list_row_attachments(*_args: Any, **_kwargs: Any) -> Any:
+                    old = datetime.datetime.now(datetime.timezone.utc) - age
+                    return NS(data=[
+                        NS(id=900 + i, name=c.args[2][0], created_at=old)
+                        for i, c in enumerate(attach.call_args_list)
+                    ])
+                return list_row_attachments
 
-        ok = mock.MagicMock()
-        seen, attach = self._drive_with_replies(
-            [_malformed(), ok, ok], listing)
-        self.assertEqual(attach.call_count, 3)
+            with self.subTest(age=age):
+                seen, attach = self._drive_with_replies(
+                    [_malformed(), mock.MagicMock()], listing)
+                self.assertEqual(attach.call_count, 2)
+                self.assertEqual(
+                    sorted(seen["group_upload_ok"].values()), [False, True])
 
-    def test_recent_same_name_attachment_is_not_counted_as_uploaded(
-        self,
-    ) -> None:
-        # Graphify review (PR #128): a copy made 30s before the upload
-        # (its delete failed) is not proof that the upload committed.
-        def listing(attach: mock.Mock) -> Any:
-            def list_row_attachments(*_args: Any, **_kwargs: Any) -> Any:
-                recent = (datetime.datetime.now(datetime.timezone.utc)
-                          - datetime.timedelta(seconds=30))
-                return NS(data=[
-                    NS(id=900 + i, name=c.args[2][0], created_at=recent)
-                    for i, c in enumerate(attach.call_args_list)
-                ])
-            return list_row_attachments
-
-        seen, attach = self._drive_with_replies(
-            [_malformed(), mock.MagicMock()], listing)
-        self.assertEqual(attach.call_count, 2)
-        self.assertEqual(
-            sorted(seen["group_upload_ok"].values()), [False, True])
-
-    def test_newest_copy_is_the_confirmed_one(self) -> None:
+    def test_only_a_copy_made_after_the_start_confirms(self) -> None:
         start = datetime.datetime(
             2026, 12, 30, 12, 0, 0, 900000, tzinfo=datetime.timezone.utc)
         second = datetime.timedelta(seconds=1)
+        same_second = start.replace(microsecond=0)
         client = mock.Mock()
-        client.Attachments.list_row_attachments.return_value = NS(data=[
-            NS(id=1, name="a.xlsx", created_at=start - 30 * second),
-            # Smartsheet's timestamps have no fraction of a second.
-            NS(id=2, name="a.xlsx", created_at=start.replace(microsecond=0)),
-            NS(id=3, name="a.xlsx", created_at=start + second),
-            NS(id=4, name="b.xlsx", created_at=start + 2 * second),
-        ])
-        found = upload.find_committed_upload(
-            client, 1, 2, "a.xlsx", started_at=start)
-        self.assertEqual(found.data.id, 3)
-        found = upload.find_committed_upload(
-            client, 1, 2, "a.xlsx", started_at=start, known_ids=[3])
-        self.assertEqual(found.data.id, 2)
+
+        def find(*atts: NS, known_ids: Any = ()) -> Any:
+            client.Attachments.list_row_attachments.return_value = NS(
+                data=list(atts))
+            return upload.find_committed_upload(
+                client, 1, 2, "a.xlsx", started_at=start,
+                known_ids=known_ids)
+
+        older = NS(id=1, name="a.xlsx", created_at=same_second)
+        new = NS(id=2, name="a.xlsx", created_at=same_second + second)
+        newest = NS(id=3, name="a.xlsx", created_at=start + 2 * second)
+        other = NS(id=4, name="b.xlsx", created_at=start + 3 * second)
+        self.assertEqual(find(older, newest, new, other).data.id, 3)
+        self.assertIsNone(find(other))
+        self.assertIsNone(find(older, known_ids=[1]))
+        with self.assertRaises(upload.UploadUnconfirmedError):
+            find(older)
 
     def test_unconfirmable_upload_is_an_error_without_retry(self) -> None:
         def listing(_attach: mock.Mock) -> Any:

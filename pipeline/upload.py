@@ -540,10 +540,6 @@ def upload_deadline_passed(
 # shows it). The worker re-reads the row once instead and treats the
 # upload as done when the file is there.
 
-# Clock skew allowed between the runner and Smartsheet when telling the
-# file this upload created from an older one with the same name.
-UPLOAD_CONFIRM_SKEW_SECONDS: int = 120
-
 
 class UploadUnconfirmedError(RuntimeError):
     """An upload got an unreadable 2xx and the row could not confirm it.
@@ -585,16 +581,17 @@ def find_committed_upload(
     Lists the row's attachments once (with the shared retry) and returns
     an object shaped like the SDK's attach result (``.data`` is the
     attachment) for the newest attachment named *filename* that is not in
-    *known_ids* and was created at or after *started_at* (to the second,
-    like Smartsheet's timestamps). Returns None when there is none, so
-    the upload did not commit and is safe to retry.
+    *known_ids* and was created at or after *started_at*. Returns None
+    when the row has no other attachment with that name, so the upload
+    did not commit and is safe to retry.
 
     Raises:
-        UploadUnconfirmedError: the listing failed, or the only same-name
-            attachment has no creation time or was created less than
-            ``UPLOAD_CONFIRM_SKEW_SECONDS`` before *started_at*. That is
-            either an older copy or this upload seen through two clocks
-            that disagree, so it can be neither confirmed nor retried.
+        UploadUnconfirmedError: the listing failed, or such an attachment
+            has no creation time or one before *started_at*. That is an
+            older copy whose delete failed, or this upload if the clocks
+            disagree or it finished within the second it started in
+            (Smartsheet's times are whole seconds). It must not count as
+            uploaded, and a retry could delete it.
     """
     try:
         listing = smartsheet_call_with_retry(
@@ -611,9 +608,6 @@ def find_committed_upload(
             f"reply was unreadable: {_redact_exception_message(exc)}"
         ) from None
     known = {str(i) for i in known_ids if i is not None}
-    started = started_at.replace(microsecond=0)
-    cutoff = started - datetime.timedelta(
-        seconds=UPLOAD_CONFIRM_SKEW_SECONDS)
     committed: list[tuple[datetime.datetime, Any]] = []
     unsure = False
     for attachment in attachments:
@@ -624,9 +618,9 @@ def find_committed_upload(
         created = getattr(attachment, "created_at", None)
         if not isinstance(created, datetime.datetime) or created.tzinfo is None:
             unsure = True
-        elif created >= started:
+        elif created >= started_at:
             committed.append((created, attachment))
-        elif created >= cutoff:
+        else:
             unsure = True
     if committed:
         newest = max(committed, key=lambda pair: pair[0])[1]
