@@ -907,8 +907,9 @@ def purge_existing_hashed_outputs(
         logging.warning(
             f"🚦 Remote hash reset skipped for sheet {target_sheet_id}: its "
             "attachment listing is still rate limited (429). Nothing was "
-            "purged there; files are still regenerated and replaced, but "
-            "old files matching no current group may remain"
+            "purged there; files are still regenerated and each upload "
+            "replaces its own older file, but old files matching no current "
+            "group may remain"
         )
         return
     for row in sheet.rows:
