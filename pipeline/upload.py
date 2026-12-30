@@ -38,6 +38,7 @@ import sentry_sdk
 
 from pipeline.config import _RE_SANITIZE_HELPER_NAME
 from pipeline.observability import _redact_exception_message
+from pipeline.retry import smartsheet_call_with_retry
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +78,13 @@ def _build_target_sheet_map(client, sheet_id):
     """
     try:
         with sentry_sdk.start_span(op="smartsheet.api", name="Fetch target sheet for WR mapping") as span:
-            target_sheet = client.Sheets.get_sheet(sheet_id)
+            # A failed read here empties the map, and an empty map means
+            # no upload to this sheet for the whole run.
+            target_sheet = smartsheet_call_with_retry(
+                client.Sheets.get_sheet,
+                sheet_id,
+                label=f"target sheet {sheet_id} WR map",
+            )
             span.set_data("target_sheet_id", sheet_id)
             span.set_data("row_count", len(target_sheet.rows) if target_sheet.rows else 0)
         target_map: dict = {}

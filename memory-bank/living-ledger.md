@@ -10338,8 +10338,19 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   gets up to 1 s of jitter so the parallel workers do not retry in lockstep. PR #128's own
   `_fetch_sheet_with_retry` was dropped in favour of this helper: it predates `pipeline/` and, on SDK
   4.3.0, did not retry a plain 503, code 4000 or a connection drop.
+- Follow-up, same PR - a 2xx with a non-JSON body: the SDK RETURNS an `OperationErrorResult` instead
+  of raising, even with `errors_as_exceptions(True)`. A sheet read then failed on `.rows` with no
+  retry, and an upload was counted as uploaded and its hash saved. `raise_if_malformed` turns it into
+  `MalformedResponseError` (retried); the helper applies it to every return value.
+- RULE - a wrapped function that consumes an SDK result itself, like `_do_upload_attempt`, must call
+  `raise_if_malformed` on it. The helper only sees what the wrapped function returns.
+- Follow-up, same PR - the target-sheet read in `upload._build_target_sheet_map` goes through
+  `smartsheet_call_with_retry`. One failed read emptied the WR map, so nothing uploaded to that sheet
+  for the whole run. A read that still fails after the retries keeps the old outcome: error log,
+  empty map, run continues.
 - RULE - rate-limit jitter is SUBTRACTED. 15+30+45 already equals `max_total_sleep` (90), so any added
   jitter ends the loop one retry early.
 - RULE - one Smartsheet retry layer: extend `pipeline/retry.py`, never add a second wrapper at a call
   site. The SDK already retries 4001-4004 itself, so each extra layer multiplies requests.
-- Tests: `tests/test_smartsheet_retry.py` (includes the real SDK with a stubbed HTTP session).
+- Tests: `tests/test_smartsheet_retry.py` (includes the real SDK with a stubbed HTTP session),
+  `tests/test_upload_malformed_response.py` (real `main()` driver).

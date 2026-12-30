@@ -16,6 +16,8 @@ Smartsheet SDK does not itself drive to success:
   * network drops detected by class name (RemoteDisconnected, Timeout, …)
   * ``json.JSONDecodeError`` — a 5xx labelled application/json whose body is
     not JSON, which escapes the SDK's response logger (PR #128)
+  * ``MalformedResponseError`` — a 2xx whose body is not JSON, which the SDK
+    returns as an ``OperationErrorResult`` instead of raising (PR #128)
 
 A non-transient error (a programming ``ValueError``, or an ``ApiError`` with a
 PERMANENT code like 1006 not-found) is re-raised IMMEDIATELY — never retried.
@@ -43,7 +45,13 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from pipeline.retry import smartsheet_call_with_retry  # noqa: E402
+from pipeline.retry import (  # noqa: E402
+    MalformedResponseError,
+    smartsheet_call_with_retry,
+)
+from pipeline.upload import (  # noqa: E402
+    create_target_sheet_map_with_quarantine,
+)
 
 
 def _api_error(code: int, message: str = "api error") -> ss_exc.ApiError:
@@ -283,6 +291,88 @@ def test_real_sdk_503_with_malformed_json_body_is_retried(body):
     assert result.version == 3
     assert len(requested) == 2
     slept.assert_called_once()
+
+
+def _client_with_replies(replies):
+    """Real SDK client whose HTTP session answers with ``replies``, a list
+    of ``(status, content_type, body)``; the last one repeats."""
+    client = smartsheet.Smartsheet("fake-token")
+    client.errors_as_exceptions(True)
+    requested = []
+
+    def send(request, **_kwargs):
+        status, content_type, content = replies[
+            min(len(requested), len(replies) - 1)]
+        requested.append(request.url)
+        response = requests.Response()
+        response.status_code = status
+        response._content = content
+        response.headers["Content-Type"] = content_type
+        response.request = request
+        return response
+
+    client._session.send = send
+    return client, requested
+
+
+_HTML_200 = (200, "text/html", b"<html>secret-body</html>")
+
+
+def _target_sheet_reply():
+    sheet = {
+        "id": 1, "name": "target", "version": 3,
+        "columns": [{"id": 11, "title": "Work Request #",
+                     "type": "TEXT_NUMBER"}],
+        "rows": [{"id": 101, "cells": [
+            {"columnId": 11, "value": "90101", "displayValue": "90101"}]}],
+    }
+    return (200, "application/json", json.dumps(sheet).encode())
+
+
+def test_real_sdk_200_with_non_json_body_is_retried():
+    client, requested = _client_with_replies(
+        [_HTML_200, _target_sheet_reply()])
+    with mock.patch("pipeline.retry.time.sleep") as slept:
+        result = smartsheet_call_with_retry(client.Sheets.get_sheet, 1)
+    assert result.version == 3
+    assert len(requested) == 2
+    slept.assert_called_once()
+
+
+def test_exhausted_non_json_200_raises_without_leaking_the_body():
+    client, requested = _client_with_replies([_HTML_200])
+    with mock.patch("pipeline.retry.time.sleep"):
+        with pytest.raises(MalformedResponseError) as excinfo:
+            smartsheet_call_with_retry(
+                client.Sheets.get_sheet, 1, max_attempts=3)
+    assert len(requested) == 3
+    assert "200" in str(excinfo.value)
+    assert "secret-body" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize("bad_reply", [
+    _HTML_200,
+    (503, "application/json", b""),
+    (503, "text/html", b"<html>unavailable</html>"),
+])
+def test_target_sheet_map_survives_one_failed_read(bad_reply):
+    client, requested = _client_with_replies(
+        [bad_reply, _target_sheet_reply()])
+    with mock.patch("pipeline.retry.time.sleep"):
+        target_map, sheet, _ = create_target_sheet_map_with_quarantine(
+            client, 1)
+    assert list(target_map) == ["90101"]
+    assert sheet.version == 3
+    assert len(requested) == 2
+
+
+def test_target_sheet_map_persistent_failure_does_not_stop_the_run():
+    client, requested = _client_with_replies(
+        [(503, "text/html", b"<html>unavailable</html>")])
+    with mock.patch("pipeline.retry.time.sleep"):
+        result = create_target_sheet_map_with_quarantine(client, 1)
+    assert result == ({}, None, frozenset())
+    assert len(requested) == 4
 
 
 def test_retries_unexpected_request_error_sdk_transport_wrapper():

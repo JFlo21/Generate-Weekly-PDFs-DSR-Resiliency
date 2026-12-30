@@ -58,7 +58,7 @@ from pipeline import upload as _upload
 from pipeline import attribution as _attr
 from pipeline import foreman_notes as _fn
 from pipeline import reporting_corrections as _rc
-from pipeline.retry import smartsheet_call_with_retry
+from pipeline.retry import raise_if_malformed, smartsheet_call_with_retry
 # Phase 10 (MEM-01/MEM-03): independent run-memory shadow-write package --
 # NOT a ``pipeline`` submodule (deliberately outside the D-04 import-cycle
 # rule's scope; see pipeline_memory/__init__.py). Off by default via
@@ -6408,6 +6408,10 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                                 target_row.id,
                                 (task['filename'], file, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
                             )
+                        # The retry helper sees only this function's
+                        # string result, so check the SDK result here:
+                        # an unparseable reply is not a confirmed upload.
+                        raise_if_malformed(_attach_result)
                         # Phase 10 (MEM-01/MEM-03): capture the created
                         # attachment's id/name into the side channel for
                         # group_state's post-upload flush. A read-only

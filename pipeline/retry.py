@@ -48,6 +48,11 @@ Design contract
       looks at the HTTP status, so a 503 with an empty or HTML body under
       that content type escapes as this raw error instead of the code-0
       ``ApiError`` above (Sentry PYTHON-6X, PR #128).
+    - ``MalformedResponseError`` — a 2xx whose body is not JSON. The SDK
+      RETURNS an ``OperationErrorResult`` for it instead of raising, even
+      with ``errors_as_exceptions(True)``, so it would otherwise count as
+      a success. ``raise_if_malformed`` converts it; the helper applies it
+      to whatever ``func`` returns.
 * Every backoff is jittered (up to ``_BACKOFF_JITTER_SECONDS``) so parallel
   workers that fail together do not all retry together. A rate-limit
   backoff is jittered DOWNWARD: 15+30+45 already equals the default
@@ -63,7 +68,7 @@ Design contract
   to a SANITIZED Sentry capture (frame locals stripped) so a dropped source
   sheet is loud — without exfiltrating sampled row PII.
 
-This module imports only the stdlib and ``smartsheet.exceptions`` — no
+This module imports only the stdlib and the ``smartsheet`` SDK — no
 ``pipeline`` siblings — so it is safe to import anywhere with zero risk of an
 import cycle.
 """
@@ -76,9 +81,12 @@ import time
 from typing import Any, Callable
 
 import smartsheet.exceptions as ss_exc
+from smartsheet.smartsheet import OperationErrorResult
 
 __all__ = [
     "smartsheet_call_with_retry",
+    "raise_if_malformed",
+    "MalformedResponseError",
     "is_transient_network_error",
     "is_cell_limit_error",
     "get_sheet_paged",
@@ -113,7 +121,12 @@ _ROW_FILTER_KWARGS: frozenset[str] = frozenset(
 # Width (seconds) of the random spread applied to every backoff.
 _BACKOFF_JITTER_SECONDS: float = 1.0
 
-# Typed exceptions that get an exponential backoff. Three groups:
+
+class MalformedResponseError(Exception):
+    """Smartsheet answered with a success status but a non-JSON body."""
+
+
+# Typed exceptions that get an exponential backoff. Four groups:
 #   (1) Smartsheet API codes the SDK marks should_retry=True — it retries them
 #       inside its own ~15s window; we add a bounded secondary backoff.
 #   (2) The SDK's transport-layer wrappers. This is the load-bearing fix: real
@@ -125,6 +138,8 @@ _BACKOFF_JITTER_SECONDS: float = 1.0
 #       whose own constructor is broken in SDK 3.9.0, so it is rarely raised).
 #   (3) ``JSONDecodeError``: a malformed body labelled application/json, raised
 #       by the SDK's response logger before it checks the HTTP status.
+#   (4) ``MalformedResponseError``: a 2xx the SDK could not parse and handed
+#       back as a return value instead of raising.
 _TRANSIENT_EXC: tuple[type[BaseException], ...] = (
     ss_exc.UnexpectedErrorShouldRetryError,  # API 4004
     ss_exc.ServerTimeoutExceededError,       # API 4002
@@ -132,6 +147,7 @@ _TRANSIENT_EXC: tuple[type[BaseException], ...] = (
     ss_exc.UnexpectedRequestError,           # SDK wrapper: requests.RequestException
     ss_exc.HttpError,                        # SDK wrapper: SSLError; base of 500
     json.JSONDecodeError,                    # non-JSON body (e.g. a bare 503)
+    MalformedResponseError,                  # 2xx with a non-JSON body
 )
 
 # Generic ``ApiError`` *result codes* that are transient but which the SDK
@@ -208,6 +224,23 @@ def _jitter() -> float:
     return random.uniform(0.0, _BACKOFF_JITTER_SECONDS)
 
 
+def raise_if_malformed(result: Any) -> Any:
+    """Return ``result``, or raise if the SDK could not parse the response.
+
+    Call this directly on an SDK result that a wrapped function consumes
+    itself instead of returning (the upload worker), because the retry
+    helper only sees the wrapped function's own return value. The message
+    carries the HTTP status only: the body is untrusted and the Actions
+    logs are public.
+    """
+    if isinstance(result, OperationErrorResult):
+        status = getattr(result.resp, "status_code", None)
+        raise MalformedResponseError(
+            f"Smartsheet returned HTTP {status} with a non-JSON body"
+        )
+    return result
+
+
 def smartsheet_call_with_retry(
     func: Callable[..., Any],
     *args: Any,
@@ -238,7 +271,7 @@ def smartsheet_call_with_retry(
     last_exc: BaseException | None = None
     for attempt in range(1, max_attempts + 1):
         try:
-            return func(*args, **kwargs)
+            return raise_if_malformed(func(*args, **kwargs))
         except ss_exc.RateLimitExceededError as exc:
             last_exc = exc
             # Up to 15s, 30s, 45s — do not hammer a 429.
