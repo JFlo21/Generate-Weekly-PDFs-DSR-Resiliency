@@ -678,8 +678,19 @@ def cleanup_untracked_sheet_attachments(
             # keep_historical sees byte-identical behaviour here.
             if ident not in valid_wr_weeks and _effective_keep_historical:
                 continue
+            # Sort attachments newest first based on timestamp token
+            def _ts(a):
+                parts = a.name.split('_')
+                # Find timestamp (should be after WeekEnding_{week})
+                for i, p in enumerate(parts):
+                    if p == 'WeekEnding' and i + 2 < len(parts):
+                        ts_candidate = parts[i + 2]
+                        if ts_candidate.isdigit() and len(ts_candidate) == 6:
+                            return ts_candidate
+                return '000000'
+            atts_sorted = sorted(atts, key=_ts, reverse=True)
             # Keep newest; remove others
-            for old in _older_duplicates(atts):
+            for old in _older_copies(atts_sorted):
                 try:
                     client.Attachments.delete_attachment(target_sheet_id, old.id)
                     removed_variants += 1
@@ -691,37 +702,21 @@ def cleanup_untracked_sheet_attachments(
         f"removed_off_contract={removed_off_contract}"
     )
 
-def _name_timestamp(name: str) -> str:
-    """HHMMSS token after ``WeekEnding_{week}``; '000000' for clean names."""
-    parts = name.split('_')
-    for i, p in enumerate(parts):
-        if p == 'WeekEnding' and i + 2 < len(parts):
-            ts_candidate = parts[i + 2]
-            if ts_candidate.isdigit() and len(ts_candidate) == 6:
-                return ts_candidate
-    return '000000'
+def _older_copies(by_name: list) -> list:
+    """Same-identity attachments older than the newest one.
 
-
-def _older_duplicates(atts: list) -> list:
-    """Same-identity attachments that are older than the newest one.
-
-    Age is Smartsheet's own upload time (``created_at``). Production file
-    names carry no timestamp, so two copies of one billing file have the
-    SAME name: ranking by name alone kept whichever Smartsheet listed
-    first and could delete the file this run had just uploaded. The name
-    token only decides when an upload time is missing. A copy that cannot
-    be shown to be older is kept.
+    ``by_name`` is newest first by the time token in the file name.
+    Production names carry no token, so two copies of one billing file
+    have the SAME name and that order is only Smartsheet's listing order:
+    it could delete the file this run had just uploaded. Smartsheet's own
+    upload time (``created_at``) therefore decides whenever every copy has
+    one. Without it, a copy with the newest one's exact name is kept.
     """
-    created = [getattr(a, 'created_at', None) for a in atts]
+    created = [getattr(a, 'created_at', None) for a in by_name]
     if all(isinstance(c, datetime.datetime) for c in created):
-        ages: list = [
-            c if c.tzinfo else c.replace(tzinfo=datetime.timezone.utc)
-            for c in created
-        ]
-    else:
-        ages = [_name_timestamp(a.name) for a in atts]
-    newest = max(ages, default=None)
-    return [a for a, age in zip(atts, ages) if age != newest]
+        times = [c.timestamp() for c in created]
+        return [a for a, t in zip(by_name, times) if t < max(times)]
+    return [a for a in by_name[1:] if a.name != by_name[0].name]
 
 
 def delete_old_excel_attachments(client, target_sheet_id, target_row, wr_num, week_raw, current_data_hash, variant='primary', identifier=None, force_generation=False, cached_attachments: list | None = None, dry_run: bool = False):
