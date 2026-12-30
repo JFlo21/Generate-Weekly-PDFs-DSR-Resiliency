@@ -430,7 +430,9 @@ def test_real_sdk_upload_retried_after_429_resends_the_whole_file(tmp_path):
     workbook.write_bytes(b"workbook-bytes")
     ok = json.dumps({"message": "SUCCESS", "resultCode": 0, "result": {
         "id": 7, "name": "x.xlsx"}}).encode()
-    client, _ = _client_with_replies([], max_retry_time=RateLimitAwareBackoff())
+    client, _ = _client_with_replies(
+        [], max_retry_time=RateLimitAwareBackoff(),
+    )
     replies = [_error_reply(429, 4003), (200, "application/json", ok)]
     bodies = []
 

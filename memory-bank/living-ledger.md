@@ -10366,7 +10366,7 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
 - RULE - this replaces the "rate-limit jitter is SUBTRACTED" rule in `[2026-12-29 15:53]`:
   `smartsheet_call_with_retry` no longer retries `RateLimitExceededError`. A new Smartsheet client that
   relies on the helper must be built with `max_retry_time=RateLimitAwareBackoff()`, or it gets only the
-  SDK's 15 s window.
+  SDK's default (30 s limit, so it gives up after about 15-19 s of waiting).
 - No upload limiter was added. Smartsheet documents 30 file uploads per minute, but five runs on
   2026-12-28/29 uploaded 10,018 files at 104-161 per minute with 0 upload errors. A strict cap would
   add 42-65 minutes to each of them. Use the new counts before revisiting this.

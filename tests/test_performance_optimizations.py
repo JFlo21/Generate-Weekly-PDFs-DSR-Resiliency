@@ -205,7 +205,9 @@ class TestAttachmentPrefetchRetirement(unittest.TestCase):
         self.assertIn('_target_cleanup_cache: dict = {}', src)
         self.assertIn('_ppp_cleanup_cache: dict = {}', src)
         self.assertNotIn('_cleanup_cache = attachment_cache', src)
-        self.assertNotIn('attachment_cache=attachment_cache, target_sheet', src)
+        self.assertNotIn(
+            'attachment_cache=attachment_cache, target_sheet', src,
+        )
 
     def test_has_existing_week_attachment_falls_back_on_no_cache(self):
         # Acceptance criterion: the cleanup consumers still resolve

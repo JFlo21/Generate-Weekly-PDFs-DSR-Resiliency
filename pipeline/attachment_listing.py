@@ -98,15 +98,15 @@ def _is_row_attachment(att: Any) -> bool:
     ``pipeline/discovery.py``'s guarded function-local
     ``smartsheet.models.*`` import pattern, instead of the module
     preamble -- an SDK relocation now degrades this one helper (falls
-    back to the plain string comparison) instead of breaking the
+    back to comparing the type's name) instead of breaking the
     production entry module's import.
     """
     parent_type = getattr(att, 'parent_type', None)
     if parent_type is None:
         return False
     try:
-        from smartsheet.models.enums.attachment_parent_type import (  # noqa: PLC0415
-            AttachmentParentType,
+        from smartsheet.models.enums.attachment_parent_type import (
+            AttachmentParentType,  # noqa: PLC0415
         )
     except Exception:  # defensive: SDK path unavailable
         _warn_attachment_parent_type_fallback()
@@ -175,8 +175,8 @@ def _preseed_live_attachment_listings(
             and _total > _BULK_ATTACHMENT_LISTING_MAX_TOTAL
         ):
             logging.error(
-                f"⚠️ Bulk attachment listing skipped for sheet {sheet_id}: "
-                f"total_count {_total} exceeds the "
+                f"⚠️ Bulk attachment listing skipped for sheet "
+                f"{sheet_id}: total_count {_total} exceeds the "
                 f"{_BULK_ATTACHMENT_LISTING_MAX_TOTAL} ceiling (Phase "
                 f"11.1, D-11.1-05). Remedy: the bounded per-skip-candidate "
                 f"prefetch (option (b)) documented in 11.1-RESEARCH.md. "

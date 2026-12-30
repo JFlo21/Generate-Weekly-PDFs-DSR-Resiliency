@@ -26,7 +26,7 @@ The end-of-run cleanup made about 2,100 calls and took 3.7 to 5.8 minutes on eve
 
 - **Run log:** look for `🚦`. Each wait logs `Smartsheet rate limit (429): waiting …`, and a request that gives up logs `still limited after …`. The run then logs `Smartsheet rate limits (429) during uploads: N`, and `Smartsheet rate limits (429) this run: N` after the attachment cleanup, with the total for the whole run.
 - **A few 429s are normal** and cost about a minute each. A call that fails after two waits follows the existing error handling for that step.
-- **New scripts:** a Smartsheet client that uses `smartsheet_call_with_retry` must be built with `max_retry_time=RateLimitAwareBackoff()` from `pipeline.retry`. Without it, a 429 is retried for only about 15 seconds.
+- **New scripts:** a Smartsheet client that uses `smartsheet_call_with_retry` must be built with `max_retry_time=RateLimitAwareBackoff()` from `pipeline.retry`. Without it, the SDK's default 30-second limit applies, and it gives up on a 429 after about 15 to 20 seconds of waiting.
 - **Unchanged:** there is no cap on upload speed, no new setting, and cleanup still removes the same kinds of files. `BULK_ATTACHMENT_LISTING_MAX_TOTAL` now also applies to cleanup: a sheet above it uses one call per row.
 - **Rollback:** revert the PR. There is no setting to turn it off.
 
