@@ -72,6 +72,7 @@ from pipeline.observability import (
     sentry_add_breadcrumb,
     sentry_capture_sheet_over_cell_limit,
     sentry_capture_with_context,
+    sheet_error_scope,
 )
 
 logger = logging.getLogger(__name__)
@@ -1459,7 +1460,9 @@ def get_all_source_rows(client, source_sheets):
                         f"(will be tried once more): {e}"
                     )
                 else:
-                    logging.error(f"Error processing sheet {source['id']}: {e}")
+                    with sheet_error_scope():
+                        logging.error(
+                            f"Error processing sheet {source['id']}: {e}")
                     sentry_capture_with_context(
                         exception=e,
                         context_name="sheet_processing_error",
@@ -1485,7 +1488,10 @@ def get_all_source_rows(client, source_sheets):
                     f"(will be tried once more): {e}"
                 )
             else:
-                logging.error(f"Could not process Sheet ID {source.get('id', 'N/A')}: {e}")
+                with sheet_error_scope():
+                    logging.error(
+                        "Could not process Sheet ID "
+                        f"{source.get('id', 'N/A')}: {e}")
                 sentry_capture_with_context(
                     exception=e,
                     context_name="sheet_access_error",
@@ -1540,11 +1546,13 @@ def get_all_source_rows(client, source_sheets):
                 except Exception as e:
                     failed_sheet_ids.append(source.get('id'))
                     unclean.append((source, None))
-                    logging.log(
-                        logging.ERROR if final_attempt else logging.WARNING,
-                        f"   ⚠️ [{i}/{len(futures)}] Sheet worker failed "
-                        f"for {name}: {e}",
-                    )
+                    with sheet_error_scope():
+                        logging.log(
+                            logging.ERROR if final_attempt
+                            else logging.WARNING,
+                            f"   ⚠️ [{i}/{len(futures)}] Sheet worker "
+                            f"failed for {name}: {e}",
+                        )
                     continue
                 if source.get('id') in failed_sheet_ids:
                     unclean.append((source, result))

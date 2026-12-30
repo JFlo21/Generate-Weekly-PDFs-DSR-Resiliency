@@ -281,6 +281,16 @@ def rate_loading_scope() -> Iterator[None]:
         yield
 
 
+@contextlib.contextmanager
+def sheet_error_scope() -> Iterator[None]:
+    """Same for the plain ``logging.error`` of a failed source sheet: its
+    frames hold the rows read so far (Copilot, PR #468).
+    """
+    with sentry_sdk.new_scope() as scope:
+        scope.set_tag("error_location", "sheet_row_processing")
+        yield
+
+
 def sentry_capture_failed_sheet_hold(message: str) -> None:
     """Send the failed-source-sheet alert without any row data.
 

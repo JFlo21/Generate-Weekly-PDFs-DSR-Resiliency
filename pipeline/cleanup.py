@@ -702,6 +702,7 @@ def cleanup_untracked_sheet_attachments(
         f"removed_off_contract={removed_off_contract}"
     )
 
+
 def _older_copies(by_name: list) -> list:
     """Same-identity attachments older than the newest one.
 

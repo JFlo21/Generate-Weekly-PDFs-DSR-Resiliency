@@ -10376,9 +10376,11 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
     file name. Production names have none, so with two copies on a row it kept the first one listed
     and could delete the fresh upload while its hash was saved. Two copies appear when the
     `group_state` write failed on the previous run (outdated attachment id) or the old file could
-    not be deleted. RULE - age comes from Smartsheet's `created_at`; a copy not shown to be older
-    is kept.
+    not be deleted. RULE - age comes from Smartsheet's `created_at`. Only if a copy has none does the
+    file name decide, as before, and then a copy with the same name is kept.
   - The `failed_sheet_hold` Sentry event also inherited `audit_results` and Supabase URL
     breadcrumbs (WRs, foremen). `before_send_filter` now drops both from that event.
+  - A sheet that broke half way logged a plain `logging.error` whose frames held the rows read so far
+    (also before this PR). RULE - log a failed source sheet inside `observability.sheet_error_scope()`.
 
 PR: #468

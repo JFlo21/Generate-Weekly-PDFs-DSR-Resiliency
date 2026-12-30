@@ -76,6 +76,7 @@ def _sentry_client(events: list[Any]) -> Any:
         transport=lambda event: None,
         before_send=lambda event, _hint: events.append(
             observability._scrub_sheet_drop_frame_vars(event)),
+        before_breadcrumb=observability.sentry_before_breadcrumb,
         attach_stacktrace=True, include_local_variables=True,
         integrations=[LoggingIntegration(
             level=logging.INFO, event_level=logging.ERROR)],
@@ -532,6 +533,29 @@ class EndToEndHoldTests(unittest.TestCase):
                 self.assertNotIn("Pat Example", repr(sent))
                 self.assertEqual(
                     "PHASE 2a/2b complete" in run.text, incremental)
+
+    def test_partly_read_sheet_never_carries_rows_to_sentry(self) -> None:
+        self._baseline()
+        price = self.world.sheets[SHEET_B][1]["Units Total Price"]
+        real, events = fetch.parse_price, []
+
+        def parse(value: Any) -> float:
+            if value == price:
+                raise ValueError("bad row")
+            return real(value)
+
+        with mock.patch.object(
+            fn, "mapping_enabled", return_value=False,
+        ), mock.patch.object(
+            fetch, "parse_price", parse,
+        ), sentry_sdk.isolation_scope() as iso:
+            iso.set_client(_sentry_client(events))
+            self.run_once()
+        sent = [e for e in events if "Error processing sheet" in repr(
+            e.get("logentry"))]
+        self.assertEqual(len(sent), 1)
+        self.assertIn("_fetch_and_process_sheet", repr(sent))
+        self.assertNotIn("Pat Example", repr(sent))
 
     def test_new_folder_sheet_makes_a_record_untrusted(self) -> None:
         # Finding 2. Sheet B is in the static subcontractor list all along

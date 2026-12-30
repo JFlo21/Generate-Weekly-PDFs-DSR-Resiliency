@@ -25,7 +25,7 @@ A sheet that failed during the row fetch used to be dropped with an error in the
 
 - **Run page:** a "Billing files held" warning with the sheet ID and the number of files. The run stays green.
 - **Run log:** `held (source sheet failed)` lists each held file.
-- **Sentry:** one error with the sheet ID and counts, and a failed cron check-in. A sheet that recovers on the second try sends no error.
+- **Sentry:** the read error of each failed sheet, one summary with the sheet ID and counts, and a failed cron check-in. A sheet that recovers on the second try sends no error.
 - **A sheet that keeps failing** keeps changed files on hold until it is fixed.
 - **After a reset or forced run with a failed sheet,** run it again: a held file whose data has not changed is not picked up by itself.
 - **Unchanged:** a run whose sheets all read cleanly makes no extra Smartsheet call. A run that cannot read a single billing row still stops red, and now names the failed sheets first. Discovery failures and unreadable over-limit sheets still stop the run.

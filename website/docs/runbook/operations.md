@@ -79,8 +79,9 @@ files are generated.
 
 - **What was held:** the run page shows a "Billing files held" warning
   with the sheet ID and the number of files. In the step log, search for
-  `held (source sheet failed)` for the list. Sentry gets one error with
-  the sheet ID and counts, and the cron monitor shows a failed check-in.
+  `held (source sheet failed)` for the list. Sentry gets the read error of
+  each failed sheet plus one summary with the sheet ID and counts, and the
+  cron monitor shows a failed check-in.
 - **Only that sheet's work requests are held** when the pipeline can
   prove which ones they are: the last run read the whole sheet and
   saved its rows, the sheet has not changed since, and the rates,
