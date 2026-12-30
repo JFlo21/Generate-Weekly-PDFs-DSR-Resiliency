@@ -10375,6 +10375,15 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
 - Change: both use `_preseed_live_attachment_listings` (one count probe and one bulk listing per
   sheet). The cleanup listing is read after the uploads. If it fails, or the sheet is over
   `BULK_ATTACHMENT_LISTING_MAX_TOTAL`, every row falls back to the per-row call.
+- Follow-up, same PR - the TARGET and PPP cleanups shared one cache keyed by row ID alone. A row ID on
+  both sheets would have let one sheet's cleanup act on the other's files, and hidden a failed listing.
+  Smartsheet does not document how far a row ID is unique, and no overlap was seen in production logs.
+  Each sheet now has its own cache.
+- RULE - an attachment cache keyed by row ID holds ONE sheet. A cache for several sheets needs the sheet
+  ID in its key.
+- Follow-up, same PR - the bulk listing helpers moved from `orchestrate.py` to
+  `pipeline/attachment_listing.py`, because `cleanup.py` had to import `orchestrate` inside a function.
+  `cleanup.py` and `attachment_listing.py` must never import `orchestrate`.
 - RULE - cleanup must never depend on listing order. Clean filenames carry no timestamp token, so
   same-named duplicates tied and the first one listed was kept. The upload date now breaks the tie.
 - Tests: `tests/test_bulk_cleanup_listing.py`, `tests/test_smartsheet_retry.py` (real SDK, stubbed HTTP).

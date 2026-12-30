@@ -7,6 +7,7 @@ fails. Offline: fake clients, fictional WR numbers only.
 """
 from __future__ import annotations
 
+import ast
 import datetime
 import itertools
 import sys
@@ -95,6 +96,25 @@ class PurgeBulkListingTests(unittest.TestCase):
         self.assertEqual(client.row_calls, [10, 11, 12])
 
 
+class ImportDirectionTests(unittest.TestCase):
+    def test_cleanup_and_listing_never_import_orchestrate(self) -> None:
+        """``orchestrate`` imports both, so an import back, even inside a
+        function, is a loop."""
+        for module in ("cleanup", "attachment_listing"):
+            path = Path(cleanup.__file__).with_name(f"{module}.py")
+            imported: set[str] = set()
+            for node in ast.walk(ast.parse(path.read_text("utf-8"))):
+                if isinstance(node, ast.Import):
+                    imported.update(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom):
+                    imported.add(node.module or "")
+                    imported.update(
+                        f"{node.module}.{alias.name}" for alias in node.names
+                    )
+            with self.subTest(module=module):
+                self.assertNotIn("pipeline.orchestrate", imported)
+
+
 class NewestDuplicateTests(unittest.TestCase):
     def test_newest_upload_is_kept_in_any_listing_order(self) -> None:
         atts = [_att(1, 10, day=1), _att(2, 10, day=3), _att(3, 10, day=2)]
@@ -148,6 +168,85 @@ class MainCleanupWiringTests(reserve_tests._MainDriver):
         fake = self._run(bulk_fails=False, SKIP_UPLOAD=True)
         self.assertEqual(fake.deleted, [])
         self.assertEqual(fake.bulk_calls, 0)
+
+
+class PerSheetCleanupCacheTests(reserve_tests._MainDriver):
+    """TARGET and PPP cleanup never read each other's attachments.
+
+    Row 1 exists on BOTH sheets and holds two same-named files on each, so
+    each pass must delete its own older file and nothing else. The cache
+    decides which billing attachments are deleted.
+    """
+
+    TARGET, PPP = 700001, 700002
+    PPP_NAME = "WR_90101_WeekEnding_122726_ReducedSub_User_Test_Person.xlsx"
+
+    def _run(self, failing: frozenset[int] = frozenset()) -> NS:
+        from pipeline import orchestrate as orch
+
+        atts = {
+            self.TARGET: [_att(1, 1, day=1), _att(2, 1, day=2)],
+            self.PPP: [
+                _att(11, 1, self.PPP_NAME, day=1),
+                _att(12, 1, self.PPP_NAME, day=2),
+            ],
+        }
+        rows = {self.TARGET: [1, 2], self.PPP: [1, 3]}
+        sheets = {
+            sid: NS(rows=[NS(id=r) for r in ids])
+            for sid, ids in rows.items()
+        }
+        log = NS(bulk=[], row=[], deleted=[])
+
+        def bulk(sheet_id: int, page_size: Any = None,
+                 include_all: Any = None) -> NS:
+            log.bulk.append(sheet_id)
+            if sheet_id in failing:
+                raise ValueError("bulk listing down")
+            return NS(total_count=len(atts[sheet_id]), data=atts[sheet_id])
+
+        def per_row(sheet_id: int, row_id: int) -> NS:
+            log.row.append((sheet_id, row_id))
+            return NS(data=[
+                a for a in atts[sheet_id] if a.parent_id == row_id])
+
+        client = mock.MagicMock()
+        client.Attachments.list_all_attachments.side_effect = bulk
+        client.Attachments.list_row_attachments.side_effect = per_row
+        client.Attachments.delete_attachment.side_effect = (
+            lambda sheet_id, att_id: log.deleted.append((sheet_id, att_id)))
+        self._drive(rate=0.0, base=0.0, extra=(
+            (orch, "TARGET_SHEET_ID", self.TARGET),
+            (gwp, "SUBCONTRACTOR_PPP_SHEET_ID", self.PPP),
+            (orch, "SUBCONTRACTOR_RATE_VARIANTS_ENABLED", True),
+        ), fakes_extra=(
+            (orch.smartsheet, "Smartsheet", {"return_value": client}),
+            (orch, "create_target_sheet_map_with_quarantine",
+             {"return_value": ({}, sheets[self.TARGET], frozenset())}),
+            (orch, "create_target_sheet_map_for",
+             {"return_value": ({}, sheets[self.PPP])}),
+        ))
+        return log
+
+    def _own_older_files(self) -> list[tuple[int, int]]:
+        return [(self.TARGET, 1), (self.PPP, 11)]
+
+    def test_row_id_on_both_sheets_keeps_the_listings_apart(self) -> None:
+        log = self._run()
+        self.assertEqual(log.deleted, self._own_older_files())
+        self.assertEqual(log.row, [])
+        # One count probe and one listing per sheet, nothing more.
+        self.assertEqual(log.bulk, [self.TARGET] * 2 + [self.PPP] * 2)
+
+    def test_ppp_listing_failure_reads_ppp_rows(self) -> None:
+        log = self._run(failing=frozenset({self.PPP}))
+        self.assertEqual(log.deleted, self._own_older_files())
+        self.assertEqual(log.row, [(self.PPP, 1), (self.PPP, 3)])
+
+    def test_target_listing_failure_reads_target_rows(self) -> None:
+        log = self._run(failing=frozenset({self.TARGET}))
+        self.assertEqual(log.deleted, self._own_older_files())
+        self.assertEqual(log.row, [(self.TARGET, 1), (self.TARGET, 2)])
 
 
 class ClientRateLimitWiringTests(reserve_tests._MainDriver):

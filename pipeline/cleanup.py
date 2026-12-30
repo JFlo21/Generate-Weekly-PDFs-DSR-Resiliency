@@ -35,6 +35,7 @@ import datetime
 import logging
 import os
 
+from pipeline.attachment_listing import _preseed_live_attachment_listings
 from pipeline.change_detection import (
     build_group_identity,
     extract_data_hash_from_filename,
@@ -888,10 +889,6 @@ def purge_existing_hashed_outputs(
     scanned = 0
     # One bulk listing for the sheet instead of one call per row; a row it
     # did not seed (the bulk listing failed) is looked up on its own.
-    # Imported here because pipeline.orchestrate imports this module.
-    from pipeline.orchestrate import (  # noqa: PLC0415
-        _preseed_live_attachment_listings,
-    )
     listings: dict = {}
     _preseed_live_attachment_listings(
         client, target_sheet_id, {row.id for row in sheet.rows}, listings,

@@ -1,0 +1,33 @@
+---
+slug: attachment-cleanup-rate-limits
+title: "Bulk attachment cleanup and visible Smartsheet rate limits (PR #466)"
+authors: [operators]
+tags: [python, project]
+date: 2026-12-29T22:00:00-06:00
+---
+
+**Component:** Python billing pipeline (`pipeline/retry.py`, `pipeline/attachment_listing.py`, `pipeline/cleanup.py`, `pipeline/orchestrate.py`). **PR:** #466.
+
+<!-- truncate -->
+
+## What changed
+
+- **Cleanup lists attachments in bulk.** The end-of-run cleanup and the `RESET_*` purge read each sheet's attachments in one bulk listing instead of one call per row. If a sheet's listing fails, that sheet falls back to one call per row.
+- **Each sheet's cleanup uses its own listing.** The target sheet and the subcontractor PPP sheet never share attachment data, so one sheet's cleanup cannot act on the other's files.
+- **A rate limit (429) has one retry policy.** The request waits about 60 seconds and tries again, at most twice, then fails. Before, two retry layers could send up to 16 requests for one call while the limit was already exceeded.
+- **Every 429 is logged and counted.**
+- **Same-named duplicates keep the last upload.** Before, the cleanup kept whichever copy Smartsheet listed first.
+
+## Why
+
+The end-of-run cleanup made about 2,100 calls and took 3.7 to 5.8 minutes on every run. A 429 that recovered on the first few retries left no log line, so nobody could tell how often the pipeline hit the limit.
+
+## How it affects you
+
+- **Run log:** look for `🚦`. Each wait logs `Smartsheet rate limit (429): waiting …`, and a request that gives up logs `still limited after …`. The run then logs `Smartsheet rate limits (429) during uploads: N`, and the session summary shows the total as `Smartsheet rate limits (429): N`.
+- **A few 429s are normal** and cost about a minute each. A call that fails after two waits follows the existing error handling for that step.
+- **New scripts:** a Smartsheet client that uses `smartsheet_call_with_retry` must be built with `max_retry_time=RateLimitAwareBackoff()` from `pipeline.retry`. Without it, a 429 is retried for only about 15 seconds.
+- **Unchanged:** there is no cap on upload speed, no new setting, and cleanup still removes the same kinds of files. `BULK_ATTACHMENT_LISTING_MAX_TOTAL` now also applies to cleanup: a sheet above it uses one call per row.
+- **Rollback:** revert the PR. There is no setting to turn it off.
+
+PR: #466

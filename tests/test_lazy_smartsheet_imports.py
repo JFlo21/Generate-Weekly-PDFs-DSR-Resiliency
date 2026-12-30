@@ -13,6 +13,9 @@ import is gone from the module preamble and present in the function
 body) and behavioral tests exercising ``_is_row_attachment`` against a
 real enum member, the plain string spelling, ``None``, and non-ROW
 parent types.
+
+The helper moved to ``pipeline/attachment_listing.py`` (PR #466); the
+preamble check covers both modules.
 """
 from __future__ import annotations
 
@@ -33,12 +36,15 @@ from tests.test_billing_audit_shadow import (  # noqa: E402
 
 _ensure_smartsheet_mocked()
 
+import pipeline.attachment_listing as attachment_listing  # noqa: E402
 import pipeline.orchestrate as orchestrate  # noqa: E402
 
+_LISTING_MODULE = "pipeline/attachment_listing.py"
 
-def _preamble_source() -> str:
-    """Everything above the first top-level ``def`` in orchestrate.py."""
-    src = _read_source("pipeline/orchestrate.py")
+
+def _preamble_source(path: str) -> str:
+    """Everything above the first top-level ``def`` in ``path``."""
+    src = _read_source(path)
     lines = src.splitlines(keepends=True)
     preamble: list[str] = []
     for line in lines:
@@ -51,14 +57,14 @@ def _preamble_source() -> str:
 def _function_source(func_name: str) -> str:
     """Source of one top-level function, from its ``def`` line to the
     next top-level ``def`` (or end of file)."""
-    src = _read_source("pipeline/orchestrate.py")
+    src = _read_source(_LISTING_MODULE)
     lines = src.splitlines(keepends=True)
     start = None
     for idx, line in enumerate(lines):
         if line.startswith(f"def {func_name}("):
             start = idx
             break
-    assert start is not None, f"{func_name} not found in orchestrate.py"
+    assert start is not None, f"{func_name} not found in {_LISTING_MODULE}"
     end = len(lines)
     for idx in range(start + 1, len(lines)):
         if lines[idx].startswith("def "):
@@ -69,11 +75,13 @@ def _function_source(func_name: str) -> str:
 
 class StructuralImportPlacementTests(unittest.TestCase):
     def test_preamble_has_no_module_level_attachment_parent_type_import(self) -> None:
-        preamble = _collapse_ws(_preamble_source())
-        self.assertNotIn(
-            "from smartsheet.models.enums.attachment_parent_type import",
-            preamble,
-        )
+        for path in ("pipeline/orchestrate.py", _LISTING_MODULE):
+            with self.subTest(path=path):
+                self.assertNotIn(
+                    "from smartsheet.models.enums.attachment_parent_type "
+                    "import",
+                    _collapse_ws(_preamble_source(path)),
+                )
 
     def test_is_row_attachment_body_imports_attachment_parent_type_locally(self) -> None:
         body = _collapse_ws(_function_source("_is_row_attachment"))
@@ -146,7 +154,7 @@ class IsRowAttachmentBehaviorTests(unittest.TestCase):
                 raise ImportError("simulated SDK relocation")
             return real_import(name, *args, **kwargs)
 
-        orchestrate._ATTACHMENT_PARENT_TYPE_FALLBACK_WARNED = False
+        attachment_listing._ATTACHMENT_PARENT_TYPE_FALLBACK_WARNED = False
         try:
             with mock.patch.object(
                 builtins, "__import__", side_effect=_blocking_import
@@ -158,7 +166,7 @@ class IsRowAttachmentBehaviorTests(unittest.TestCase):
             ]
             self.assertEqual(len(warnings), 1)
         finally:
-            orchestrate._ATTACHMENT_PARENT_TYPE_FALLBACK_WARNED = False
+            attachment_listing._ATTACHMENT_PARENT_TYPE_FALLBACK_WARNED = False
 
 
 if __name__ == "__main__":  # pragma: no cover

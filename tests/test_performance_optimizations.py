@@ -201,7 +201,8 @@ class TestAttachmentPrefetchRetirement(unittest.TestCase):
         import inspect
         import pipeline.orchestrate
         src = inspect.getsource(pipeline.orchestrate)
-        self.assertIn('_cleanup_cache: dict = {}', src)
+        self.assertIn('_target_cleanup_cache: dict = {}', src)
+        self.assertIn('_ppp_cleanup_cache: dict = {}', src)
         self.assertNotIn('_cleanup_cache = attachment_cache', src)
         self.assertNotIn('attachment_cache=attachment_cache, target_sheet', src)
 
