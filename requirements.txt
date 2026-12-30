@@ -1,5 +1,8 @@
 # Enhanced Monitoring and Error Handling (2.54.0+ required for sentry_sdk.logger structured logs)
-sentry-sdk>=2.54.0
+# Upper bound <3 is load-bearing: sentry-sdk 3.0 removed start_transaction and
+# ThreadingIntegration(propagate_hub=...), which killed every run in 0.85s
+# (2026-11-29). Lift only in a reviewed 3.x migration PR. See living-ledger.
+sentry-sdk>=2.54.0,<3
 
 # Core Dependencies
 # Exact pin (not a range): extends the 260608-gwm "upper-bound transport-critical

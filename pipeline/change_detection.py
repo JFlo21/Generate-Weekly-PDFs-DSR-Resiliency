@@ -39,6 +39,8 @@ import logging
 import os
 from typing import Any
 
+from pipeline import foreman_notes as _fn
+from pipeline import reporting_corrections as _rc
 from pipeline.pricing import parse_price
 from pipeline.utils import is_checked
 
@@ -255,6 +257,20 @@ def canonical_foreman(group_rows: list[dict]) -> Any:
         canonical_sorted_rows(group_rows, extended=True))
 
 
+def _legacy_row_identity(row: dict) -> str:
+    """Row identity for the legacy-mode notes digest: the legacy hash's own
+    fields, so two rows differing only by note stay distinguishable. ``repr``
+    keeps a ``|`` inside a field from colliding with a field boundary."""
+    return repr((
+        str(row.get('Work Request #', '')),
+        str(row.get('CU', '')),
+        str(row.get('Quantity', '')),
+        str(row.get('Snapshot Date', '')),
+        str(row.get('Pole #', '')),
+        str(row.get('Work Type', '')),
+    ))
+
+
 def calculate_data_hash(group_rows: list[dict]) -> str:
     """Calculate a hash of the group data to detect changes.
 
@@ -266,6 +282,11 @@ def calculate_data_hash(group_rows: list[dict]) -> str:
 
     Legacy (EXTENDED_CHANGE_DETECTION=0):
         Uses original minimal fields so hash stability is preserved for rollbacks.
+
+    Phase 15: for General Foreman PILOT groups the extended path also mixes
+    a NOTES_FP meta token (Foreman Notes digest). The legacy path appends
+    the same token after its per-row bytes; off / non-pilot groups are
+    byte-identical in both modes.
 
     Extended (default):
         Incorporates additional business-critical fields so regenerated Excel
@@ -378,6 +399,20 @@ def calculate_data_hash(group_rows: list[dict]) -> str:
                 f"{is_checked(row.get('Units Completed?'))}"  # CRITICAL: Include completion status
             )
             hasher.update(row_data.encode('utf-8'))
+        # Phase 15 (PR #436): pilot groups carry the notes digest in
+        # legacy mode too; '' for off / non-pilot keeps their hash
+        # byte-identical.
+        _legacy_notes = _fn.group_notes_token(
+            sorted_rows, _legacy_row_identity,
+        )
+        if _legacy_notes:
+            hasher.update(f"\nNOTES_FP={_legacy_notes}".encode('utf-8'))
+        # Reporting corrections: groups holding (or displaced from) a
+        # corrected row carry CORR=; '' for every other group keeps its
+        # legacy hash byte-identical.
+        _legacy_corr = _rc.group_correction_token(sorted_rows)
+        if _legacy_corr:
+            hasher.update(f"\nCORR={_legacy_corr}".encode('utf-8'))
         return hasher.hexdigest()[:16]
 
     # Extended mode: Use incremental hashing
@@ -495,11 +530,54 @@ def calculate_data_hash(group_rows: list[dict]) -> str:
                 f"SUB_RATES_FP={_SUBCONTRACTOR_RATES_FINGERPRINT}"
             )
 
+    # Phase 15 (D-15-11): Foreman Notes digest, PILOT groups only. The token
+    # is '' for off / non-pilot groups, so their meta (and hash) stay
+    # byte-identical. Applies to the extended path only; the per-row loop
+    # and _extended_row_fields are deliberately untouched.
+    _notes_token = _fn.group_notes_token(
+        sorted_rows,
+        lambda r: repr(_extended_row_fields(r, group_variant)),
+    )
+    if _notes_token:
+        meta_parts.append(f"NOTES_FP={_notes_token}")
+
+    # Reporting corrections (same contract as the legacy path above):
+    # '' -> no token -> byte-identical meta for uncorrected groups.
+    _corr_token = _rc.group_correction_token(sorted_rows)
+    if _corr_token:
+        meta_parts.append(f"CORR={_corr_token}")
+
     # Update hash with metadata
     if meta_parts:
         hasher.update("\n".join(meta_parts).encode('utf-8'))
 
     return hasher.hexdigest()[:16]
+
+
+def notes_token_for_group(group_rows: list[dict]) -> str:
+    """The Foreman Notes token exactly as ``calculate_data_hash`` builds it.
+
+    Same mode switch, same ``canonical_sorted_rows`` order and the same
+    row-identity callable per mode, so a token failure seen here is the
+    one the group's hash call will see (2026-11-04: the RESET_* purge
+    preflight; pinned by ``tests/test_foreman_notes_gf_hold.py``). Feeds
+    no hash. Exceptions from the sort propagate to the caller.
+    """
+    import generate_weekly_pdfs as _gwp  # noqa: PLC0415
+    if not group_rows:
+        return ''
+    if not _gwp.EXTENDED_CHANGE_DETECTION:
+        sorted_rows = canonical_sorted_rows(group_rows, extended=False)
+        return _fn.group_notes_token(sorted_rows, _legacy_row_identity)
+    sorted_rows = canonical_sorted_rows(group_rows, extended=True)
+    group_variant = (
+        sorted_rows[0].get('__variant', 'primary')
+        if sorted_rows else 'primary'
+    )
+    return _fn.group_notes_token(
+        sorted_rows,
+        lambda r: repr(_extended_row_fields(r, group_variant)),
+    )
 
 
 def _compute_aggregated_content_hash(rows: list[dict]) -> str:

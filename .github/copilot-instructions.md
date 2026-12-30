@@ -1,7 +1,7 @@
 # Project Guidelines
 
-<!-- Generated from CLAUDE.md @ deac60e on 2026-09-02 by the align-instruction-files skill. Do not hand-edit;
-     regenerate from CLAUDE.md when it changes. -->
+<!-- Generated from CLAUDE.md on 2026-12-21 (branch claude/amazing-rubin-6znp1w) by the
+     align-instruction-files skill. Do not hand-edit; regenerate from CLAUDE.md when it changes. -->
 
 ## Overview
 
@@ -30,8 +30,12 @@ never `cd portal`. Full map: `docs/ai/architecture.md`.
   `.github/workflows/weekly-excel-generation.yml`.
 - `TIME_BUDGET_MINUTES` (`165`) must stay strictly below the job's `timeout-minutes` (`180`).
 - Change detection is `pipeline_memory.group_state`-backed (Supabase), not a local JSON cache;
-  `RESET_HASH_HISTORY=true` forces full regeneration.
-- `SENTRY_ENABLE_LOGS` stays `false` by default (row PII); standardize Sentry `environment`/`release`.
+  `RESET_HASH_HISTORY=true` forces full regeneration. Attachment identity resolves from
+  `group_state` with a per-row on-demand fallback.
+- A sheet skips full validation only when its live version matches `pipeline_memory.sheet_registry`,
+  a stored column mapping exists, and the `helper2-v1` marker is set; any doubt → full validation.
+- `SENTRY_ENABLE_LOGS` stays `false` by default (row PII; `before_send_log` in
+  `pipeline/observability.py` is the backstop); standardize Sentry `environment`/`release`.
 - New behavior goes in the owning `pipeline/*`, `pipeline_memory/*`, or `billing_audit/*` module,
   never back into the facade (`.claude/rules/python-module-architecture.md`).
 
@@ -58,6 +62,15 @@ Full command list: `docs/ai/safe-commands.md`. Env-var catalog:
   Objective · Changes Made · Production Safety Check.
 - New rules and incident root causes go to the bottom of `memory-bank/living-ledger.md` as dated
   `[YYYY-MM-DD HH:MM]` entries, in the same PR as the code change.
+
+## Session hygiene
+
+`CLAUDE.md` and `.claude/rules/billing-pipeline-guardrails.md` load every turn; the other three rules are
+`paths:`-scoped (docs maintenance: `website/**` + `.github/workflows/docs-changelog.yml`; the two Python rules:
+`**/*.py`). Operator-visible changes (env flags, schedule/timeout, data contracts, new guardrails) need a
+synthesized runbook changelog entry even from a code-only session (`documentation-maintenance.md` § 1). When compacting,
+keep branch + worktree, changed files, test and gate results, owner decisions and open gates, the active
+PR and its unresolved threads, and the next action; drop tool output and resolved review rounds.
 
 ## Pointers
 

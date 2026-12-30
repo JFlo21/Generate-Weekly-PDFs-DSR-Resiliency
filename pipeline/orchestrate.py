@@ -56,12 +56,18 @@ from pipeline import excel as _excel
 from pipeline import cleanup as _cleanup
 from pipeline import upload as _upload
 from pipeline import attribution as _attr
+from pipeline import foreman_notes as _fn
+from pipeline import reporting_corrections as _rc
 from pipeline.retry import smartsheet_call_with_retry
 # Phase 10 (MEM-01/MEM-03): independent run-memory shadow-write package --
 # NOT a ``pipeline`` submodule (deliberately outside the D-04 import-cycle
 # rule's scope; see pipeline_memory/__init__.py). Off by default via
 # RUN_MEMORY_WRITE_ENABLED; every call site below is fail-open.
 from pipeline_memory import writer as _mem_writer
+# Phase 13 (AUD-01): audit-memory write path -- independent of _mem_writer
+# above (own kill switch, own flag AUDIT_MEMORY_ENABLED). Off by default;
+# every call site below is fail-open.
+from pipeline_memory import audit_findings as _mem_audit_findings
 # Phase 11 Plan 02 (INC-01): the package's first READ surface, used by
 # resolve_run_mode() below. Same independence rationale as _mem_writer.
 from pipeline_memory import reader as _mem_reader
@@ -69,6 +75,9 @@ from pipeline_memory import reader as _mem_reader
 # proof -- computes and compares only, never acts. See pipeline/parity.py
 # module docstring for the full contract.
 from pipeline import parity as _parity
+# Phase 11 Plan 11 (G-11-37 mechanism A): pure inputs to the D-04
+# incremental candidate set (row group-hash fingerprint).
+from pipeline import memory_candidate as _memory_candidate
 
 # Named re-export imports (byte-exact from the facade) so every bare sibling
 # reference inside main()/testmode resolves identically (W1-W5 pattern). The
@@ -80,6 +89,7 @@ from pipeline.config import (  # noqa: E402
     ATTACHMENT_REQUIRED_FOR_SKIP,
     NO_TARGET_ROW_MAX_MISS_RATIO,
     ATTRIBUTION_BULK_PREFETCH_FALLBACK,
+    AUDIT_MEMORY_ENABLED,
     AUDIT_SHEET_ID,
     DEBUG_ESSENTIAL_ROWS,
     DEBUG_SAMPLE_ROWS,
@@ -135,6 +145,8 @@ from pipeline.config import (  # noqa: E402
     TEST_MODE,
     TIME_BUDGET_MINUTES,
     UNMAPPED_COLUMN_SAMPLE_LIMIT,
+    UPLOAD_RESERVE_BASE_MINUTES,
+    UPLOAD_RESERVE_FILES_PER_MINUTE,
     VAC_CREW_CLAIM_ATTRIBUTION_ENABLED,
     VAC_CREW_FOLDER_IDS,
     VAC_CREW_LEGACY_CLEANUP_ENABLED,
@@ -216,6 +228,7 @@ from pipeline.change_detection import (  # noqa: E402
     canonical_first_row,
     extract_data_hash_from_filename,
     list_generated_excel_files,
+    notes_token_for_group,
 )
 from pipeline.discovery import (  # noqa: E402
     _normalize_column_title_for_vac_crew,
@@ -721,6 +734,15 @@ def _run_memory_write_phase(
         )
         return result
 
+    # Phase 15 (T-15-27): a dry-run pilot must never persist pilot-flavoured
+    # state. Inside the existing gate above, so this never evaluates (and
+    # never logs) when the write is already disabled.
+    if _fn.memory_write_blocked('row_state'):
+        result["unconfirmed_reason"] = (
+            "run-memory write blocked (dry-run foreman notes pilot)"
+        )
+        return result
+
     _phase_start = datetime.datetime.now()
 
     # Pre-flight sub-budget guard -- mirrors the attachment pre-fetch
@@ -766,6 +788,10 @@ def _run_memory_write_phase(
     # get_sheet call, no ThreadPoolExecutor -- sequential on purpose.
     buckets: dict[Any, list[dict]] = {}
     for row in all_rows:
+        if row.get('__corr_recovered'):
+            # Reporting corrections: a recovered row is reporting-only;
+            # memory keeps today's view (it was never admitted).
+            continue
         buckets.setdefault(row.get('__source_sheet_id'), []).append(row)
     sheet_items = list(buckets.items())
 
@@ -814,6 +840,14 @@ def _run_memory_write_phase(
             row['__mem_units_total_price'] = (
                 None if _raw_utp in (None, '')
                 else _pricing.parse_price(_raw_utp)
+            )
+            # G-11-37 mechanism A: fingerprint of every per-row input to
+            # the GROUP hash / group key that HASH_FIELDS does not carry
+            # (Job #, Dept #, Foreman Assigned?, ...). Double-underscore
+            # key -- invisible to excel.py's column sampler and to
+            # calculate_data_hash(), same convention as __mem_quantity.
+            row['__mem_group_fp'] = (
+                _memory_candidate.row_group_hash_fingerprint(row)
             )
 
         try:
@@ -1642,8 +1676,12 @@ def _resolve_row_wr_week(row: dict[str, Any]) -> tuple[str, str | None]:
     standalone-function testability pattern.
     """
     wr_key = _mem_writer._sanitized_wr(row)
+    # A recovered reporting-correction row has a blank raw week date;
+    # its reporting week (__corr_week_ending, absent on every other row)
+    # keeps its group inside the correction's affected pair.
     week_value = _utils.excel_serial_to_date(
         row.get('Weekly Reference Logged Date')
+        or row.get('__corr_week_ending')
     )
     week_iso = _mem_writer._coerce_date(week_value)
     return wr_key, week_iso
@@ -1683,6 +1721,345 @@ def _filter_groups_to_affected(
     return filtered
 
 
+def _note_pending_regen_pairs(
+    run_id: str,
+    candidate_pairs: 'set[tuple[Any, Any]]',
+    debt_unknown: bool,
+) -> bool:
+    """Persist this run's pending candidate pairs (Phase 11 Plan 12,
+    G-11-37 mechanism B) via ``run_ledger_note_pending`` -- an UPDATE of
+    ``run_ledger.notes`` by run_id, right after the memory write.
+
+    *debt_unknown* marks the note as overflowed (UNKNOWN for the next
+    run's reducer): when the debt this run inherited was itself unknown,
+    the pairs recorded here are not guaranteed to cover everything a
+    killed run left stranded. Returns True only when the UPDATE matched
+    this run's row (PR #435 feedback); a False makes the finish hooks
+    mark the debt UNKNOWN. Fail-open: never raises, one WARNING.
+    """
+    # Phase 15 (T-15-27): caller-gated (main()'s RUN_MEMORY_WRITE_ENABLED and
+    # not TEST_MODE gate); the guard never evaluates when that gate is closed.
+    if _fn.memory_write_blocked('run_ledger'):
+        return False
+    try:
+        pairs_json, overflow = _memory_candidate.pairs_to_json(
+            candidate_pairs
+        )
+        noted = bool(_mem_writer.run_ledger_note_pending(
+            run_id, pairs_json, bool(overflow or debt_unknown),
+        ))
+        if not noted:
+            logging.warning(
+                "⚠️ pipeline_memory pending regen-debt note not "
+                "confirmed (no run_ledger row matched); this run's debt "
+                "is recorded as unknown."
+            )
+        return noted
+    except Exception as exc:  # noqa: BLE001 - fail-open hook
+        logging.warning(
+            "⚠️ pipeline_memory pending regen-debt note failed "
+            f"(non-fatal): {type(exc).__name__}"
+        )
+        return False
+
+
+def _ledger_debt_unconfirmed(
+    started: bool, candidate_ready: bool, noted: bool,
+) -> bool:
+    """True when this run's ``run_ledger`` row cannot be trusted to carry
+    its regeneration debt (PR #435 feedback): the start row was never
+    confirmed, or the pending note was attempted (*candidate_ready*) but
+    matched no row. Both finish hooks then report ``regen_debt_unknown``
+    so the next run skips the shadow verdict and resolves full, instead
+    of trusting an older clean row. Pure."""
+    return (not started) or (bool(candidate_ready) and not noted)
+
+
+def _ledger_start_fallback_kwargs(
+    started: bool, start_at: 'str | None',
+) -> dict[str, Any]:
+    """``run_ledger_finish`` kwargs for the start-row confirmation (PR
+    #435 feedback). Always records ``run_ledger_start_confirmed`` in
+    notes; when the start was NOT confirmed also passes ``started_at``
+    (the attempted start time, else now) so the finish upsert can never
+    insert a NULL-``started_at`` row the debt reader would skip. Pure
+    apart from the clock read; never raises."""
+    if started:
+        return {"run_ledger_start_confirmed": True}
+    return {
+        "run_ledger_start_confirmed": False,
+        "started_at": start_at or datetime.datetime.now(
+            datetime.timezone.utc
+        ).isoformat(),
+    }
+
+
+def _memory_write_may_have_advanced_unseen(mem_result: dict) -> bool:
+    """True when the memory write may have advanced ``row_state`` without
+    its pairs reaching the returned affected set (some sheet unconfirmed
+    AND rows were sent) -- the regeneration debt is then unknowable."""
+    try:
+        return (
+            mem_result.get("sheets_unconfirmed", 0) > 0
+            and mem_result.get("rows_sent", 0) > 0
+        )
+    except Exception:  # noqa: BLE001 - safe direction
+        return True
+
+
+def _source_wr_raws_by_key(
+    groups: dict[Any, list[dict[str, Any]]],
+) -> dict[str, set[str]]:
+    """Sanitized WR key -> every raw WR# that folds to it across *groups*.
+
+    Call it on the unfiltered groups: a scan of a filtered or truncated
+    map can miss the other raw WR of a collision (QUAR-01). PURE.
+    """
+    raws_by_key: dict[str, set[str]] = collections.defaultdict(set)
+    for rows in (groups or {}).values():
+        if not rows:
+            continue
+        raw = str(rows[0].get('Work Request #') or '').split('.')[0]
+        if raw:
+            raws_by_key[derive_row_wr(rows[0])].add(raw)
+    return raws_by_key
+
+
+def _quarantined_group_keys(
+    groups: dict[Any, list[dict[str, Any]]],
+    quarantined_wr_keys: 'set[str]',
+) -> set[Any]:
+    """Keys of the groups whose sanitized WR is in *quarantined_wr_keys*.
+
+    Uses the same sanitized key as the main-loop quarantine skip, without
+    depending on that loop reaching the group (PR #439: the time budget
+    can stop it first). PURE.
+    """
+    return {
+        group_key for group_key, rows in groups.items()
+        if rows and derive_row_wr(rows[0]) in quarantined_wr_keys
+    }
+
+
+def _regen_debt_finish_kwargs(
+    *,
+    candidate_pairs: 'set[tuple[Any, Any]]',
+    groups: dict[Any, list[dict[str, Any]]],
+    skip_keys: set,
+    upload_ok: dict,
+    deferred_records: list[dict[str, Any]],
+    upload_tasks: list[dict[str, Any]],
+    no_target_groups: set,
+    scoped: bool,
+    debt_unknown: bool,
+    inherited_unknown: bool = False,
+    coverage_complete: bool = True,
+    excluded_groups: 'set[Any] | frozenset[Any]' = frozenset(),
+) -> dict[str, Any]:
+    """``run_ledger_finish`` kwargs carrying this run's regeneration debt
+    (Phase 11 Plan 12, G-11-37 mechanism B) for a run that FINISHED.
+
+    A pending pair is confirmed when every one of its groups was skipped as
+    unchanged, uploaded (or already matched), or is never observable
+    (generated but withheld / no target-sheet row) -- the same
+    never-observable set ``_shadow_parity_input_sets`` drops. Anything else
+    (upload failed, generation error, group never reached because the time
+    budget stopped the loop, ``skip_upload``) stays debt -- for every group
+    this run built, inside the candidate set or not, except
+    *excluded_groups* (quarantined WR collisions). *inherited_unknown*: the debt
+    this run started from was itself unknowable, so every group pair of
+    this run is treated as pending too (a stranded group outside the
+    candidate must still be carried if it is not confirmed).
+    *coverage_complete* False (see :func:`_regen_debt_coverage_complete`)
+    carries every pending pair: an incomplete *groups* map cannot prove a
+    pair done. PURE; never raises -- an internal error reports
+    ``regen_debt_unknown`` True.
+    """
+    try:
+        group_pairs = {
+            gk: _resolve_row_wr_week(rows[0])
+            for gk, rows in groups.items() if rows
+        }
+        uploadable = {
+            t.get('group_key') for t in (upload_tasks or [])
+            if isinstance(t, dict)
+        }
+        withheld = {
+            rec.get('group_key') for rec in (deferred_records or [])
+            if rec.get('group_key') not in uploadable
+        }
+        confirmed = (
+            set(skip_keys)
+            | {gk for gk, ok in upload_ok.items() if ok}
+            | withheld
+            | set(no_target_groups)
+        )
+        pending = set(candidate_pairs)
+        if inherited_unknown:
+            pending |= set(group_pairs.values())
+        # PR #435 follow-up (Codex P2): every group this run built but did
+        # not confirm is owed a regeneration -- a failed upload, a
+        # generation error, or a group the time budget never reached --
+        # even outside the candidate set (attachment repair, group-hash
+        # globals change). *excluded_groups* (quarantined WR-collision
+        # groups) add nothing here: a full run skips them until the source
+        # data is fixed. They never clear a pair (PR #439, owner decision):
+        # a pending pair leaves the debt only on a proven outcome. row_state
+        # advanced before the skip, so dropping it could leave a billing
+        # file stale. Debt scope only widens.
+        pending |= {
+            pair for gk, pair in group_pairs.items()
+            if gk not in confirmed and gk not in excluded_groups
+        }
+        carried = _memory_candidate.unconfirmed_pairs(
+            pending, group_pairs, confirmed, scoped,
+            coverage_complete=coverage_complete,
+        )
+        pairs_json, overflow = _memory_candidate.pairs_to_json(carried)
+        return {
+            "regen_debt_pairs": pairs_json,
+            "regen_debt_overflow": overflow,
+            # PR #435: inherited unknown debt cannot be cleared by a run
+            # whose groups map is incomplete -- a stranded pair on an
+            # unread sheet would otherwise drop out of the debt for good.
+            "regen_debt_unknown": bool(debt_unknown) or (
+                bool(inherited_unknown) and not coverage_complete
+            ),
+        }
+    except Exception:  # noqa: BLE001 - never-raise; unknown is safe
+        return {
+            "regen_debt_pairs": [],
+            "regen_debt_overflow": False,
+            "regen_debt_unknown": True,
+        }
+
+
+def _regen_debt_coverage_complete(
+    groups_truncated: bool,
+    failed_sheet_ids: 'set[Any] | None',
+    grouping_mode: str,
+) -> bool:
+    """True when this run's ``groups`` map holds EVERY group a production
+    full run would build for each pair it contains (PR #435 feedback).
+
+    False when MAX_GROUPS truncated the map, any source sheet's read
+    failed or was partial (``fetch.get_last_full_read_failed_sheet_ids``;
+    ``None`` = unknowable), or ``RES_GROUPING_MODE`` is not ``both`` (a
+    ``primary`` / ``helper`` run builds a different group set). Debt is
+    then carried, never cleared. Never raises (False on error).
+    """
+    try:
+        if groups_truncated:
+            return False
+        if failed_sheet_ids is None or len(failed_sheet_ids) > 0:
+            return False
+        return str(grouping_mode).strip().lower() == "both"
+    except Exception:  # noqa: BLE001 - safe direction
+        return False
+
+
+def _regen_debt_failure_kwargs(
+    candidate_pairs: 'set[tuple[Any, Any]]', debt_unknown: bool,
+) -> dict[str, Any]:
+    """Failure-path counterpart: the FULL pending set is carried (no
+    confirmation is attempted for a run that died). Never raises."""
+    try:
+        pairs_json, overflow = _memory_candidate.pairs_to_json(
+            candidate_pairs
+        )
+        return {
+            "regen_debt_pairs": pairs_json,
+            "regen_debt_overflow": overflow,
+            "regen_debt_unknown": bool(debt_unknown),
+        }
+    except Exception:  # noqa: BLE001
+        return {
+            "regen_debt_pairs": [],
+            "regen_debt_overflow": False,
+            "regen_debt_unknown": True,
+        }
+
+
+def _shadow_fallback_skip(
+    source_sheets: list[dict[str, Any]],
+    watermarks: dict[Any, dict[str, Any]],
+    last_run_status: dict[str, Any] | None,
+    ledger_rows: list[dict[str, Any]] | None,
+    current_fp: str,
+) -> dict[str, str | None] | None:
+    """Shadow skip decision for runs the incremental path would not run.
+
+    Phase 11 Plan 13 (G-11-37, owner decision 2026-10-29): returns
+    ``None`` when the shadow comparison may proceed, else
+    ``{"reason": "would_fallback_full:<why>", "would_fallback_reason":
+    <detail>}``. The group-hash GLOBALS check runs first: a changed (or
+    unknowable) fingerprint regenerates every affected group without any
+    row change, so no row-delta candidate can contain them. Then the pure
+    ``resolve_run_mode`` is asked, with the production flag ON and
+    ``production_frequent`` (trigger 7 is never modelled; ``manual`` runs
+    keep counting), whether the real path would have run FULL (triggers
+    4/5/6). Never raises: an internal error is unknowable -> skipped.
+    """
+    try:
+        prior_fp = _memory_candidate.prior_globals_fingerprint(ledger_rows)
+        if not current_fp or prior_fp is None:
+            return {
+                "reason": "would_fallback_full:group_hash_globals_unknown",
+                "would_fallback_reason": (
+                    "group-hash globals fingerprint unavailable "
+                    "(current or previous successful run)"
+                ),
+            }
+        if current_fp != prior_fp:
+            return {
+                "reason": "would_fallback_full:group_hash_globals_changed",
+                "would_fallback_reason": (
+                    "EXTENDED_CHANGE_DETECTION / RATE_CUTOFF_DATE / rates "
+                    "fingerprint changed since the previous successful run"
+                ),
+            }
+        would_mode, would_reason, _ = resolve_run_mode(
+            source_sheets,
+            watermarks,
+            last_run_status,
+            incremental_enabled=True,
+            execution_type="production_frequent",
+            reset_hash_history=RESET_HASH_HISTORY,
+            regen_weeks=REGEN_WEEKS,
+            reset_wr_list=RESET_WR_LIST,
+            force_generation=FORCE_GENERATION,
+        )
+        reason = _memory_candidate.shadow_fallback_skip_reason(
+            would_mode, would_reason,
+            _memory_candidate.SHADOW_MODELS_TRIGGER6,
+        )
+        if reason is None:
+            return None
+        return {"reason": reason, "would_fallback_reason": would_reason}
+    except Exception as exc:  # noqa: BLE001 - never-raise contract
+        return {
+            "reason": "would_fallback_full:shadow_model_error",
+            "would_fallback_reason": type(exc).__name__,
+        }
+
+
+def _attachment_repair_only_in_actual(
+    actual_hashes: dict, candidate_hashes: dict, repair_keys: set,
+) -> list[str]:
+    """Stringified, sorted, capped-at-10 group keys that are
+    only_in_actual (generated and observable but not in the candidate)
+    AND regenerated solely because their attachment was missing -- an
+    externally deleted attachment, distinguishable from a selector miss.
+    Computed from the two FULL hash dicts, not from the comparator's own
+    truncated ``only_in_actual`` list. Observability only; never raises.
+    """
+    try:
+        only = set(actual_hashes) - set(candidate_hashes)
+        return sorted(str(k) for k in (only & set(repair_keys)))[:10]
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def _run_phase2_incremental(
     client: Any,
     source_sheets: list[dict[str, Any]],
@@ -1690,6 +2067,10 @@ def _run_phase2_incremental(
     per_sheet_reasons: dict[Any, str],
     mem_run_id: str,
     session_start: datetime.datetime,
+    *,
+    regen_debt: (
+        'frozenset[tuple[Any, Any]] | set[tuple[Any, Any]] | None'
+    ) = frozenset(),
 ) -> dict[str, Any]:
     """Phase 11 Plan 04 (D-04 Option C): PHASE 2a delta read -> the
     UNMODIFIED ``_run_memory_write_phase`` -> affected-set -> sheet
@@ -1704,6 +2085,17 @@ def _run_phase2_incremental(
     single full ``get_all_source_rows`` call over EVERY source sheet:
     the regeneration scope can only ever be too WIDE, never too narrow
     (T-11-18).
+
+    D-04 candidate = affected | carried regeneration debt (Phase 11 Plan
+    12, G-11-37 mechanism B): *regen_debt* holds ``(wr, week)`` pairs an
+    earlier interrupted / partly-failed run stranded. They join the
+    ``map_affected_to_sheets`` input and the returned ``candidate_pairs``
+    (``affected`` stays the memory write's own set, for counters). ``None``
+    means the debt is UNKNOWN and returns the full-mode fallback
+    ``trigger_regen_debt_unknown`` BEFORE any read or memory write (scope
+    can only widen -- T-11-18). The default ``frozenset()`` leaves every
+    pre-11-12 caller unchanged. ``RUN_MEMORY_INCREMENTAL_ENABLED`` is OFF
+    in production, so this path is not yet live.
 
     Per-sheet dispatch (``per_sheet_reasons`` from ``resolve_run_mode``):
       - a sheet flagged ``trigger3_auth_error`` is SKIPPED entirely this
@@ -1752,6 +2144,15 @@ def _run_phase2_incremental(
           -- PHASE 2a/2b observability counters (notes-only, never a new
           ``run_summary.json`` key); present only when ok is True.
     """
+    if regen_debt is None:
+        return {
+            "ok": False,
+            "fallback_reason": (
+                "trigger_regen_debt_unknown: regeneration debt carried "
+                "from earlier runs could not be established (cannot "
+                "confirm; resolving this run to full mode)"
+            ),
+        }
     try:
         skip_ids = {
             sid for sid, reason in per_sheet_reasons.items()
@@ -1910,8 +2311,20 @@ def _run_phase2_incremental(
                 )
                 affected |= _prior_pairs
 
-        if affected:
-            mapped_sheet_ids = _mem_reader.map_affected_to_sheets(affected)
+        # D-04 candidate = affected | carried regeneration debt, joined
+        # AFTER the identity-lost widening above.
+        candidate_pairs = set(affected) | set(regen_debt)
+        # Reporting corrections (explicit, bounded fallback): every active
+        # correction's (wr, week) pair is always a candidate, and its
+        # listed sheets are always re-fetched. Empty when the feature is
+        # off, so the candidate set is unchanged.
+        _corr_pairs = _rc.correction_pairs()
+        candidate_pairs |= _corr_pairs
+
+        if candidate_pairs:
+            mapped_sheet_ids = _mem_reader.map_affected_to_sheets(
+                candidate_pairs
+            )
             if not mapped_sheet_ids:
                 return {
                     "ok": False,
@@ -1924,6 +2337,10 @@ def _run_phase2_incremental(
                 }
         else:
             mapped_sheet_ids = set()
+        if _corr_pairs:
+            mapped_sheet_ids = (
+                set(mapped_sheet_ids) | _rc.correction_sheet_ids()
+            )
 
         narrowed_sheets = [
             s for s in source_sheets if s.get('id') in mapped_sheet_ids
@@ -1938,6 +2355,7 @@ def _run_phase2_incremental(
             "fallback_reason": None,
             "all_rows": all_rows,
             "affected": affected,
+            "candidate_pairs": candidate_pairs,
             "mem_result": mem_result,
             "delta_rows_count": len(delta_rows),
             "delta_sheets_changed": delta_sheets_changed,
@@ -2035,6 +2453,11 @@ def _reconcile_deep_run_deletions(
         "affected_pairs": set(),
     }
 
+    # Phase 15 (T-15-27): caller-gated (deep-run gate in main() requires
+    # RUN_MEMORY_WRITE_ENABLED and not TEST_MODE); never evaluates otherwise.
+    if _fn.memory_write_blocked('row_state'):
+        return result
+
     for sheet in source_sheets:
         sheet_id = sheet.get("id")
         if sheet_id in failed_sheet_ids:
@@ -2095,6 +2518,571 @@ def _reconcile_deep_run_deletions(
             result["affected_pairs"] |= pairs
 
     return result
+
+
+def _run_audit_memory_phase(
+    audit_results: dict[str, Any],
+    all_rows: list[dict[str, Any]],
+    run_id: str,
+    *,
+    audit_coverage: Any = None,
+    scope_pairs: 'set[tuple[Any, Any]] | None' = None,
+    source_read_complete: bool = True,
+) -> dict[str, Any]:
+    """Phase 13 (AUD-01): persist audit-billing-changes findings to
+    ``pipeline_memory.audit_finding`` -- OBSERVABILITY only, entirely
+    additive to today's audit run. Independent of ``RUN_MEMORY_WRITE_
+    ENABLED`` / ``_mem_writer`` -- own flag (``AUDIT_MEMORY_ENABLED``),
+    own kill switch (``pipeline_memory.audit_findings``/``client.py``
+    import nothing from ``billing_audit``).
+
+    Builds payloads for every memory-backed finding in *audit_results*
+    (``pipeline_memory.audit_findings.build_finding_payloads``), computes
+    this run's per-check re-audited-pair set (AUD-02, D-10 --
+    ``pipeline_memory.audit_findings.build_reaudited_pairs`` over
+    *all_rows* and ``executed_checks()``), and upserts both via a single
+    ``upsert_audit_findings`` RPC call. The re-audited-pair set is the
+    SOLE authority for which findings may transition to ``fixed`` this
+    run (plan 13-04) -- an empty set (e.g. an empty *all_rows*) closes
+    nothing, never "everything was fixed".
+
+    Self-gated on ``AUDIT_MEMORY_ENABLED`` and a truthy *audit_results*
+    (the same module-level constant + condition ``main()``'s call site
+    already checks -- defense-in-depth, mirrors ``_run_memory_write_
+    phase``'s self-gate) so this function is directly callable -- and
+    testable -- with zero ``pipeline_memory.audit_findings`` calls when
+    the flag is off, independent of how ``main()`` itself is invoked.
+
+    NEVER raises -- the caller (``main()``) wraps this call in its own
+    outer try/except, mirroring every other ``pipeline_memory`` hook in
+    this module (e.g. ``_reconcile_deep_run_deletions`` above).
+
+    Closure safety (PR #435) -- a finding may only close when its pair +
+    check was actually and successfully evaluated this run:
+
+    - An *audit_results* carrying an ``error`` key (``audit_financial_
+      data`` caught an exception and returned partial lists) is
+      non-authoritative: nothing is upserted or closed; a counter and a
+      WARNING record the skip.
+    - *audit_coverage* (``BillingAudit.memory_eval_coverage()``) names,
+      per check, the rows that check evaluated. A pair closes for a check
+      only when EVERY row of the pair was evaluated by it; ``None`` or
+      anything malformed closes nothing (findings are still upserted).
+    - *scope_pairs* (incremental mode only: the run's candidate
+      ``(wr, week)`` pairs, ``_resolve_row_wr_week`` form) marks a scoped
+      run: PHASE 2b read only the candidates' sheets, so no WR is known
+      complete. Nothing is upserted or closed (a partial WR pool can
+      raise a false price-variance finding or resolve a different
+      week, and a ``week_ending IS NULL`` finding matches any re-audited
+      week of its WR in the RPC). ``None`` (full mode) upserts and closes
+      per WR-complete pairs.
+      Open findings are re-checked on the next full run (follow-up:
+      .planning/todos/pending/
+      2026-10-29-audit-memory-open-findings-incremental-recheck.md).
+    - *source_read_complete* ``False`` (a sheet's read failed or was only
+      partial this run, ``pipeline.fetch.get_last_full_read_failed_
+      sheet_ids``) persists and closes nothing, like a scoped run: the
+      failed sheet's missing rows may belong to any WR, so a WR-pooled
+      finding (``price_variance_anomaly``) or a payload's resolved week
+      could rest on a partial pool and open or resurface a false
+      finding; and a pair whose remaining rows were evaluated must not
+      close.
+
+    The module's skip/error counters are reset at this run boundary and
+    logged once per run (counts only); ``result["counters"]`` carries
+    them for the caller's breadcrumb -- never ``run_summary.json``.
+
+    Returns a dict of summary counts for the caller's breadcrumb
+    (``findings_emitted``, ``rpc_result`` when the RPC ran, ``counters``).
+    """
+    result: dict[str, Any] = {"findings_emitted": 0, "rpc_result": None}
+
+    if not (AUDIT_MEMORY_ENABLED and audit_results):
+        return result
+
+    # Phase 15 (T-15-27): inside the AUDIT_MEMORY_ENABLED gate above.
+    if _fn.memory_write_blocked('audit_findings'):
+        return result
+
+    _mem_audit_findings.reset_counters()
+    try:
+        if "error" in audit_results:
+            _mem_audit_findings.record_non_authoritative_audit()
+            return result
+
+        if scope_pairs is not None:
+            # PR #435: an incremental run read only the candidates'
+            # sheets, so a WR's rows may be partial. Payload week
+            # resolution and the WR-pooled price check need the whole
+            # WR, so nothing is persisted or closed; the next full run
+            # (at least the weekly deep run) records and closes.
+            logging.info(
+                "🧮 Audit-memory: incremental run -- findings not "
+                "persisted (full runs record and close)."
+            )
+            return result
+
+        if not source_read_complete:
+            # PR #435 (Greptile P1 / Codex P2): a failed or partial sheet
+            # read leaves some WRs' row pools incomplete, and which WRs is
+            # unknown, so nothing is persisted or closed this run.
+            logging.info(
+                "🧮 Audit-memory: source read incomplete -- findings not "
+                "persisted (the next complete full run records and "
+                "closes)."
+            )
+            return result
+
+        payloads = _mem_audit_findings.build_finding_payloads(
+            audit_results, all_rows, run_id,
+        )
+        eligible = _mem_audit_findings.closing_row_indices(audit_coverage)
+        reaudited_pairs = _mem_audit_findings.build_reaudited_pairs(
+            all_rows, _mem_audit_findings.executed_checks(),
+            eligible_row_indices=eligible,
+        )
+        rpc_result = _mem_audit_findings.upsert_audit_findings(
+            run_id, payloads, reaudited_pairs,
+        )
+        result["findings_emitted"] = len(payloads)
+        result["rpc_result"] = rpc_result
+        return result
+    finally:
+        result["counters"] = _mem_audit_findings.log_run_counters()
+
+
+def _full_mode_candidate_pairs(affected: Any, debt: Any) -> set:
+    """Full mode's D-04 candidate: affected | carried debt, plus every
+    active reporting correction's (wr, week) pair -- the same union the
+    incremental path builds, so shadow parity compares like with like
+    on activation / rollback / revision runs (empty set when off)."""
+    return set(
+        _memory_candidate.shadow_candidate_pairs(affected, debt)
+    ) | _rc.correction_pairs()
+
+
+def _corr_group_pair(gkey: Any, grows: list[dict[str, Any]]) -> tuple:
+    """(sanitized WR, MMDDYY week) of a group -- the attachment scope."""
+    first = canonical_first_row(grows) if grows else {}
+    wr_raw = first.get('Work Request #')
+    wr_num = str(wr_raw).split('.')[0] if wr_raw else ''
+    return (
+        _RE_SANITIZE_HELPER_NAME.sub('_', wr_num)[:50],
+        str(gkey).split('_', 1)[0],
+    )
+
+
+def _register_corr_displaced(
+    rows: list[dict[str, Any]], summary: dict[str, Any],
+) -> None:
+    """Reporting corrections: register displaced / stale keys from a
+    side-effect-free grouping pass that reuses the main pass's
+    attribution prefetch, and record the count in *summary*.
+
+    Skipped (one warning) when that prefetch is ``rpc_missing``: the
+    main pass may resolve claimers per-row while the reused empty map
+    cannot, so the two passes' keys could differ.
+    """
+    if _grouping.get_last_attr_prefetch_status() == 'rpc_missing':
+        # No registry this run -> the sheet-wide pruning would see the
+        # old identities absent from valid_wr_weeks with nothing held:
+        # hold every correction pair out of both cleanup passes.
+        _rc.hold_cleanup('attribution prefetch rpc_missing')
+        logging.warning(
+            "⚠️ Reporting corrections: attribution prefetch is "
+            "rpc_missing -- displaced / stale key registration skipped "
+            "this run (corrected groups still carry CORR=; "
+            "stale-attachment cleanup held)"
+        )
+        return
+    summary['displaced_groups'] = _rc.register_displaced(
+        rows, lambda _cr: group_source_rows(_cr, side_effects=False))
+
+
+def _corr_read_sheet_ids() -> set[Any]:
+    """Sheet ids the most recent fetch confirmed reading (a version was
+    captured for them); empty when that is unknowable, so every listed
+    sheet counts as unread. A listed correction sheet outside this set
+    was never read this run (skipped at discovery), which
+    ``_rc.failed_sheet_pairs`` treats like a failed read -- fail closed."""
+    try:
+        return set(_fetch.get_last_sheet_versions())
+    except Exception:  # noqa: BLE001 - fail closed
+        return set()
+
+
+def _corr_exclude_wrs() -> set[str]:
+    """``EXCLUDE_WRS`` as grouping reads it -- from the facade, so a
+    test-time rebind is honoured. Raises when it cannot be read."""
+    import generate_weekly_pdfs as _gwp  # noqa: PLC0415
+    return {str(w).strip() for w in _gwp.EXCLUDE_WRS or ()}
+
+
+def _corr_excluded_pairs() -> set[tuple[str, str]]:
+    """Active correction pairs whose WR is in ``EXCLUDE_WRS``.
+
+    ``group_source_rows`` drops every group of an excluded WR, so "no
+    group today carries this identity" proves nothing about such a
+    pair: both cleanup passes must hold it. Read from the facade, like
+    grouping does, so a test-time rebind is honoured; every active pair
+    when it cannot be read (fail closed). Empty when the feature is off.
+    """
+    pairs = _rc.active_pairs()
+    if not pairs:
+        return set()
+    try:
+        excluded = _corr_exclude_wrs()
+    except Exception:  # noqa: BLE001 - fail closed
+        return set(pairs)
+    return {p for p in pairs if p[0] in excluded}
+
+
+def _corr_moved_row_pairs(
+    groups: dict[Any, list[dict[str, Any]]],
+    settled_group_keys: set[Any] | None,
+) -> set[tuple[str, str]]:
+    """Correction pairs whose published credit file must stay because a
+    row it credits sits TODAY in a group that is not settled (generated
+    but not uploaded / unchanged). The row may have moved to another
+    WR / week, outside the pair the per-pair gate checks, and the old
+    file is then the only published report of its units. Groups of the
+    case's own pair are skipped (the per-pair gate holds those). A row
+    in no group today has no replacement upload to wait for -- unless
+    its live WR is in ``EXCLUDE_WRS`` (grouping dropped it; held, and
+    held when that list cannot be read). ``None`` = no
+    gate, as in the displaced pass (``_corr_unsettled_pairs`` holds
+    every pair itself then); every stale pair when the lookup fails
+    (fail closed). Never raises.
+    """
+    if settled_group_keys is None:
+        return set()
+    try:
+        displaced = _rc.displaced_groups()
+        keys_by_pair: dict[tuple[str, str], set] = {}
+        for gkey, keys in _rc.displaced_row_keys().items():
+            grows = displaced.get(gkey)
+            if keys and grows and '_' in gkey:
+                keys_by_pair.setdefault(
+                    _corr_group_pair(gkey, grows), set()).update(keys)
+        if not keys_by_pair:
+            return set()
+        wanted = set().union(*keys_by_pair.values())
+        found: set = set()
+        live: dict[Any, set] = {}  # id -> pairs of its unsettled groups
+        for gkey, grows in groups.items():
+            hits = {k for k in map(_rc.row_key, grows) if k in wanted}
+            found |= hits
+            if not hits or gkey in settled_group_keys:
+                continue
+            pair = _corr_group_pair(gkey, grows)
+            for k in hits:
+                live.setdefault(k, set()).add(pair)
+        held = {p for p, keys in keys_by_pair.items()
+                if any(live.get(k, set()) - {p} for k in keys)}
+        missing = wanted - found
+        if missing:
+            live_wrs = _rc.displaced_row_wrs()
+            try:
+                excluded: set[str] | None = _corr_exclude_wrs()
+            except Exception:  # noqa: BLE001 - fail closed
+                excluded = None
+            for p, keys in keys_by_pair.items():
+                if any(k in live_wrs and (
+                        excluded is None or live_wrs[k] in excluded)
+                       for k in keys & missing):
+                    held.add(p)
+        return held
+    except Exception:  # noqa: BLE001 - fail closed
+        try:
+            displaced = _rc.displaced_groups()
+            return {_corr_group_pair(k, g) for k, g in displaced.items()
+                    if g and '_' in k}
+        except Exception:  # noqa: BLE001
+            return set()
+
+
+def _corr_unsettled_pairs(
+    groups: dict[Any, list[dict[str, Any]]],
+    settled_group_keys: set[Any] | None,
+    *,
+    hold_all: bool = False,
+) -> set[tuple[str, str]]:
+    """Reporting corrections: the (wr, MMDDYY week) correction pairs the
+    sheet-wide ``cleanup_untracked_sheet_attachments`` must hold this
+    run, in the same shape as the Foreman Notes holds. A pair is
+    unsettled when any group of it today was generated but not uploaded
+    / unchanged (``valid_wr_weeks`` lists generated files regardless of
+    upload success, and the variant-migration branch would then delete
+    the old primary file on the strength of a helper file that is not
+    live), when its placement or source read is held, when its WR is in
+    ``EXCLUDE_WRS`` (no group to prove settlement), or -- fail closed
+    -- for every active pair when *hold_all* (TEST_MODE, MAX_GROUPS
+    truncation, time budget, a failed displaced pass) or a run-wide
+    hold applies. Empty when the feature is off. Never raises.
+    """
+    try:
+        pairs = _rc.active_pairs()
+        if not pairs:
+            return set()
+        if hold_all or _rc.cleanup_hold():
+            return set(pairs)
+        try:
+            failed_ids = _fetch.get_last_full_read_failed_sheet_ids()
+        except Exception:  # noqa: BLE001 - fail closed
+            failed_ids = None
+        held = set(_rc.cleanup_held_pairs(
+            failed_ids, _corr_read_sheet_ids())) & pairs
+        # an EXCLUDE_WRS pair has no group today to prove settlement
+        held |= _corr_excluded_pairs()
+        # a credited row moved to another WR / week: its new group must
+        # settle before the old credit file may go
+        held |= _corr_moved_row_pairs(groups, settled_group_keys) & pairs
+        if settled_group_keys is None:
+            return held | pairs
+        for gkey, grows in groups.items():
+            if not grows or gkey in settled_group_keys:
+                continue
+            pair = _corr_group_pair(gkey, grows)
+            if pair in pairs:
+                held.add(pair)
+        return held
+    except Exception:  # noqa: BLE001 - fail closed
+        try:
+            return set(_rc.active_pairs())
+        except Exception:  # noqa: BLE001
+            return set()
+
+
+def _corr_identity_cached(
+    cached: list, wr_num: str, week_raw: str, variant: str,
+    identifier: Any,
+) -> bool:
+    """True when *cached* holds an attachment of this exact identity --
+    the same match ``delete_old_excel_attachments`` applies."""
+    for att in cached:
+        name = getattr(att, 'name', '') or ''
+        ident = build_group_identity(name) if name.endswith('.xlsx') else None
+        if ident and ident[:3] == (wr_num, week_raw, variant) and (
+                (ident[3] or '') == (identifier or '')):
+            return True
+    return False
+
+
+def _remove_empty_displaced_attachments(
+    client: Any,
+    groups: dict[Any, list[dict[str, Any]]],
+    target_map: dict[str, Any],
+    attachment_cache: dict[Any, Any],
+    identity_switches: dict[str, Any],
+    *,
+    target_sheet_id: Any,
+    skip_upload: bool,
+    blocked_wrs: set[str] | frozenset[str] = frozenset(),
+    held_wr_weeks: set[tuple[str, str]] | None = None,
+    settled_group_keys: set[Any] | None = None,
+    time_budget_exceeded: bool = False,
+    live_listings: dict[Any, Any] | None = None,
+) -> int:
+    """Reporting corrections: a registered displaced / stale identity (a
+    key corrected rows would have had WITHOUT the correction, or a
+    credited identity of a retired / blocked case or superseded
+    revision) whose IDENTITY no group carries today keeps a stale
+    attachment nobody regenerates -- remove it with the existing
+    identity-scoped ``delete_old_excel_attachments`` (``dry_run`` under
+    SKIP_UPLOAD logs a planned delete only).
+
+    Bounded to the registered keys of the correction (wr, week) pairs; a
+    quarantined WR or a Foreman-Notes-held pair is never touched. A pair
+    is skipped unless every group of it today uploaded or was unchanged
+    (*settled_group_keys*; ``None`` = no gate) and its applied rows
+    passed the placement check (``_rc.unplaced_pairs``) and every sheet
+    holding its rows (any retained revision) was read cleanly this run
+    (``_rc.failed_sheet_pairs``: not failed, not partial, and confirmed
+    read -- a sheet skipped at discovery holds the pair too) and its
+    WR is not in ``EXCLUDE_WRS`` (``_corr_excluded_pairs``: no group
+    exists to prove a replacement).
+    Nothing runs once the time budget stopped the loop or under a
+    run-wide hold (``_rc.cleanup_hold``: an early corrections step
+    failed, so no case's placement is verifiable). A credited
+    identity is the one the correction PUBLISHED (``_rc.displaced_
+    identities``, fixed by the approved entry), so a retire / rollback
+    run under other switches (attribution off, another grouping mode)
+    still matches the old owner / helper file instead of re-deriving a
+    legacy identifier that matches nothing; today's groups are judged
+    under this run's switches. Only the row's LIVE listing decides
+    (*live_listings*, else fetched on demand): *attachment_cache*'s
+    group_state stubs neither prove a file absent nor present, so they
+    are not consulted. An identity the live listing lacks is skipped
+    quietly (nothing stale left); no listing -> kept, retried next
+    run. Returns the number of identities handled. No-op (0) when the
+    feature is off.
+    """
+    displaced = _rc.displaced_groups()
+    if not displaced:
+        return 0
+    published = _rc.displaced_identities()
+    run_hold = _rc.cleanup_hold()
+    if run_hold:
+        logging.warning(
+            f"⏭️ Reporting corrections: {run_hold} -- stale-attachment "
+            "cleanup held for this run"
+        )
+        return 0
+    if time_budget_exceeded:
+        logging.warning(
+            "⏳ Reporting corrections: time budget reached -- stale "
+            "attachment removal deferred to the next run"
+        )
+        return 0
+    # A pair whose applied rows are not each in exactly one group (or
+    # whose placement was never checked) is not settled: no receiving
+    # file is known to hold the corrected row -- hold its cleanup.
+    unplaced = _rc.unplaced_pairs()
+    if unplaced:
+        logging.warning(
+            f"⏭️ Reporting corrections: {len(unplaced)} pair(s) held -- "
+            "applied-row placement failed or unverified; stale "
+            "attachment(s) kept for now"
+        )
+    # A pair with a row on a sheet whose read failed / was partial is
+    # not settled either (the case blocked on missing rows; no group
+    # proves a replacement). Unknowable failed set -> hold every pair.
+    try:
+        failed_ids = _fetch.get_last_full_read_failed_sheet_ids()
+    except Exception:  # noqa: BLE001 - fail closed
+        failed_ids = None
+    read_failed = _rc.failed_sheet_pairs(failed_ids, _corr_read_sheet_ids())
+    if read_failed:
+        logging.warning(
+            f"⏭️ Reporting corrections: {len(read_failed)} pair(s) held "
+            "-- a source sheet read failed, was partial or was not read; "
+            "stale attachment(s) kept for now"
+        )
+    # An EXCLUDE_WRS pair has no group today (grouping drops them all),
+    # so an absent identity is not evidence it is stale: hold it.
+    excluded = _corr_excluded_pairs()
+    if excluded:
+        logging.warning(
+            f"⏭️ Reporting corrections: {len(excluded)} pair(s) held -- "
+            "WR excluded from generation (EXCLUDE_WRS); stale "
+            "attachment(s) kept for now"
+        )
+    # A credited row's CURRENT group (another WR / week once the row
+    # moved) generated but not uploaded: the old credit file is still
+    # the only published report of its units -- hold it.
+    moved = _corr_moved_row_pairs(groups, settled_group_keys)
+    if moved:
+        shown = sorted(f'{w}/{wk}' for w, wk in moved)
+        more = f' (+{len(shown) - 10} more)' if len(shown) > 10 else ''
+        logging.warning(
+            f"⏭️ Reporting corrections: {len(moved)} pair(s) held "
+            f"[{', '.join(shown[:10])}{more}] -- a credited row moved "
+            "to another WR / week whose group is not uploaded yet (or "
+            "is EXCLUDE_WRS); stale attachment(s) kept for now"
+        )
+    held = (set(held_wr_weeks or ()) | unplaced | read_failed | excluded
+            | moved)
+    present: dict[tuple, set[tuple]] = {}
+
+    def _present(pair: tuple) -> set[tuple]:
+        # (variant, file identifier) of today's groups of *pair*
+        if pair not in present:
+            present[pair] = set()
+            for k, g in groups.items():
+                if g and _corr_group_pair(k, g) == pair:
+                    row = canonical_first_row(g)
+                    present[pair].add((
+                        row.get('__variant', 'primary'),
+                        derive_group_identity(
+                            row, **identity_switches)[1]))
+        return present[pair]
+
+    handled = 0
+    deleted_total = 0
+    for gkey, grows in displaced.items():
+        if not grows or '_' not in gkey:
+            continue
+        first = canonical_first_row(grows)
+        wr_num, week_raw = _corr_group_pair(gkey, grows)
+        if wr_num in blocked_wrs or (wr_num, week_raw) in held:
+            continue
+        if gkey in published:
+            # the identity the credit was published under -- never
+            # re-derived with this run's switches
+            variant, file_identifier = published[gkey]
+        else:
+            variant = first.get('__variant', 'primary')
+            _, file_identifier = derive_group_identity(
+                first, **identity_switches)
+        # Stale = no group today carries this IDENTITY (a same-key group
+        # can carry another one, e.g. a legacy bare primary file).
+        if (variant, file_identifier) in _present((wr_num, week_raw)):
+            continue
+        if settled_group_keys is not None:
+            unsettled = [
+                k for k, g in groups.items()
+                if k not in settled_group_keys
+                and _corr_group_pair(k, g) == (wr_num, week_raw)
+            ]
+            if unsettled:
+                logging.info(
+                    f"⏭️ Reporting correction for WR {wr_num} week "
+                    f"{week_raw} has {len(unsettled)} group(s) not "
+                    "uploaded this run -- stale attachment kept for now"
+                )
+                continue
+        target_row = target_map.get(wr_num) if target_map else None
+        if target_row is None:
+            continue
+        # The LIVE listing decides: a group_state stub can miss a file
+        # that exists, or list one that is gone. Fetched on demand when
+        # the run holds none; no listing -> keep, retry next run.
+        live = (live_listings or {}).get(target_row.id)
+        if live is None:
+            live = _live_row_attachments(
+                client, target_sheet_id, target_row.id, live_listings)
+        if live is None:
+            logging.warning(
+                "⚠️ Reporting correction: live attachment listing "
+                f"unavailable for WR {wr_num} week {week_raw} -- stale "
+                "attachment kept for now"
+            )
+            continue
+        if not _corr_identity_cached(
+                live, wr_num, week_raw, variant, file_identifier):
+            logging.debug(
+                f"Reporting correction: no stale {variant} attachment "
+                f"left for WR {wr_num} week {week_raw}")
+            continue
+        cached = live
+        logging.warning(
+            f"🗑️ Reporting correction: {variant} identity for WR "
+            f"{wr_num} week {week_raw} no longer exists -- "
+            f"{'planned delete (SKIP_UPLOAD)' if skip_upload else 'removing'}"
+            " its stale attachment"
+        )
+        handled += 1
+        try:
+            deleted, _ = delete_old_excel_attachments(
+                client, target_sheet_id, target_row, wr_num, week_raw, '',
+                variant=variant, identifier=file_identifier,
+                force_generation=True,
+                cached_attachments=cached,
+                dry_run=skip_upload,
+            )
+            deleted_total += deleted
+        except Exception as exc:
+            logging.warning(
+                "⚠️ Reporting correction: stale displaced attachment "
+                f"removal failed for WR {wr_num} ({type(exc).__name__})"
+            )
+    if handled:
+        logging.info(
+            f"🗑️ Reporting corrections: {handled} stale identity(ies) "
+            f"handled, {deleted_total} attachment(s) deleted"
+            f"{' (SKIP_UPLOAD: planned only)' if skip_upload else ''}"
+        )
+    return handled
 
 
 def _repair_group_state_for_affected_pairs(
@@ -2297,6 +3285,120 @@ def _log_column_mapping_drift(
     return changed
 
 
+def _notes_token_held_wrs(groups: Any) -> set[str]:
+    """WRs the RESET_* purge must spare: their pilot group's Foreman
+    Notes token fails this run, so the in-loop hold will not rebuild
+    them (2026-11-04).
+
+    Scope follows the purge branch: the groups whose WR is in
+    ``RESET_WR_LIST`` when it is set, otherwise every group. Each WR is
+    the loop's ``wr_num`` (``derive_group_wr``), the same token the
+    filename identity carries and ``RESET_WR_LIST`` is normalised to.
+    """
+    if _fn.get_state().scope == "off":
+        return set()
+    scoped = {
+        key: rows for key, rows in (groups or {}).items()
+        if not RESET_WR_LIST or derive_group_wr(rows) in RESET_WR_LIST
+    }
+    failed = _fn.predict_token_failures(scoped, notes_token_for_group)
+    return {derive_group_wr(scoped[key]) for key in failed}
+
+
+def _run_reset_purge(
+    client: Any, hold_active: bool, *, test_mode: bool,
+    groups: Any = None,
+) -> bool:
+    """Run the RESET_HASH_HISTORY / RESET_WR_LIST purge unless held.
+
+    Quick 261030-suf F1: while the Foreman Notes GF lookup has failed
+    (``hold_active``), the purge is skipped entirely with one counts-only
+    WARNING -- the hold would never rebuild the attachments it deletes.
+    2026-11-04: outside TEST_MODE, WRs whose pilot group the notes-token
+    hold will hold (``_notes_token_held_wrs`` over ``groups``) are left
+    out of the purge; if that leaves a WR subset empty the purge is not
+    called (an empty subset would purge every WR), and if the preflight
+    raises the whole purge is skipped (fail closed). Otherwise
+    byte-identical to the former inline block in ``main()``.
+    Returns True when a requested purge was skipped.
+    """
+    if not (RESET_HASH_HISTORY or RESET_WR_LIST):
+        return False
+    if hold_active:
+        logging.warning(
+            "⚠️ Foreman notes: RESET_* purge skipped because the GF "
+            "lookup failed; held groups keep their attachments"
+        )
+        return True
+    held_wrs: set[str] = set()
+    if groups and not test_mode:
+        try:
+            held_wrs = _notes_token_held_wrs(groups)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning(
+                "⚠️ Foreman notes: RESET_* purge skipped because the "
+                "notes-token preflight failed (%s); no attachment was "
+                "deleted", type(exc).__name__,
+            )
+            return True
+    purge_subset = RESET_WR_LIST
+    if held_wrs and RESET_WR_LIST:
+        purge_subset = RESET_WR_LIST - held_wrs
+        if not purge_subset:
+            logging.warning(
+                "⚠️ Foreman notes: RESET_* purge skipped because all "
+                "%d requested WR(s) have a group held by the notes "
+                "token; they keep their attachments", len(held_wrs),
+            )
+            return True
+    if held_wrs:
+        logging.warning(
+            "⚠️ Foreman notes: %d WR(s) left out of the RESET_* purge "
+            "because a group is held by the notes token; they keep "
+            "their attachments", len(held_wrs),
+        )
+    with sentry_sdk.start_span(
+        op="smartsheet.purge", name="Purge existing hashed outputs"
+    ) as span:
+        if RESET_WR_LIST:
+            logging.info(
+                "🧨 Hash reset requested for specific WRs: "
+                f"{sorted(list(purge_subset))}"
+            )
+            span.set_data("purge_type", "wr_subset")
+            span.set_data("wr_count", len(purge_subset))
+            if held_wrs:
+                # An identity-less WR_*.xlsx passes the subset filter;
+                # exclude_wrs keeps it, as on a global reset.
+                purge_existing_hashed_outputs(
+                    client, TARGET_SHEET_ID, purge_subset, test_mode,
+                    dry_run=SKIP_UPLOAD, exclude_wrs=held_wrs,
+                )
+            else:
+                purge_existing_hashed_outputs(
+                    client, TARGET_SHEET_ID, purge_subset, test_mode,
+                    dry_run=SKIP_UPLOAD,
+                )
+        else:
+            logging.info(
+                "🧨 Global hash reset requested (RESET_HASH_HISTORY=1)"
+            )
+            span.set_data("purge_type", "global")
+            if held_wrs:
+                purge_existing_hashed_outputs(
+                    client, TARGET_SHEET_ID, None, test_mode,
+                    dry_run=SKIP_UPLOAD, exclude_wrs=held_wrs,
+                )
+            else:
+                purge_existing_hashed_outputs(
+                    client, TARGET_SHEET_ID, None, test_mode,
+                    dry_run=SKIP_UPLOAD,
+                )
+    # After purge, any regenerated files get new timestamp+hash filenames
+    # and re-upload.
+    return False
+
+
 def main():  # pyright: ignore[reportGeneralTypeIssues]
     """Main execution function with all fixes implemented.
 
@@ -2383,6 +3485,42 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
     _mem_rows_sent = 0
     _mem_rows_changed = 0
     _mem_affected = set()
+    # Phase 11 Plan 12 (G-11-37 mechanism B, regeneration debt): hoisted
+    # for the same documented reason as the _mem_* counters above.
+    # _mem_ledger_rows is a NAMED main()-scoped variable on purpose: plan
+    # 11-13 reuses these same rows without a second SELECT. None debt =
+    # UNKNOWN (shadow 'skipped' / incremental resolves to full).
+    _mem_ledger_rows = None
+    # Phase 11 Plan 13: hoisted so the shadow can model D-02 trigger 6 even
+    # when the resolve try block below failed (None == trigger 6, the same
+    # reading resolve_run_mode gives an unreadable last status).
+    _last_run_status = None
+    _mem_globals_fp = ''
+    _mem_regen_debt = None
+    _mem_candidate_pairs = set()
+    # True once _mem_candidate_pairs has been computed from a memory write
+    # that returned its affected set; _mem_regen_unknown is True when row_state
+    # may have advanced WITHOUT a returned affected set (debt unknowable).
+    _mem_candidate_ready = False
+    _mem_regen_unknown = False
+    # Group keys the loop skipped as unchanged / regenerated only because the
+    # attachment was missing, and groups whose every upload leg succeeded.
+    # Set-membership records only; no control flow reads them in the loop.
+    _mem_confirmed_skip_keys = set()
+    _mem_attachment_repair_keys = set()
+    # Groups skipped for a sanitized-WR collision (never regenerable this
+    # run); left out of the finish-time regeneration debt.
+    _mem_quarantined_group_keys = set()
+    _mem_group_upload_ok = {}
+    # PR #435 feedback: True once MAX_GROUPS truncates ``groups`` -- the
+    # finish hook then cannot clear debt from the (incomplete) map.
+    _mem_groups_truncated = False
+    # PR #435 feedback: was this run's run_ledger row confirmed (start
+    # upsert written, pending note matched it)? Unconfirmed -> both finish
+    # hooks report the debt UNKNOWN and pass a fallback started_at.
+    _mem_ledger_started = False
+    _mem_ledger_noted = False
+    _mem_ledger_start_at = None
     # Greptile P1 (PR #351): False until _run_memory_write_phase confirms
     # every sheet this run -- gates the 11-05 shadow comparator and is
     # persisted as run_ledger.notes.mem_confirmed at both finish sites.
@@ -2443,6 +3581,18 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
     # authorization failure) would otherwise check in as OK. Set True
     # in every except handler below.
     _session_failed = False
+    # Quick 261030-suf: groups held because the Foreman Notes GF lookup
+    # failed ({group_key: (wr, week_raw, variant)}) or, fail-closed
+    # 2026-11-03, because a pilot group's notes token raised
+    # ({group_key: (wr, week_raw, variant, "notes_token_failed")}), the
+    # run-end report
+    # and whether the RESET_* purge was skipped. Hoisted with
+    # _session_failed because the finally-block cron check-in reads
+    # _fn_held_groups (owner decision D1: a run that held groups checks
+    # in ERROR).
+    _fn_held_groups = {}
+    _fn_run_report = {}
+    _fn_purge_skipped = False
 
     # Sentry cron check-in: signal "in_progress" at session start
     _cron_monitor_slug = os.getenv("SENTRY_CRON_MONITOR_SLUG", "weekly-excel-generation")
@@ -2453,7 +3603,17 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
         _set_sentry_session_tags(session_start)
 
         logging.info("🚀 Starting Weekly PDF Generator with Complete Fixes")
-        
+
+        # Reporting corrections fail closed (owner 2026-11-04): with
+        # REPORTING_CORRECTIONS_FILE set, an unloadable file stops the
+        # run here -- before any Smartsheet call or Supabase
+        # billing/memory write; only the failure-path run_ledger row is
+        # written (same as the missing-token stop) -- instead of running
+        # feature-off and re-uploading the old owner's workbook beside an
+        # applied correction. No-op when unset. Handled by the
+        # _rc.CorrectionsUnavailable clause below.
+        _rc.require_loadable()
+
         # Initialize Smartsheet client or fall back to synthetic data in TEST_MODE
         if not API_TOKEN:
             if not TEST_MODE:
@@ -2482,6 +3642,13 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                 valid_wr_weeks=None,  # isolated path: no live-identity set
             )
             return
+
+        # Phase 15 (D-15-04/05): resolve the General Foreman pilot set ONCE,
+        # before PHASE 1 and every pipeline_memory write, so the same pilot
+        # set drives the fingerprint, group hash, rendering and upload for the
+        # whole run. Never raises; zero Smartsheet calls when the effective
+        # scope is off (production cron).
+        _fn.initialize(client)
 
         # ── Start root Sentry transaction for full session tracing ──
         # _txn handle is already initialized to None at the top of main().
@@ -2515,6 +3682,10 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
 
         if not source_sheets:
             raise Exception("No valid source sheets found")
+
+        # Phase 15: per-sheet logical-column -> column-id maps for the lazy,
+        # pilot-only colour fetch (empty dict of work when scope is off).
+        _fn_sheet_maps = _fn.build_sheet_column_maps(source_sheets)
 
         _phase_elapsed = (datetime.datetime.now() - _phase_start).total_seconds()
         logging.info(f"⚡ Phase 1 complete: {len(source_sheets)} sheets discovered in {_phase_elapsed:.1f}s")
@@ -2559,6 +3730,15 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                     _sheet_ids_for_watermarks
                 )
                 _last_run_status = _mem_reader.get_last_run_ledger_status()
+                # Phase 11 Plan 12: carried regeneration debt (G-11-37
+                # mechanism B). One bounded newest-first SELECT, before
+                # run_ledger_start so it never sees this run.
+                _mem_ledger_rows = _mem_reader.get_recent_run_ledger_rows(
+                    _memory_candidate.REGEN_DEBT_SCAN_LIMIT
+                )
+                _mem_regen_debt = _memory_candidate.regen_debt_from_ledger_rows(
+                    _mem_ledger_rows
+                )
                 _resolved_mode, _resolved_fallback_reason, _per_sheet_reasons = (
                     resolve_run_mode(
                         source_sheets,
@@ -2602,11 +3782,15 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
         # "full" here -- every run WAS a full read).
         if RUN_MEMORY_WRITE_ENABLED and not TEST_MODE:
             try:
-                _mem_writer.run_ledger_start(
-                    _mem_run_id,
-                    mode=_resolved_mode,
-                    release=os.getenv('SENTRY_RELEASE', '') or '',
-                )
+                _mem_ledger_start_at = datetime.datetime.now(
+                    datetime.timezone.utc
+                ).isoformat()
+                if not _fn.memory_write_blocked('run_ledger'):
+                    _mem_ledger_started = _mem_writer.run_ledger_start(
+                        _mem_run_id,
+                        mode=_resolved_mode,
+                        release=os.getenv('SENTRY_RELEASE', '') or '',
+                    ) is True
             except Exception:
                 logging.warning(
                     "⚠️ pipeline_memory run_ledger_start failed "
@@ -2689,15 +3873,16 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         _adopted, _watermarks,
                         label="Frequent-run full-validation",
                     )
-                _mem_writer.upsert_sheet_registry(
-                    _registry_sheets, _mem_run_id, _resolve_mem_sheet_kind,
-                    _fetch.get_last_sheet_versions(),
-                    capture_times=_registry_capture_times,
-                    full_read_sheets=_registry_full_read_ids,
-                    column_mapping_sheets=_registry_mapping_sheets,
-                    watermarks=_watermarks,
-                    mapping_schema_by_sheet=_registry_marker_sheets,
-                )
+                if not _fn.memory_write_blocked('sheet_registry'):
+                    _mem_writer.upsert_sheet_registry(
+                        _registry_sheets, _mem_run_id, _resolve_mem_sheet_kind,
+                        _fetch.get_last_sheet_versions(),
+                        capture_times=_registry_capture_times,
+                        full_read_sheets=_registry_full_read_ids,
+                        column_mapping_sheets=_registry_mapping_sheets,
+                        watermarks=_watermarks,
+                        mapping_schema_by_sheet=_registry_marker_sheets,
+                    )
             except Exception:
                 logging.warning(
                     "⚠️ pipeline_memory sheet_registry upsert (pass 1) "
@@ -2728,6 +3913,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                 _phase2_result = _run_phase2_incremental(
                     client, source_sheets, _watermarks, _per_sheet_reasons,
                     _mem_run_id, session_start,
+                    regen_debt=_mem_regen_debt,
                 )
                 span.set_data("ok", _phase2_result.get("ok", False))
             if _phase2_result.get("ok"):
@@ -2743,7 +3929,13 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                 _incremental_mapped_sheet_count = (
                     _phase2_result["mapped_sheet_count"]
                 )
-                _incremental_empty_affected_run = not _mem_affected
+                # Phase 11 Plan 12: the incremental candidate is affected |
+                # carried regeneration debt, identical to what the shadow
+                # measures; "legitimately empty" means no candidate at all.
+                _mem_candidate_pairs = set(
+                    _phase2_result.get("candidate_pairs") or _mem_affected
+                )
+                _incremental_empty_affected_run = not _mem_candidate_pairs
                 _mem_sheets_written = _mem_result["sheets_written"]
                 _mem_sheets_errored = _mem_result["sheets_errored"]
                 _mem_rows_sent = _mem_result["rows_sent"]
@@ -2767,6 +3959,14 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                 _resolved_fallback_reason = _phase2_result.get(
                     "fallback_reason"
                 )
+                # Phase 11 Plan 12: only a pre-write fallback leaves
+                # row_state untouched; any other may have advanced it
+                # without returning the affected set.
+                if not str(_resolved_fallback_reason or "").startswith((
+                    "trigger_delta_probe_escalation",
+                    "trigger_regen_debt_unknown",
+                )):
+                    _mem_regen_unknown = True
                 logging.warning(
                     "⚠️ PHASE 2a/2b incremental read fell back to full "
                     f"mode: {_resolved_fallback_reason}"
@@ -2787,6 +3987,33 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             "row_count": len(all_rows),
             "sheet_count": len(source_sheets),
         })
+
+        # Reporting corrections: recovered rows are reporting-only. Hold
+        # them out of the memory write, billing audit, audit-memory and
+        # drift phases below (re-added just before prepare_run); those of
+        # a case that cannot apply are dropped now. [] when off.
+        try:
+            _corr_held_rows = (
+                _rc.hold_recovered_rows(all_rows) if all_rows else []
+            )
+        except Exception as _corr_hold_exc:
+            # Fail closed, FIRST (before the log or the drop, so no
+            # failure in between leaves rows dropped with no hold): the
+            # dropped rows make their case block on "missing" rows and
+            # its published identities register as stale, with no
+            # placement / failed-sheet hold to stop their removal --
+            # hold every correction pair out of both cleanup passes;
+            # the next run validates placement normally.
+            _rc.hold_cleanup('early recovered-row check failed')
+            logging.error(
+                "🚫 Reporting corrections early check failed "
+                f"({type(_corr_hold_exc).__name__}); recovered rows "
+                "dropped, stale-attachment cleanup held for this run"
+            )
+            all_rows[:] = [
+                _r for _r in all_rows if not _r.get('__corr_recovered')
+            ]
+            _corr_held_rows = []
 
         # Phase 10 (MEM-02/MEM-03): per-sheet row-state shadow write.
         # Full mode ONLY (Phase 11 Plan 04) -- in incremental mode this
@@ -2815,6 +4042,9 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                     "sheets_written": 0, "sheets_errored": 0,
                     "rows_sent": 0, "rows_changed": 0, "affected": set(),
                 }
+                # Phase 11 Plan 12: the phase raised AFTER it may have
+                # advanced row_state; no affected set came back.
+                _mem_regen_unknown = True
             _mem_sheets_written = _mem_result["sheets_written"]
             _mem_sheets_errored = _mem_result["sheets_errored"]
             _mem_rows_sent = _mem_result["rows_sent"]
@@ -2826,6 +4056,48 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             _mem_memory_unconfirmed_reason = _mem_result.get(
                 "unconfirmed_reason"
             )
+            # Phase 11 Plan 12: an unconfirmed sheet with rows sent may have
+            # advanced row_state without its pairs reaching _mem_affected.
+            if _memory_write_may_have_advanced_unseen(_mem_result):
+                _mem_regen_unknown = True
+
+        # Phase 11 Plan 12 (G-11-37 mechanism B): the D-04 candidate is
+        # affected | carried regeneration debt, and the pending pairs are
+        # recorded in run_ledger.notes right after the memory write so an
+        # interrupted run still hands them to the next one. A write that
+        # raised, or left sheets unconfirmed, has no trustworthy affected set:
+        # its note is flagged overflowed so the next run treats the debt as
+        # UNKNOWN, never a vacuous pass. Fail-open; touches no generation,
+        # grouping or upload input.
+        if RUN_MEMORY_WRITE_ENABLED and not TEST_MODE:
+            try:
+                if _resolved_mode == 'full':
+                    _mem_candidate_pairs = _full_mode_candidate_pairs(
+                        _mem_affected, _mem_regen_debt or set(),
+                    )
+                # (incremental: set from _phase2_result["candidate_pairs"]
+                # above -- the identical affected | debt union.)
+                _mem_candidate_ready = True
+                # PR #435 feedback: the note is an UPDATE of the start
+                # row; retry a start that was not confirmed once so a
+                # killed run still leaves its pending pairs behind.
+                if not _mem_ledger_started:
+                    if not _fn.memory_write_blocked('run_ledger'):
+                        _mem_ledger_started = _mem_writer.run_ledger_start(
+                            _mem_run_id,
+                            mode=_resolved_mode,
+                            release=os.getenv('SENTRY_RELEASE', '') or '',
+                        ) is True
+                _mem_ledger_noted = _note_pending_regen_pairs(
+                    _mem_run_id, _mem_candidate_pairs,
+                    _mem_regen_debt is None or _mem_regen_unknown,
+                )
+            except Exception:
+                logging.warning(
+                    "⚠️ regen-debt candidate computation failed "
+                    "(non-fatal); next run treats debt as unknown."
+                )
+                _mem_regen_unknown = True
 
         # Phase 10 (MEM-01): sheet_registry shadow write, PASS 2. Now that
         # Phase 2 has fetched every sheet, pipeline.fetch's version-
@@ -2841,15 +4113,16 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             try:
                 if _is_deep_run:
                     _log_column_mapping_drift(_registry_sheets, _watermarks)
-                _mem_writer.upsert_sheet_registry(
-                    _registry_sheets, _mem_run_id, _resolve_mem_sheet_kind,
-                    _fetch.get_last_sheet_versions(),
-                    capture_times=_registry_capture_times,
-                    full_read_sheets=_registry_full_read_ids,
-                    column_mapping_sheets=_registry_mapping_sheets,
-                    watermarks=_watermarks,
-                    mapping_schema_by_sheet=_registry_marker_sheets,
-                )
+                if not _fn.memory_write_blocked('sheet_registry'):
+                    _mem_writer.upsert_sheet_registry(
+                        _registry_sheets, _mem_run_id, _resolve_mem_sheet_kind,
+                        _fetch.get_last_sheet_versions(),
+                        capture_times=_registry_capture_times,
+                        full_read_sheets=_registry_full_read_ids,
+                        column_mapping_sheets=_registry_mapping_sheets,
+                        watermarks=_watermarks,
+                        mapping_schema_by_sheet=_registry_marker_sheets,
+                    )
             except Exception:
                 logging.warning(
                     "⚠️ pipeline_memory sheet_registry upsert (pass 2) "
@@ -2902,6 +4175,21 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                 _reconcile_rows_marked_deleted = _reconcile_result[
                     'rows_marked_deleted'
                 ]
+                # PR #435 (Copilot): mark_rows_deleted has already
+                # committed, so the next deep run cannot rediscover these
+                # pairs (deleted_at IS NOT NULL). Re-note the pending set
+                # with them before any later kill point; a failed note
+                # makes the finish record the debt as unknown.
+                if (
+                    _reconcile_affected_pairs
+                    and _mem_candidate_ready
+                    and _mem_ledger_started
+                ):
+                    _mem_ledger_noted = _note_pending_regen_pairs(
+                        _mem_run_id,
+                        _mem_candidate_pairs | _reconcile_affected_pairs,
+                        _mem_regen_debt is None or _mem_regen_unknown,
+                    )
                 if _reconcile_rows_marked_deleted:
                     logging.info(
                         f"🗑️ Deep-run reconciliation: "
@@ -2955,6 +4243,62 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
         else:
             logging.info("🚀 Audit system disabled for testing")
 
+        # ── Audit-memory write path (Phase 13, AUD-01) ──────────────
+        # Own try/except, placed AFTER the audit-engine block above (not
+        # inside it) -- entirely additive, never alters audit_results or
+        # the risk-level computation. Gated on AUDIT_MEMORY_ENABLED
+        # (independent of RUN_MEMORY_WRITE_ENABLED) and a truthy
+        # audit_results, mirroring the AUDIT_SYSTEM_AVAILABLE gate style
+        # above.
+        if AUDIT_MEMORY_ENABLED and audit_results:
+            try:
+                # PR #435: closure needs the detectors' per-row coverage
+                # (a mocked/absent audit system yields none -> closes
+                # nothing); an incremental (scoped) run persists nothing.
+                _audit_mem_coverage = None
+                _cov_fn = getattr(audit_system, "memory_eval_coverage", None)
+                if callable(_cov_fn):
+                    _audit_mem_coverage = _cov_fn()
+                _audit_mem_scope = (
+                    set(_mem_candidate_pairs)
+                    if _resolved_mode == 'incremental' else None
+                )
+                _audit_mem_read_complete = not (
+                    _fetch.get_last_full_read_failed_sheet_ids()
+                )
+                _audit_mem_result = _run_audit_memory_phase(
+                    audit_results, all_rows, _mem_run_id,
+                    audit_coverage=_audit_mem_coverage,
+                    scope_pairs=_audit_mem_scope,
+                    source_read_complete=_audit_mem_read_complete,
+                )
+                _audit_mem_summary = _mem_audit_findings.summarize_upsert_result(
+                    _audit_mem_result["rpc_result"]
+                )
+                sentry_add_breadcrumb(
+                    "audit_memory", "Audit-memory upsert completed",
+                    data={
+                        "findings_emitted": _audit_mem_result[
+                            "findings_emitted"
+                        ],
+                        **_audit_mem_summary,
+                        **(_audit_mem_result.get("counters") or {}),
+                    },
+                )
+            except Exception as e:
+                logging.warning(f"⚠️ Audit-memory write failed: {e}")
+                sentry_capture_with_context(
+                    exception=e,
+                    context_name="audit_memory_error",
+                    context_data={
+                        "total_rows": len(all_rows),
+                        "error_type": type(e).__name__,
+                        "error_message": _redact_exception_message(e),
+                    },
+                    tags={"error_location": "audit_memory", "subsystem": "pipeline_memory"},
+                    fingerprint=["audit-memory", type(e).__name__]
+                )
+
         # ── Snapshot-date drift audit (260812-jqx) ──────────────────
         # Pre-grouping seam: runs upstream of every Weekly Reference
         # Logged Date pre-pass reader in pipeline/grouping.py and of
@@ -2997,10 +4341,60 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             logging.warning(f"⚠️ Snapshot-drift audit error: {_snap_exc}")
             _snapshot_drift_summary = {'enabled': False}
 
+        # Reporting corrections (opt-in; {} and untouched rows when
+        # REPORTING_CORRECTIONS_FILE is unset). Validates every
+        # correction against the admitted rows, blocks mismatches,
+        # stamps applied rows before the single grouping call below
+        # (displaced keys are registered right after it). Never fatal.
+        try:
+            if _corr_held_rows:
+                all_rows.extend(_corr_held_rows)
+            _corr_summary = _rc.prepare_run(
+                all_rows,
+                group_fn=None,
+                audit_summary=(
+                    audit_results.get('summary') if audit_results else None
+                ),
+            )
+        except Exception as _corr_exc:
+            logging.error(
+                "🚫 Reporting corrections failed "
+                f"({type(_corr_exc).__name__}); none applied this run"
+            )
+            # drops recovered rows FIRST, then strips every stamp
+            _rc.drop_all_corrections(all_rows)
+            _corr_summary = {}
+
     # Group rows by work request and week ending
         logging.info("📂 Grouping data...")
         with sentry_sdk.start_span(op="data.grouping", name="Group source rows by WR/week/variant") as span:
             groups = group_source_rows(all_rows)
+            # Reporting corrections ({} summary when off -> skipped):
+            # displaced / stale keys from a side-effect-free pass that
+            # reuses this grouping's attribution prefetch, then the
+            # one-group-per-applied-row check. Never fatal. A failed (or,
+            # after an exception here, unverified) placement holds that
+            # pair's stale-attachment cleanup (_rc.unplaced_pairs).
+            if _corr_summary:
+                try:
+                    _register_corr_displaced(all_rows, _corr_summary)
+                    _corr_misplaced = _rc.check_applied_placement(groups)
+                    _corr_summary['misplaced_rows'] = _corr_misplaced
+                    if _corr_misplaced:
+                        logging.warning(
+                            "⚠️ Reporting corrections: "
+                            f"{_corr_misplaced} applied row(s) misplaced "
+                            "-- stale-attachment cleanup of the "
+                            "affected pair(s) is held this run"
+                        )
+                except Exception as _corr_reg_exc:
+                    logging.warning(
+                        "⚠️ Reporting corrections displaced-key pass "
+                        f"failed ({type(_corr_reg_exc).__name__})"
+                    )
+            # QUAR-01: scan before the incremental filter and MAX_GROUPS
+            # below can hide the other raw WR of a collision.
+            _source_wr_raws_per_key = _source_wr_raws_by_key(groups)
             span.set_data("input_rows", len(all_rows))
             span.set_data("groups_created", len(groups) if groups else 0)
             # Phase 11 Plan 04 (D-04): incremental-mode-only restriction to
@@ -3012,7 +4406,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             # second grouping/Excel codepath (D-04's central promise).
             if _resolved_mode == 'incremental':
                 _pre_filter_group_count = len(groups) if groups else 0
-                groups = _filter_groups_to_affected(groups, _mem_affected)
+                groups = _filter_groups_to_affected(groups, _mem_candidate_pairs)
                 _post_filter_group_count = len(groups) if groups else 0
                 span.set_data(
                     "pre_filter_group_count", _pre_filter_group_count
@@ -3027,20 +4421,16 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                     "(affected-set restricted)"
                 )
 
-        # Optional full/partial hash reset purge BEFORE processing groups if requested
-        if RESET_HASH_HISTORY or RESET_WR_LIST:
-            with sentry_sdk.start_span(op="smartsheet.purge", name="Purge existing hashed outputs") as span:
-                if RESET_WR_LIST:
-                    logging.info(f"🧨 Hash reset requested for specific WRs: {sorted(list(RESET_WR_LIST))}")
-                    span.set_data("purge_type", "wr_subset")
-                    span.set_data("wr_count", len(RESET_WR_LIST))
-                    purge_existing_hashed_outputs(client, TARGET_SHEET_ID, RESET_WR_LIST, TEST_MODE, dry_run=SKIP_UPLOAD)
-                else:
-                    logging.info("🧨 Global hash reset requested (RESET_HASH_HISTORY=1)")
-                    span.set_data("purge_type", "global")
-                    purge_existing_hashed_outputs(client, TARGET_SHEET_ID, None, TEST_MODE, dry_run=SKIP_UPLOAD)
-            # After purge, any regenerated files get new timestamp+hash filenames and re-upload
-        
+        # Optional full/partial hash reset purge BEFORE processing groups
+        # if requested. Quick 261030-suf F1: skipped while the Foreman
+        # Notes GF lookup has failed, because the hold would never rebuild
+        # the purged attachments (the hold wins, owner-approved).
+        # 2026-11-04: WRs the notes-token hold will hold are spared too.
+        _fn_purge_skipped = _run_reset_purge(
+            client, _fn.gf_lookup_failed(), test_mode=TEST_MODE,
+            groups=groups,
+        )
+
         if not groups and not _incremental_empty_affected_run:
             raise Exception("No valid groups created")
         
@@ -3052,6 +4442,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
         if MAX_GROUPS and len(groups) > MAX_GROUPS:
             logging.info(f"✂️ Limiting processing to first {MAX_GROUPS} groups for test run")
             groups = dict(list(groups.items())[:MAX_GROUPS])
+            _mem_groups_truncated = True
         
         # Process groups
         snapshot_date = datetime.datetime.now()
@@ -3436,16 +4827,8 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
         # WRs that fold to the same sanitized key, anywhere in the
         # run's groups, is a collision regardless of week or variant.
         # Realistic numeric WR#s can't collide, so the scan is
-        # zero-impact on production data.
-        _source_wr_raws_per_key: dict = collections.defaultdict(set)
-        for _g_rows in groups.values():
-            if not _g_rows:
-                continue
-            _g_raw = str(_g_rows[0].get('Work Request #') or '').split('.')[0]
-            if not _g_raw:
-                continue
-            _g_sanitized = _RE_SANITIZE_HELPER_NAME.sub('_', _g_raw)[:50]
-            _source_wr_raws_per_key[_g_sanitized].add(_g_raw)
+        # zero-impact on production data. The raw-WR map is built right
+        # after grouping, from every group this run read (QUAR-01).
         _quarantined_source_wr_keys: set = {
             key for key, raws in _source_wr_raws_per_key.items()
             if len(raws) > 1
@@ -3466,6 +4849,9 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                 f"{len(_quarantined_source_wr_keys)} sanitized key(s); "
                 f"see preceding warnings for raw values."
             )
+        _mem_quarantined_group_keys.update(_quarantined_group_keys(
+            groups, _quarantined_source_wr_keys,
+        ))
 
         # Hoist static env var lookups once per run (not per row) —
         # these never change during execution and were previously
@@ -3646,6 +5032,48 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             # Graceful time budget: stop before Actions hard-kills the job
             if TIME_BUDGET_MINUTES and GITHUB_ACTIONS_MODE:
                 elapsed_min = (datetime.datetime.now() - session_start).total_seconds() / 60.0
+                # Upload reserve (2026-12-21): the budget also covers the
+                # parallel upload phase + hash flush (and the workflow's
+                # artifact publish of every generated workbook), so stop
+                # while there is still time for the files produced so
+                # far: max(workbooks generated, upload legs). A zero
+                # reserve (no files / rate 0) leaves only the legacy
+                # check below.
+                _reserve_files = _upload.reserve_file_count(
+                    _groups_generated, len(_upload_tasks),
+                )
+                _reserve_min = _upload.upload_reserve_minutes(
+                    _reserve_files, UPLOAD_RESERVE_FILES_PER_MINUTE,
+                    UPLOAD_RESERVE_BASE_MINUTES,
+                )
+                if _upload.generation_budget_stop_reason(
+                    elapsed_min, TIME_BUDGET_MINUTES, _reserve_min,
+                ) == 'reserve':
+                    remaining = len(groups) - group_idx + 1
+                    logging.warning(
+                        f"⏰ Time budget exhausted (upload reserve: "
+                        f"{elapsed_min:.1f}min elapsed + "
+                        f"{_reserve_min:.1f}min reserved for "
+                        f"{_reserve_files} file(s) to publish >= "
+                        f"{TIME_BUDGET_MINUTES}min). Stopping with "
+                        f"{remaining} group(s) remaining (hash history "
+                        f"preserved; picked up next run if their data "
+                        f"changed or their attachment is missing)."
+                    )
+                    _time_budget_exceeded = True
+                    sentry_add_breadcrumb(
+                        "time_budget",
+                        f"Upload reserve reached after "
+                        f"{elapsed_min:.1f}min",
+                        level="warning",
+                        data={
+                            "groups_remaining": remaining,
+                            "groups_processed": group_idx - 1,
+                            "reserve_min": round(_reserve_min, 1),
+                            "reserve_files": _reserve_files,
+                        },
+                    )
+                    break
                 if elapsed_min >= TIME_BUDGET_MINUTES:
                     remaining = len(groups) - group_idx + 1
                     logging.warning(f"⏰ Time budget exhausted ({elapsed_min:.1f}min >= {TIME_BUDGET_MINUTES}min). "
@@ -3790,6 +5218,8 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         for _r in group_rows
                         if isinstance(_r.get("__row_id"), int)
                         and is_checked(_r.get("Units Completed?"))
+                        # corrected rows are never frozen (see below)
+                        and not _r.get("__corr_credit")
                     }
                     _has_uncached_freeze_candidates = bool(
                         _eligible_freeze_keys - billing_audit_row_cache
@@ -3832,6 +5262,46 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                     )
                     continue
 
+                # Quick 261030-suf (owner decision 2026-10-30, option 1):
+                # while the Foreman Notes GF lookup has failed, hold every
+                # group whose fresh hash differs from the stored hash --
+                # every pilot group lost NOTES_FP -- so no pilot workbook
+                # is re-sent in the no-notes layout. Sits BEFORE the
+                # billing-audit freeze and generate_excel. The hold wins
+                # over force flags (approved): the stored hash is compared
+                # even when they made _hash_unchanged False. Held groups
+                # are NOT skip-confirmed, so they stay regeneration debt.
+                if _fn.gf_lookup_failed():
+                    _fn_hash_match = _fn.stored_hash_matches(
+                        _history_eligible_for_skip,
+                        _hash_unchanged,
+                        lambda: _resolve_unchanged_for_skip(
+                            history_key, data_hash, _group_state_hashes,
+                            wr_num, week_iso, variant, identifier,
+                            billing_audit_writer=getattr(
+                                _gwp, "_billing_audit_writer", None
+                            ),
+                        ),
+                    )
+                    if _fn.should_hold_group(_fn_hash_match):
+                        _fn_held_groups[group_key] = (
+                            wr_num, week_raw, variant,
+                        )
+                        continue
+
+                # Fail-closed (2026-11-03): a pilot group whose Foreman
+                # Notes token raised was hashed WITHOUT NOTES_FP, so that
+                # hash must neither publish nor confirm a skip. Held like
+                # a GF-lookup hold (no regeneration, no upload, carried as
+                # regeneration debt) whatever the stored-hash comparison
+                # says; never in TEST_MODE (D2). Non-pilot groups never
+                # fail the token, so they are never held here.
+                if _fn.notes_token_failed(group_rows):
+                    _fn_held_groups[group_key] = (
+                        wr_num, week_raw, variant, _fn.HOLD_NOTES_TOKEN,
+                    )
+                    continue
+
                 # ── Billing audit snapshot: freeze personnel + emit run fingerprint ──
                 # Runs when the group hash has changed/is new, OR when some rows
                 # were not successfully frozen in a prior run (transient failure
@@ -3868,6 +5338,10 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                                 if not isinstance(_row_id, int):
                                     continue
                                 if not is_checked(_row.get("Units Completed?")):
+                                    continue
+                                # Reporting corrections never write the
+                                # freeze path: frozen history stays as is.
+                                if _row.get("__corr_credit"):
                                     continue
                                 _cache_key = f"{wr_num}|{week_raw}|{_row_id}"
                                 if _cache_key in billing_audit_row_cache:
@@ -4106,17 +5580,20 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                                     group_rows[0].get('__variant', 'primary')
                                     if group_rows else 'primary'
                                 )
-                                _billing_audit_writer.emit_run_fingerprint(
-                                    wr=wr_num,
-                                    week_ending=_week_snap,
-                                    content_hash=_agg_content_hash,
-                                    assignment_fp=_fp,
-                                    completed_count=_completed,
-                                    total_count=len(_agg_fp_rows),
-                                    release=_billing_audit_release_env,
-                                    run_id=_billing_audit_run_id_env,
-                                    variant=_group_variant,
-                                )
+                                if not _fn.memory_write_blocked(
+                                    'billing_audit_hash'
+                                ):
+                                    _billing_audit_writer.emit_run_fingerprint(
+                                        wr=wr_num,
+                                        week_ending=_week_snap,
+                                        content_hash=_agg_content_hash,
+                                        assignment_fp=_fp,
+                                        completed_count=_completed,
+                                        total_count=len(_agg_fp_rows),
+                                        release=_billing_audit_release_env,
+                                        run_id=_billing_audit_run_id_env,
+                                        variant=_group_variant,
+                                    )
                             _bas.set_data("rows", len(group_rows))
                             _bas.set_data("freeze_candidates", len(_rows_to_freeze))
                             _bas.set_data("variant", variant)
@@ -4230,16 +5707,23 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         if can_skip:
                             logging.info(f"⏩ Skip (unchanged + attachment exists) {variant} WR {wr_num} week {week_raw} hash {data_hash}")
                             _groups_skipped += 1
+                            _mem_confirmed_skip_keys.add(group_key)
                             sentry_add_breadcrumb("group", f"Skipped unchanged group", level="info", data={
                                 "wr": wr_num, "week": week_raw, "variant": variant, "hash": data_hash,
                             })
                             continue
                         else:
+                            _mem_attachment_repair_keys.add(group_key)
                             logging.info(f"🔁 Regenerating {variant} WR {wr_num} week {week_raw} despite unchanged hash (attachment missing or verification failed)")
                             sentry_add_breadcrumb("group", f"Regenerating despite same hash (attachment missing)", level="warning", data={
                                 "wr": wr_num, "week": week_raw, "variant": variant,
                             })
                 
+                # Phase 15 (D-15-10/12): lazily attach Smartsheet colours to a
+                # PILOT group only, after the hash and every skip decision so
+                # colours never influence regeneration. No-op otherwise.
+                _fn.attach_group_styles(client, group_rows, _fn_sheet_maps)
+
                 # Generate Excel file with complete fixes
                 with sentry_sdk.start_span(op="excel.generate", name=f"Generate Excel for WR {wr_num}") as gen_span:
                     gen_span.set_data("group_key", group_key)
@@ -4433,6 +5917,13 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             f"generated (no target-sheet row) in {_phase_group_elapsed:.1f}s"
             + (" (stopped early — time budget exceeded)"
                if _time_budget_exceeded else "")
+            # Quick 261030-suf F8: the held count, only when non-zero, so
+            # every other run's line is unchanged.
+            # Fail-closed 2026-11-03: the label names each hold reason
+            # ("GF lookup failed" alone when only GF holds happened).
+            + (f", {len(_fn_held_groups)} held "
+               f"({_fn.held_reason_label(_fn_held_groups.values())})"
+               if _fn_held_groups else "")
         )
         if _no_target_row_groups:
             _nt_error_line, _nt_values_line = format_no_target_row_summary(
@@ -4466,6 +5957,30 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
         # unexpected bug here can never affect Excel generation, upload,
         # or cleanup, which have ALL already completed processing their
         # decisions for this run's groups by this point in source order.
+        # Phase 11 Plan 13: fingerprint of the group-hash globals, final
+        # now that PHASE 2 has rebound the rates fingerprint. Persisted in
+        # run_ledger.notes by both finish paths; the next run's shadow
+        # compares against it. '' (error) is treated as unknown.
+        try:
+            _mem_globals_fp = (
+                _memory_candidate.group_hash_globals_fingerprint()
+            )
+        except Exception:
+            _mem_globals_fp = ''
+        # Quick 261030-suf: Foreman Notes run-end report (hold / style /
+        # digest events; counts-only dict, {} when the scope is off).
+        # F2: after the globals fingerprint, the last notes-digest call,
+        # so a globals_component failure is counted.
+        _fn_run_report = _fn.report_run_end(
+            held_groups=list(_fn_held_groups.values()),
+            force_flags={
+                "FORCE_GENERATION": bool(FORCE_GENERATION),
+                "REGEN_WEEKS": bool(REGEN_WEEKS),
+                "RESET_HASH_HISTORY": bool(RESET_HASH_HISTORY),
+                "RESET_WR_LIST": bool(RESET_WR_LIST),
+            },
+            reset_purge_skipped=_fn_purge_skipped,
+        )
         if (
             _resolved_mode == 'full'
             and RUN_MEMORY_WRITE_ENABLED
@@ -4477,8 +5992,21 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                     (datetime.datetime.now() - session_start).total_seconds()
                     / 60.0
                 )
+                # Net of the upload reserve for the files produced so
+                # far (2026-12-21; same count as the group loop): this
+                # phase runs BEFORE the upload phase, so it must not
+                # spend minutes the generation loop held back for them.
+                # 0.0 when disabled / empty.
+                _shadow_reserve_files = _upload.reserve_file_count(
+                    _groups_generated, len(_upload_tasks),
+                )
+                _shadow_reserve_min = _upload.upload_reserve_minutes(
+                    _shadow_reserve_files, UPLOAD_RESERVE_FILES_PER_MINUTE,
+                    UPLOAD_RESERVE_BASE_MINUTES,
+                )
                 _shadow_remaining_min = (
                     TIME_BUDGET_MINUTES - _shadow_elapsed_min
+                    - _shadow_reserve_min
                 )
                 _shadow_required_min = (
                     RUN_MEMORY_SHADOW_MAX_MINUTES
@@ -4498,6 +6026,13 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         f"budget + "
                         f"{RUN_MEMORY_SHADOW_GENERATION_HEADROOM_MIN}min "
                         "generation headroom)."
+                        + (
+                            f" Remaining is net of a "
+                            f"{_shadow_reserve_min:.1f}min upload reserve "
+                            f"for {_shadow_reserve_files} file(s) to "
+                            f"publish."
+                            if _shadow_reserve_min else ""
+                        )
                     )
                     sentry_add_breadcrumb(
                         "pipeline_memory",
@@ -4544,9 +6079,56 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         "reason": "memory_write_unconfirmed",
                         "detail": _mem_memory_unconfirmed_reason,
                     }
+                elif _mem_regen_debt is None or not _mem_candidate_ready:
+                    # Phase 11 Plan 12 (G-11-37 mechanism B): the candidate
+                    # must include regeneration debt carried from earlier
+                    # runs. When that debt cannot be established (legacy or
+                    # killed-before-note ledger rows, an overflowed list, a
+                    # read failure) the comparison cannot execute: D-07
+                    # 'skipped' with a reason, never a vacuous 'pass'.
+                    logging.warning(
+                        "⏩ Skipping shadow parity check: regeneration debt "
+                        "from earlier runs is unknown this run."
+                    )
+                    sentry_add_breadcrumb(
+                        "pipeline_memory",
+                        "Shadow parity check skipped, regen debt unknown",
+                        level="warning",
+                        data={"reason": "regen_debt_unknown"},
+                    )
+                    _parity_verdict = "skipped"
+                    _parity_details = {"reason": "regen_debt_unknown"}
+                elif (
+                    _shadow_fb := _shadow_fallback_skip(
+                        source_sheets, _watermarks, _last_run_status,
+                        _mem_ledger_rows, _mem_globals_fp,
+                    )
+                ) is not None:
+                    # Phase 11 Plan 13 (owner decision 2026-10-29): the
+                    # real incremental path would have run FULL (D-02
+                    # triggers 4/5/6) or a group-hash global changed, so
+                    # the comparison is neither a pass nor a fail (D-07).
+                    logging.info(
+                        "⏩ Skipping shadow parity check: "
+                        f"{_shadow_fb['reason']} "
+                        f"({_shadow_fb['would_fallback_reason']})."
+                    )
+                    sentry_add_breadcrumb(
+                        "pipeline_memory",
+                        "Shadow parity check skipped, would fall back full",
+                        level="info",
+                        data={"reason": _shadow_fb["reason"]},
+                    )
+                    _parity_verdict = "skipped"
+                    _parity_details = {
+                        "reason": _shadow_fb["reason"],
+                        "would_fallback_reason": (
+                            _shadow_fb["would_fallback_reason"]
+                        ),
+                    }
                 else:
                     _shadow_candidate_groups = _filter_groups_to_affected(
-                        groups, _mem_affected,
+                        groups, _mem_candidate_pairs,
                     )
                     _shadow_candidate_hashes = {
                         gk: _shadow_group_hashes.get(gk)
@@ -4564,7 +6146,10 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         _shadow_candidate_hashes,
                         _deferred_group_state,
                         _upload_tasks,
-                        unobservable=set(_no_target_row_groups),
+                        # Quick 261030-suf F5: groups held after a GF
+                        # lookup failure are never generated this run.
+                        unobservable=set(_no_target_row_groups)
+                        | set(_fn_held_groups),
                     )
                     _shadow_group_result = _parity.compare_shadow_parity(
                         _shadow_candidate_hashes, _shadow_actual_hashes,
@@ -4591,15 +6176,28 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         time_budget_minutes=TIME_BUDGET_MINUTES,
                         github_actions_mode=GITHUB_ACTIONS_MODE,
                         parallel_workers=PARALLEL_WORKERS,
+                        reserve_minutes=_shadow_reserve_min,
                     )
                     _parity_verdict = _parity.combine_verdicts(
                         _shadow_group_result["verdict"],
                         _shadow_read_result["read_verdict"],
                     )
+                    # Phase 11 Plan 12: tag only_in_actual groups that
+                    # regenerated solely because their attachment was
+                    # missing (observability only; the verdict above is
+                    # already final). The shadow runs after the group loop
+                    # and before uploads, so the repair set is populated.
+                    _shadow_group_result[
+                        "only_in_actual_attachment_repair"
+                    ] = _attachment_repair_only_in_actual(
+                        _shadow_actual_hashes, _shadow_candidate_hashes,
+                        _mem_attachment_repair_keys,
+                    )
                     _parity_details = {
                         "group": _shadow_group_result,
                         "read": _shadow_read_result,
                         "actual_withheld_excluded": _shadow_withheld_excluded,
+                        "regen_debt_carried": len(_mem_regen_debt),
                     }
                     if _parity_verdict == "fail":
                         logging.error(
@@ -4730,6 +6328,25 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             logging.info(f"\n{'='*60}")
             logging.info(f"📤 PARALLEL UPLOAD PHASE: {len(_upload_tasks)} files with {PARALLEL_WORKERS} workers")
             logging.info(f"{'='*60}")
+            # Upload deadline (2026-12-21): no upload may START after
+            # the time budget minus two allowances: a hash-save
+            # allowance for the queued files
+            # (_upload.HASH_SAVE_SECONDS_PER_FILE each), so the hash
+            # flush below still fits, and a publish allowance for the
+            # workbooks the post-Python "Publish artifacts to Supabase"
+            # step will process (_upload.PUBLISH_SECONDS_PER_FILE each,
+            # beyond _upload.PUBLISH_CUSHION_CREDIT_MINUTES of the
+            # 180/165 job cushion). Publish counts workbooks generated
+            # (or upload legs, whichever is larger) -- the same count
+            # as the two reserve sites. None (never consulted) unless
+            # the budget is set, in GitHub Actions, and
+            # UPLOAD_RESERVE_FILES_PER_MINUTE > 0 -- legacy otherwise.
+            _upload_deadline = _upload.upload_deadline(
+                session_start, TIME_BUDGET_MINUTES, GITHUB_ACTIONS_MODE,
+                UPLOAD_RESERVE_FILES_PER_MINUTE, len(_upload_tasks),
+                _upload.reserve_file_count(
+                    _groups_generated, len(_upload_tasks)),
+            )
 
             def _upload_one(task):
                 """Delete old attachment + upload new one for a single group.
@@ -4829,6 +6446,24 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                 # network drop, bounded backoff). On persistent failure, fail
                 # loud — error log + Sentry breadcrumb — and report 'error',
                 # exactly as the previous inline retry loop did.
+                # Upload deadline (2026-12-21): checked ONCE, before any
+                # Smartsheet call (including the old-attachment delete)
+                # and outside the retry wrapper. 'deferred' touches
+                # nothing (old attachment kept) and does not advance the
+                # hash (not 'uploaded'/'skipped'); no 'withheld:'
+                # sentinel (not 'error'). The group is picked up next run
+                # only if its data changed or its attachment is missing;
+                # on a forced run (FORCE_GENERATION / REGEN_WEEKS /
+                # RESET_WR_LIST) with unchanged data the next unforced
+                # run skips it, exactly like a group the generation-loop
+                # budget stop never reached -- re-run the forced
+                # regeneration for those groups.
+                if _upload_deadline is not None and (
+                    _upload.upload_deadline_passed(
+                        datetime.datetime.now(), _upload_deadline,
+                    )
+                ):
+                    return 'deferred'
                 try:
                     return smartsheet_call_with_retry(
                         _do_upload_attempt,
@@ -4844,6 +6479,16 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS) as executor:
                 upload_results = list(executor.map(_upload_one, _upload_tasks))
 
+            # Phase 11 Plan 12: record per-group upload success (a
+            # reduced_sub fan-out needs EVERY leg) for the regen-debt
+            # confirmation at run_ledger_finish. Record only.
+            for _dbt_task, _dbt_res in zip(_upload_tasks, upload_results):
+                _dbt_gk = _dbt_task.get('group_key')
+                _mem_group_upload_ok[_dbt_gk] = (
+                    _mem_group_upload_ok.get(_dbt_gk, True)
+                    and _dbt_res in ('uploaded', 'skipped')
+                )
+
             _groups_uploaded = sum(1 for r in upload_results if r == 'uploaded')
             _upload_errors = sum(1 for r in upload_results if r == 'error')
             _groups_errored += _upload_errors
@@ -4851,6 +6496,35 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
 
             _upload_elapsed = (datetime.datetime.now() - _upload_start).total_seconds()
             logging.info(f"⚡ Upload phase complete: {_groups_uploaded} uploaded, {_upload_errors} errors in {_upload_elapsed:.1f}s (parallel w/{PARALLEL_WORKERS} workers)")
+            # Upload deadline (2026-12-21): 'deferred' is neither an
+            # upload nor an error. ONE counts-only summary (no file /
+            # WR / foreman names -- logs can carry PII). The flag holds
+            # the downstream stale-attachment / correction cleanup
+            # exactly as a generation-loop budget stop does.
+            _uploads_deferred = sum(
+                1 for r in upload_results if r == 'deferred'
+            )
+            if _uploads_deferred:
+                logging.warning(
+                    f"⏰ Upload deadline reached (time budget minus "
+                    f"hash-save and publish allowances): "
+                    f"{_uploads_deferred} upload(s) "
+                    f"deferred, not started (old attachments kept, "
+                    f"hashes not advanced). Picked up next run only if "
+                    f"data changed or the attachment is missing; re-run "
+                    f"a forced regeneration for deferred groups."
+                )
+                _time_budget_exceeded = True
+                sentry_add_breadcrumb(
+                    "time_budget",
+                    f"Upload deadline reached, {_uploads_deferred} "
+                    f"upload(s) deferred",
+                    level="warning",
+                    data={
+                        "uploads_deferred": _uploads_deferred,
+                        "uploads_total": len(_upload_tasks),
+                    },
+                )
 
             # Sub-project E crash-consistency flush (2026-07-06): persist
             # the durable group hash ONLY for groups whose attachment
@@ -4865,6 +6539,13 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             #                    mid-run crash)
             #   'error'       -> upload failed: withhold the hash so the
             #                    next run regenerates and re-uploads
+            #   'deferred'    -> upload deadline passed before it started
+            #                    (2026-12-21): nothing touched, hash not
+            #                    advanced, NO 'withheld:' sentinel -- so
+            #                    the next run picks it up only if its
+            #                    data changed or its attachment is
+            #                    missing (a forced regeneration must be
+            #                    re-run, as for budget-unreached groups)
             # A reduced_sub fan-out group produces TWO tasks; the hash
             # advances only when EVERY leg succeeded. Withholding on
             # failure fails safe: worst case is one extra regenerate +
@@ -4904,44 +6585,48 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                     SUPABASE_HASH_STORE_WRITE_ENABLED
                     and _deferred_hash_upserts
                 ):
-                    _hashes_flushed = 0
-                    _hashes_withheld = 0
-                    for _rec in _deferred_hash_upserts:
-                        if not _group_upload_ok.get(_rec['group_key']):
-                            _hashes_withheld += 1
-                            if _group_had_error.get(_rec['group_key']):
-                                try:
-                                    _billing_audit_writer.upsert_group_hash(
-                                        _rec['wr_num'], _rec['week_iso'],
-                                        _rec['variant'],
-                                        _rec['identifier'],
-                                        'withheld:' + _rec['data_hash'],
-                                    )
-                                except Exception:
-                                    logging.exception(
-                                        "E hash invalidation failed "
-                                        "(non-fatal)")
-                            continue
-                        try:
-                            _billing_audit_writer.upsert_group_hash(
-                                _rec['wr_num'], _rec['week_iso'],
-                                _rec['variant'], _rec['identifier'],
-                                _rec['data_hash'],
+                    if not _fn.memory_write_blocked('hash_store'):
+                        _hashes_flushed = 0
+                        _hashes_withheld = 0
+                        for _rec in _deferred_hash_upserts:
+                            if not _group_upload_ok.get(_rec['group_key']):
+                                _hashes_withheld += 1
+                                if _group_had_error.get(_rec['group_key']):
+                                    try:
+                                        _billing_audit_writer.upsert_group_hash(
+                                            _rec['wr_num'], _rec['week_iso'],
+                                            _rec['variant'],
+                                            _rec['identifier'],
+                                            'withheld:' + _rec['data_hash'],
+                                        )
+                                    except Exception:
+                                        logging.exception(
+                                            "E hash invalidation failed "
+                                            "(non-fatal)")
+                                continue
+                            try:
+                                _billing_audit_writer.upsert_group_hash(
+                                    _rec['wr_num'], _rec['week_iso'],
+                                    _rec['variant'], _rec['identifier'],
+                                    _rec['data_hash'],
+                                )
+                                _hashes_flushed += 1
+                            except Exception:
+                                logging.exception(
+                                    "E hash write failed (non-fatal)")
+                        if _hashes_withheld:
+                            logging.warning(
+                                f"⚠️ Durable hash withheld for "
+                                f"{_hashes_withheld} "
+                                f"group(s) whose upload did not complete — "
+                                f"they "
+                                f"will regenerate next run"
                             )
-                            _hashes_flushed += 1
-                        except Exception:
-                            logging.exception(
-                                "E hash write failed (non-fatal)")
-                    if _hashes_withheld:
-                        logging.warning(
-                            f"⚠️ Durable hash withheld for {_hashes_withheld} "
-                            f"group(s) whose upload did not complete — they "
-                            f"will regenerate next run"
+                        logging.info(
+                            f"🧾 Durable hash store: {_hashes_flushed} "
+                            f"flushed, "
+                            f"{_hashes_withheld} withheld"
                         )
-                    logging.info(
-                        f"🧾 Durable hash store: {_hashes_flushed} flushed, "
-                        f"{_hashes_withheld} withheld"
-                    )
 
                 # Phase 10 (MEM-01/MEM-03): group_state flush -- THIRD and
                 # LAST, placed after both existing flushes so it can never
@@ -4962,47 +6647,49 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                     # flushes above from having already completed (T-10-11
                     # -- they execute strictly before this block in source
                     # order, so they are unaffected either way).
-                    try:
-                        _mem_group_records, _mem_group_withheld = (
-                            _build_group_state_flush(
-                                _deferred_group_state, _group_upload_ok,
-                                _upload_tasks, _mem_attachment_side_channel,
-                            )
-                        )
-                        # Phase 11 Plan 08 (INC-05, D-12): history_updates
-                        # (frozen run_summary.json key) previously counted
-                        # local hash-history JSON cache entries actually
-                        # written after upload success; group_state.content_hash
-                        # is now that record, so the count moves here -- one per
-                        # group _build_group_state_flush determined should
-                        # be persisted (mirrors the retired json write,
-                        # which also counted on the decision, not on a
-                        # disk-write success check).
-                        history_updates += len(_mem_group_records)
-                        if _mem_group_withheld:
-                            _mem_writer.bump_group_state_withheld(
-                                _mem_group_withheld
-                            )
+                    if not _fn.memory_write_blocked('group_state'):
                         try:
-                            _mem_writer.upsert_group_state(
-                                _mem_group_records, _mem_run_id,
+                            _mem_group_records, _mem_group_withheld = (
+                                _build_group_state_flush(
+                                    _deferred_group_state, _group_upload_ok,
+                                    _upload_tasks, _mem_attachment_side_channel,
+                                )
+                            )
+                            # Phase 11 Plan 08 (INC-05, D-12): history_updates
+                            # (frozen run_summary.json key) previously counted
+                            # local hash-history JSON cache entries actually
+                            # written after upload success;
+                            # group_state.content_hash is now that record, so
+                            # the count moves here -- one per group
+                            # _build_group_state_flush determined should be
+                            # persisted (mirrors the retired json write, which
+                            # also counted on the decision, not on a disk-write
+                            # success check).
+                            history_updates += len(_mem_group_records)
+                            if _mem_group_withheld:
+                                _mem_writer.bump_group_state_withheld(
+                                    _mem_group_withheld
+                                )
+                            try:
+                                _mem_writer.upsert_group_state(
+                                    _mem_group_records, _mem_run_id,
+                                )
+                            except Exception:
+                                logging.warning(
+                                    "⚠️ pipeline_memory group_state flush "
+                                    "failed unexpectedly (non-fatal); "
+                                    "group_state not written this run."
+                                )
+                            logging.info(
+                                f"🧾 group_state: {len(_mem_group_records)} "
+                                f"flushed, {_mem_group_withheld} withheld"
                             )
                         except Exception:
                             logging.warning(
                                 "⚠️ pipeline_memory group_state flush "
-                                "failed unexpectedly (non-fatal); "
+                                "computation failed unexpectedly (non-fatal); "
                                 "group_state not written this run."
                             )
-                        logging.info(
-                            f"🧾 group_state: {len(_mem_group_records)} "
-                            f"flushed, {_mem_group_withheld} withheld"
-                        )
-                    except Exception:
-                        logging.warning(
-                            "⚠️ pipeline_memory group_state flush "
-                            "computation failed unexpectedly (non-fatal); "
-                            "group_state not written this run."
-                        )
 
         # Validation summary
         summaries = validate_group_totals(groups)
@@ -5017,6 +6704,51 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
         logging.info(f"   • Files generated: {generated_files_count}")
         logging.info(f"   • Duration: {session_duration}")
         logging.info(f"   • Mode: {'TEST' if TEST_MODE else 'PRODUCTION'}")
+
+        # Reporting corrections: stale attachments of displaced / stale
+        # correction identities absent today (no-op when off). Skipped in
+        # TEST_MODE (no target map) and on a MAX_GROUPS-truncated run,
+        # where an absent key does not mean "empty".
+        # A pair is cleaned only once every group of it today is
+        # unchanged or uploaded (planned only under SKIP_UPLOAD).
+        _corr_settled = set(_mem_confirmed_skip_keys) | {
+            _k for _k, _ok in _mem_group_upload_ok.items()
+            if _ok or SKIP_UPLOAD
+        }
+        _corr_pass_failed = False
+        if not TEST_MODE and not _mem_groups_truncated:
+            try:
+                _remove_empty_displaced_attachments(
+                    client, groups, target_map, attachment_cache,
+                    _identity_switches,
+                    target_sheet_id=TARGET_SHEET_ID,
+                    skip_upload=SKIP_UPLOAD,
+                    blocked_wrs=_quarantined_source_wr_keys,
+                    held_wr_weeks={
+                        (_h[0], _h[1]) for _h in _fn_held_groups.values()
+                    },
+                    settled_group_keys=_corr_settled,
+                    time_budget_exceeded=_time_budget_exceeded,
+                    live_listings=_live_attachment_listings,
+                )
+            except Exception as _corr_del_exc:
+                _corr_pass_failed = True
+                logging.warning(
+                    "⚠️ Reporting correction displaced-attachment pass "
+                    f"failed ({type(_corr_del_exc).__name__}); non-fatal"
+                )
+        # Correction pairs the sheet-wide pruning below must hold (same
+        # settlement gate as the displaced pass; fail closed otherwise).
+        _corr_unsettled = _corr_unsettled_pairs(
+            groups, _corr_settled,
+            hold_all=(TEST_MODE or _mem_groups_truncated
+                      or _time_budget_exceeded or _corr_pass_failed),
+        )
+        if _corr_unsettled:
+            logging.info(
+                f"⏭️ Reporting corrections: {len(_corr_unsettled)} "
+                "pair(s) held out of sheet-wide attachment pruning"
+            )
 
         # Build identity set for sheet pruning: (wr, week, variant, identifier) 4-tuples
         valid_wr_weeks = set()
@@ -5081,6 +6813,14 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             # Subproject B: build the subcontractor WR scope when EITHER
             # the legacy-helper cleanup (SUB-09) OR the legacy-primary
             # cleanup (Subproject B) is enabled — the two share the scope.
+            # Quick 261030-suf F7: (wr, week) pairs held after a Foreman
+            # Notes GF lookup failure; cleanup keeps their files until a
+            # replacement is uploaded. None when nothing was held.
+            # Reporting corrections: unsettled correction pairs join the
+            # same hold (their replacement is not live either).
+            _fn_held_wr_weeks = ({
+                (_h[0], _h[1]) for _h in _fn_held_groups.values()
+            } | _corr_unsettled) or None
             _need_sub_scope = (
                 SUBCONTRACTOR_LEGACY_HELPER_CLEANUP_ENABLED
                 or SUBCONTRACTOR_LEGACY_PRIMARY_CLEANUP_ENABLED
@@ -5134,6 +6874,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                     sub_legacy_primary_variants=_target_legacy_primary,
                     vac_legacy_wr_scope=_vac_scope,
                     primary_wr_scope=_primary_scope,
+                    held_wr_weeks=_fn_held_wr_weeks,
                     # Phase 11 Plan 03 (CONTEXT.md D-06 — highest-severity
                     # finding of the phase): in incremental mode `groups`
                     # is a strict subset of the live groups, so
@@ -5232,6 +6973,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         # only; KEEP_HISTORICAL_WEEKS itself is untouched.
                         keep_historical=True if _resolved_mode == 'incremental' else None,
                         dry_run=SKIP_UPLOAD,
+                        held_wr_weeks=_fn_held_wr_weeks,
                     )
 
         # Cleanup legacy / stale Excel files so only current system outputs remain
@@ -5315,10 +7057,58 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                 )
                 if _resolved_fallback_reason:
                     _finish_kwargs["fallback_reason"] = _resolved_fallback_reason
+                # Phase 11 Plan 12 (G-11-37 mechanism B): the pending
+                # pairs this run could not confirm (failed / never-reached
+                # uploads) are carried to the next run as regeneration
+                # debt. Any error here reports the debt UNKNOWN (next run
+                # skips / resolves full; scope only widens).
+                # PR #435 feedback: an unconfirmed start row also passes a
+                # fallback started_at so this row is never NULL-started.
+                _finish_kwargs.update(_ledger_start_fallback_kwargs(
+                    _mem_ledger_started, _mem_ledger_start_at,
+                ))
+                try:
+                    _dbt_scoped = not _mem_writer.streak_eligible_from_env()
+                    _finish_kwargs.update(_regen_debt_finish_kwargs(
+                        # PR #435: deep-run deletion pairs are owed a
+                        # regeneration too; carry them if unconfirmed.
+                        candidate_pairs=(
+                            _mem_candidate_pairs | _reconcile_affected_pairs
+                        ),
+                        groups=groups or {},
+                        skip_keys=_mem_confirmed_skip_keys,
+                        upload_ok=_mem_group_upload_ok,
+                        deferred_records=_deferred_group_state,
+                        upload_tasks=_upload_tasks,
+                        no_target_groups=set(_no_target_row_groups),
+                        scoped=_dbt_scoped,
+                        debt_unknown=(
+                            _mem_regen_unknown
+                            or not _mem_candidate_ready
+                            or (_mem_regen_debt is None and _dbt_scoped)
+                            or _ledger_debt_unconfirmed(
+                                _mem_ledger_started, _mem_candidate_ready,
+                                _mem_ledger_noted,
+                            )
+                        ),
+                        inherited_unknown=_mem_regen_debt is None,
+                        coverage_complete=_regen_debt_coverage_complete(
+                            _mem_groups_truncated,
+                            _fetch.get_last_full_read_failed_sheet_ids(),
+                            RES_GROUPING_MODE,
+                        ),
+                        excluded_groups=_mem_quarantined_group_keys,
+                    ))
+                except Exception:
+                    _finish_kwargs.update(
+                        regen_debt_pairs=[], regen_debt_overflow=False,
+                        regen_debt_unknown=True,
+                    )
                 # Phase 11 Plan 05 (INC-04, D-07/D-08): only present when
                 # the shadow parity block actually ran this run (None
                 # default means "never a fabricated verdict" -- see the
                 # _parity_verdict hoist comment near the top of main()).
+                _finish_kwargs["group_hash_globals_fp"] = _mem_globals_fp or ''
                 if _parity_verdict is not None:
                     _finish_kwargs["parity_verdict"] = _parity_verdict
                     _finish_kwargs["parity_details"] = _parity_details
@@ -5330,7 +7120,8 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                     _finish_kwargs["mem_deep_run_rows_deleted"] = (
                         _reconcile_rows_marked_deleted
                     )
-                _mem_writer.run_ledger_finish(_mem_run_id, **_finish_kwargs)
+                if not _fn.memory_write_blocked('run_ledger'):
+                    _mem_writer.run_ledger_finish(_mem_run_id, **_finish_kwargs)
             except Exception:
                 logging.warning(
                     "⚠️ pipeline_memory run_ledger_finish failed "
@@ -5481,7 +7272,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                 scope.set_tag("audit_risk_level", audit_results.get('summary', {}).get('risk_level', 'UNKNOWN'))
             
             # Set final session context for dashboard visibility
-            sentry_sdk.set_context("session_summary", {
+            _session_summary = {
                 "success": True,
                 "files_generated": generated_files_count,
                 "groups_total": len(groups),
@@ -5495,7 +7286,12 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                 "history_updates": history_updates,
                 "mode": "TEST" if TEST_MODE else "PRODUCTION",
                 "audit_risk_level": audit_results.get('summary', {}).get('risk_level', 'UNKNOWN') if audit_results else None,
-            })
+            }
+            # Quick 261030-suf: Foreman Notes counts, only when the run
+            # report is non-empty (scope-off runs stay byte-identical).
+            if _fn_run_report:
+                _session_summary["foreman_notes"] = _fn_run_report
+            sentry_sdk.set_context("session_summary", _session_summary)
             sentry_sdk.set_context("data_pipeline", {
                 "source_sheets": len(source_sheets) if 'source_sheets' in dir() else 0,
                 "total_rows_fetched": len(all_rows) if 'all_rows' in dir() else 0,
@@ -5543,6 +7339,35 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                 _txn.__exit__(None, None, None)
                 _txn = None
 
+    except _rc.CorrectionsUnavailable as e:
+        # Fail-closed stop (see the require_loadable call above): nothing
+        # was read, generated or uploaded. Class + count only -- no path,
+        # no names. _session_failed makes the finally block check in
+        # ERROR; SystemExit (raised after the finally runs) fails the job.
+        _session_failed = True
+        logging.error(
+            f"🚫 Reporting corrections: file unavailable ({e.reason}) "
+            "-- run stopped, nothing generated or uploaded"
+        )
+        sentry_capture_with_context(
+            exception=e,
+            context_name="reporting_corrections",
+            context_data={
+                "error_type": e.reason,
+                "problem_count": e.problem_count,
+            },
+            tags={
+                "subsystem": "reporting_corrections",
+                "error_location": "main",
+            },
+            fingerprint=["reporting-corrections-unavailable", e.reason],
+        )
+        if _txn:
+            _txn.set_status("internal_error")
+            _txn.__exit__(type(e), e, e.__traceback__)
+            _txn = None
+        raise SystemExit(1) from None
+
     except FileNotFoundError as e:
         _session_failed = True
         error_context = f"Missing required file: {e}"
@@ -5563,7 +7388,9 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             _txn.set_status("internal_error")
             _txn.__exit__(type(e), e, e.__traceback__)
             _txn = None
-            
+        # A failed session fails the job (see the general handler below).
+        raise SystemExit(1) from None
+
     except Exception as e:
         _session_failed = True
         session_duration = datetime.datetime.now() - session_start
@@ -5622,7 +7449,16 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             _txn.set_status("internal_error")
             _txn.__exit__(type(e), e, e.__traceback__)
             _txn = None
-    
+        # A failed session fails the job. Returning normally here let the
+        # process exit 0, so 29 runs that aborted in discovery
+        # (2026-12-16..21, INC-05 guard on an over-limit source sheet)
+        # showed green in GitHub Actions while no report regenerated.
+        # SystemExit is raised after the finally below runs, so the
+        # run_ledger 'failed' row, the Sentry cron check-in and the
+        # flush are unchanged. ``from None`` keeps a second traceback
+        # (which could repeat row data) out of the Actions log.
+        raise SystemExit(1) from None
+
     finally:
         # Phase 10 (MEM-01/MEM-03) failure-path finalization (10-REVIEW.md
         # WR-03 / PR #350 review): the success-path run_ledger_finish above
@@ -5665,10 +7501,40 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                 )
                 if _resolved_fallback_reason:
                     _finish_kwargs["fallback_reason"] = _resolved_fallback_reason
+                # Phase 11 Plan 12 (G-11-37 mechanism B): a run that died
+                # carries its FULL pending set (no confirmation attempted).
+                # Unknown when row_state may have advanced without a
+                # returned affected set, or when the inherited debt was
+                # itself unknowable, or (PR #435 feedback) when this run's
+                # run_ledger row was never confirmed.
+                _finish_kwargs.update(_ledger_start_fallback_kwargs(
+                    _mem_ledger_started, _mem_ledger_start_at,
+                ))
+                try:
+                    _finish_kwargs.update(_regen_debt_failure_kwargs(
+                        _mem_candidate_pairs | _reconcile_affected_pairs,
+                        debt_unknown=(
+                            _mem_regen_unknown
+                            or (_mem_candidate_ready
+                                and _mem_regen_debt is None)
+                            or (not _mem_candidate_ready
+                                and _mem_rows_sent > 0)
+                            or _ledger_debt_unconfirmed(
+                                _mem_ledger_started, _mem_candidate_ready,
+                                _mem_ledger_noted,
+                            )
+                        ),
+                    ))
+                except Exception:
+                    _finish_kwargs.update(
+                        regen_debt_pairs=[], regen_debt_overflow=False,
+                        regen_debt_unknown=True,
+                    )
                 # Phase 11 Plan 05 (INC-04, D-07/D-08): only present when
                 # the shadow parity block actually ran this run (None
                 # default means "never a fabricated verdict" -- see the
                 # _parity_verdict hoist comment near the top of main()).
+                _finish_kwargs["group_hash_globals_fp"] = _mem_globals_fp or ''
                 if _parity_verdict is not None:
                     _finish_kwargs["parity_verdict"] = _parity_verdict
                     _finish_kwargs["parity_details"] = _parity_details
@@ -5680,7 +7546,8 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                     _finish_kwargs["mem_deep_run_rows_deleted"] = (
                         _reconcile_rows_marked_deleted
                     )
-                _mem_writer.run_ledger_finish(_mem_run_id, **_finish_kwargs)
+                if not _fn.memory_write_blocked('run_ledger'):
+                    _mem_writer.run_ledger_finish(_mem_run_id, **_finish_kwargs)
             except Exception as _mem_exc:
                 logging.warning(
                     "⚠️ pipeline_memory run_ledger_finish (failure path) "
@@ -5695,7 +7562,14 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                 # zero per-group errors (Copilot review, PR #297). Both
                 # names are hoisted above the try, so no dir() guard is
                 # needed.
-                _cron_ok = (not _session_failed) and _groups_errored == 0
+                # Quick 261030-suf D1 (owner 2026-10-30): a run that held
+                # groups after a GF lookup failure also checks in ERROR
+                # (Sentry monitor only; billing output is unchanged).
+                _cron_ok = (
+                    (not _session_failed)
+                    and _groups_errored == 0
+                    and not _fn_held_groups
+                )
                 capture_checkin(
                     monitor_slug=_cron_monitor_slug,
                     check_in_id=_cron_checkin_id,

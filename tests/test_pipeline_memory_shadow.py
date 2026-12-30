@@ -2045,7 +2045,7 @@ class AttachmentSideChannelTests(unittest.TestCase):
         attach_idx = src.index("attach_file_to_row(", fn_start)
         self.assertLess(delete_idx, attach_idx)
 
-    def test_upload_one_source_returns_only_four_known_strings(self):
+    def test_upload_one_source_returns_only_known_outcome_strings(self):
         import inspect
 
         import pipeline.orchestrate as orch
@@ -2055,8 +2055,11 @@ class AttachmentSideChannelTests(unittest.TestCase):
         fn_end = src.index("upload_results = list(executor.map", fn_start)
         body = src[fn_start:fn_end]
         returned = set(re.findall(r"return '([a-z_]+)'", body))
+        # 2026-12-21: 'deferred' = upload deadline passed before the
+        # task started (tests/test_upload_time_reserve.py).
         self.assertEqual(
-            returned, {'uploaded', 'skipped', 'skip_upload', 'error'},
+            returned,
+            {'uploaded', 'skipped', 'skip_upload', 'error', 'deferred'},
         )
 
     def test_attachment_capture_wrapped_in_its_own_try_except(self):
@@ -2456,7 +2459,13 @@ class RunLedgerFailurePathTests(unittest.TestCase):
                 mock.patch.object(orch, "sentry_capture_with_context"), \
                 mock.patch.object(orch, "_sentry_cron_checkin_start",
                                   return_value=None):
-            orch.main()  # main() swallows the exception; must not raise
+            # A failed session ends in SystemExit(1) AFTER the finally
+            # below has finalized run_ledger (2026-12 silent-outage
+            # fix; see tests/test_session_failure_exit_code.py). Before
+            # that fix main() swallowed the failure and returned.
+            with self.assertRaises(SystemExit) as cm:
+                orch.main()
+            self.assertEqual(cm.exception.code, 1)
         return writer_mock
 
     def test_session_failure_finalizes_run_ledger_as_failed(self):
@@ -2468,7 +2477,8 @@ class RunLedgerFailurePathTests(unittest.TestCase):
 
     def test_failure_path_finish_is_fail_open(self):
         # A Supabase outage during the failure-path finish must never
-        # turn a swallowed session error into a new exception out of main().
+        # replace the session's own SystemExit(1) with a new exception
+        # out of main() (the helper asserts the exit code).
         writer_mock = self._run_main_to_failure(
             finish_side_effect=RuntimeError("supabase down"))
         writer_mock.run_ledger_finish.assert_called_once()

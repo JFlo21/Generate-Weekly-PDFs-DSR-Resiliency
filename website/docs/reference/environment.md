@@ -554,7 +554,10 @@ writes (e.g. to reduce Supabase write volume) — change detection is
 unaffected because `pipeline_memory.group_state.content_hash` and the
 filename hash remain the active signals while not authoritative. (Prior
 to PR #373 this write also went to the local `hash_history.json` cache;
-that cache is retired.)
+that cache is retired.) A Foreman Notes pilot dry run requires this flag,
+`RUN_MEMORY_WRITE_ENABLED` and `AUDIT_MEMORY_ENABLED` all set to `0`; with any
+of them on the effective pilot scope falls back to `off` (see
+[Foreman Notes and colour pilot](../runbook/foreman-notes-pilot.md#when-the-pilot-actually-renders)).
 
 ### `SUPABASE_HASH_STORE_AUTHORITATIVE`
 
@@ -846,6 +849,47 @@ All sub-budgets sit inside `TIME_BUDGET_MINUTES` (165) under the runner's
 180-minute ceiling; a guard that fires logs `⏩ Skipping …` and records
 `skipped` — it never fails the run.
 
+## Phase 13 — Audit memory
+
+*(Added 2026-09-11 — audit findings persist across runs instead of
+being recomputed from scratch every time.)*
+
+**Component owner:** Python billing pipeline (`generate_weekly_pdfs.py`
+via `pipeline/orchestrate.py`) plus the `pipeline_memory` Supabase
+schema. Neither the portal nor the Notion sync consumes this flag.
+Operator procedure — reading open findings, per-WR history, and
+acknowledging a finding — is on
+[Operations → Audit-memory findings](../runbook/operations.md).
+
+### `AUDIT_MEMORY_ENABLED`
+
+**Default:** `'0'` (off, ships dormant). Truthy values (case-insensitive):
+`1`, `true`, `yes`, `on`. Anything else, including unset, is off.
+
+**Purpose:** Gates only whether the three WR-scoped findings
+`audit_billing_changes.py` already computes (`rate_sanity_mismatch`,
+`price_variance_anomaly`, `data_consistency_issue`) are additionally
+persisted into `pipeline_memory.audit_finding` /
+`pipeline_memory.audit_finding_event` via
+`pipeline_memory.upsert_audit_findings`, after the existing audit block
+runs. It does **not** change the audit engine's own output, the
+run-level `risk_level` the existing audit summary computes, Excel
+generation, uploads, or the process exit code — with the flag off or on,
+`audit_billing_changes.py` behaves identically.
+
+**Independent of run-memory:** this flag is unrelated to
+`RUN_MEMORY_WRITE_ENABLED` and `RUN_MEMORY_INCREMENTAL_ENABLED` above —
+neither of those implies `AUDIT_MEMORY_ENABLED`, and `AUDIT_MEMORY_ENABLED`
+implies neither of them. All three are read and gated independently.
+
+**Failure mode:** fail-open on its own dedicated circuit-breaker op
+(`audit_finding_upsert`, distinct from every `pipeline_memory` op above)
+via the existing `with_retry(op=...)` pattern — a Supabase outage logs a
+warning and a Sentry breadcrumb (`audit_memory_error`) and the run
+continues with today's audit output unchanged. Re-read live in
+`pipeline_memory.client._audit_write_enabled()` as defence in depth: both
+the env var and that live re-read must be true for a write to happen.
+
 ## Phase 14 — Foreman Helper #2
 
 *(Added 2026-09-08, Phase 14 — second helping-foreman slot.)*
@@ -892,6 +936,58 @@ step, so the repository variable `HELPER2_ENABLED` is the on/off switch for
 every scheduled run (`gh variable set HELPER2_ENABLED --body 0|1`). The
 proposal history lives in `.planning/phases/14-foreman-helper-2/14-DECISIONS.md`
 (`D-14-12-ROLLOUT`, `D-14-14-ENABLE`).
+
+## Foreman Notes pilot
+
+*(Added 2026-10-29, Phase 15 — Foreman Notes column and Smartsheet colour
+carry-over for a pilot set of General Foremen.)*
+
+**Component owner:** Python billing pipeline (`generate_weekly_pdfs.py` via
+`pipeline/foreman_notes.py`). Neither the portal nor the Notion sync consumes
+these settings. Full operator procedure — what changes in a workbook, the dry-run
+recipe, rollout and rollback — is on [Foreman Notes and colour
+pilot](../runbook/foreman-notes-pilot.md).
+
+### `FOREMAN_NOTES_SCOPE`
+
+**Default:** `pilot`. Values: `off`, `pilot`, `all`; anything else is treated as
+`off` with one WARNING. This is the *configured* scope. The effective scope is
+`off` for the scheduled production cron and for a `SKIP_UPLOAD`-only run; it
+equals the configured scope on a `TEST_MODE` run with every write path off (the
+dry run) or when `FOREMAN_NOTES_UPLOAD` is on. `all` skips the General Foreman
+lookup and treats every Work Request as pilot: every workbook gains column I and
+every row's colours are fetched. The first publishing run after switching from
+`off` to `all` re-sends every group, including groups with blank notes (a
+pilot group's notes digest is never empty, so every hash changes once); with
+`pilot` the same applies to every pilot group. Use `pilot` unless the owner
+approves a full rollout. **Rollback:** set `off`. See
+[When the pilot actually
+renders](../runbook/foreman-notes-pilot.md#when-the-pilot-actually-renders).
+
+### `FOREMAN_NOTES_PILOT_GFS`
+
+**Default:** empty (zero pilot groups). Comma-separated General Foreman
+allowlist, matched ignoring case and extra whitespace; a name containing a comma
+is not supported. Set it in env / the GitHub Actions repository secret
+`FOREMAN_NOTES_PILOT_GFS` (a secret, so names are masked in run logs) — a local
+`.env` for the dry run — and never commit names to this repository. See [How the
+pilot set is
+decided](../runbook/foreman-notes-pilot.md#how-the-pilot-set-is-decided).
+
+### `FOREMAN_NOTES_UPLOAD`
+
+**Default:** off (truthy values `1`, `true`, `yes`, `on`). The rollout switch:
+pilot output reaches the pre-planned pricing sheet only when this is on. Turning
+it on in the scheduled workflow is a separate, approved change; it re-sends every
+pilot GF file once and forces one full validation per source sheet. See
+[Rollout](../runbook/foreman-notes-pilot.md#rollout).
+
+### `FOREMAN_NOTES_GF_WR_COLUMN_ID` and `FOREMAN_NOTES_GF_COLUMN_ID`
+
+**Defaults:** `5180541294563204` (`Work Request #`) and `2159630534528900`
+(`General Foreman`) on the pre-planned pricing sheet (`TARGET_SHEET_ID`). The
+column titles are verified at run time; a mismatch or any read failure means no
+pilot groups. Override only if those columns are rebuilt.
 
 ## Ownership attribution backfill (source 5)
 
@@ -951,7 +1047,9 @@ effect.
 | `DISCOVERY_CACHE_TTL_MIN` | `10080` | **Retired — no-op.** Historically the discovery cache's age ceiling, minutes. |
 | `PARALLEL_WORKERS` | `8` | Threads for data fetch. |
 | `PARALLEL_WORKERS_DISCOVERY` | `8` | Threads for sheet discovery. |
-| `TIME_BUDGET_MINUTES` | `0` (code) / `165` (workflow) | Graceful stop budget in minutes. `0` disables the early-exit. The weekly workflow sets `165` (2h45m) with a matching runner `timeout-minutes: 180` (15min cushion for cache/artifact save steps); local runs default to disabled. Raised 2026-05-26 from `95`/`110`; Phase 2 bulk attribution prefetch (one `lookup_attribution_bulk` call instead of ~137k per-row RPCs) keeps normal runtime well under the cron interval. |
+| `TIME_BUDGET_MINUTES` | `0` (code) / `165` (workflow) | Graceful stop budget in minutes, covering generation, uploads and the post-upload hash flush (since 2026-12-21; see the two `UPLOAD_RESERVE_*` rows). `0` disables the early-exit. The weekly workflow sets `165` (2h45m) with a matching runner `timeout-minutes: 180` (15min cushion for cache/artifact save steps); local runs default to disabled. Raised 2026-05-26 from `95`/`110`; Phase 2 bulk attribution prefetch (one `lookup_attribution_bulk` call instead of ~137k per-row RPCs) keeps normal runtime well under the cron interval. |
+| `UPLOAD_RESERVE_FILES_PER_MINUTE` | `50` | Combined **planning** rate (files per minute) for all per-file work that follows generation: the upload, the hash save, and the workflow's "Publish artifacts to Supabase" step, which runs after Python inside the same 180-minute job. It is not the raw upload speed. One measured run (2026-12-21) took about 1.0 s per file in total (~60/min), so `50` is deliberately below it; raise it if the publish step gets faster. While `TIME_BUDGET_MINUTES` is set in GitHub Actions, the group loop stops once elapsed + `UPLOAD_RESERVE_BASE_MINUTES` + files / this rate reaches the budget (files = the files generated this run, or the upload legs, whichever is larger: a workbook with no upload task is still published by the workflow), and no upload starts after the upload deadline: the time budget minus a hash-save allowance for the queued files (0.25 s per file), so the hash save after the uploads still fits, and minus a publish allowance for the "Publish artifacts to Supabase" step (0.5 s per workbook it will process, counted like the reserve files, minus an 8-minute credit from the 15-minute runner cushion; 0 below 960 workbooks). The publish figure is a planning number from one run, the 8-minute credit is tied to the 180/165 gap and must be revisited if either changes, and the Python tail is not bounded. The publish step itself is limited by the workflow to the time the job has left (the 180-minute job limit, minus minutes used, minus 5 for the later steps), so it cannot get the job killed; a publish stopped by that limit does not fail the run. A late upload is deferred: nothing is touched and its hash is not advanced, so the next run picks it up only if its data changed or its attachment is missing; a forced regeneration (`FORCE_GENERATION`, `REGEN_WEEKS`, `RESET_WR_LIST`) must be re-run for deferred and unreached groups. `0` disables both the reserve and the deadline (legacy behaviour). Invalid or negative values fall back to the default. In production, set it as a repository variable of the same name; the weekly workflow passes it through, and unset keeps the default. |
+| `UPLOAD_RESERVE_BASE_MINUTES` | `3` | Fixed slack added on top of the per-file rate in the upload reserve. Only applies while uploads are queued and the rate is above `0`. |
 | `ATTACHMENT_PREFETCH_MAX_MINUTES` | `10` | **Retired — no-op.** Historically the phase sub-budget for the bulk target-row attachment pre-fetch (introduced 2026-04-22, retired 2026-08-31). Attachment identity now resolves from `pipeline_memory.group_state`. |
 | `ATTACHMENT_PREFETCH_FUTURE_TIMEOUT_SEC` | `45` | **Retired — no-op.** Historically the per-future timeout inside the pre-fetch consumer loop; retired alongside the pre-fetch phase. |
 

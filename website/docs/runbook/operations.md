@@ -37,6 +37,9 @@ python generate_weekly_pdfs.py
 
 ## Interpreting a failed run
 
+**Owned by:** Python billing pipeline (`generate_weekly_pdfs.py` + GitHub
+Actions).
+
 1. Open the failed workflow run in the Actions tab.
 2. Check the "Run system health check" / "Generate reports" step logs.
 3. Download the `Manifest-…` artifact — the JSON summary tells you how
@@ -47,6 +50,55 @@ python generate_weekly_pdfs.py
    every run (the local discovery cache was retired in PR #373). If a
    sheet still isn't found, check the folder membership and column
    mapping instead.
+6. A session-level failure fails the "Generate reports" step, so the
+   run shows red. Search the step log for `💥 Session failed` to get
+   the cause. `Source-sheet validation failed for N sheet(s)` means
+   discovery could not read a source sheet and stopped the run before
+   any purge, generation or upload; the sheet IDs are in the message.
+   Fix the sheet and re-run. No reset is needed, because nothing was
+   written.
+
+During the December 2026 incident the failed runs stopped after about
+57 seconds. Before PR #463 a failed session still exited 0, so those
+runs showed green. Duration alone does not tell you whether reports
+were generated: check `files_generated` in `run_summary.json` (a
+session that failed writes no summary) or inspect the generated
+artifacts.
+
+## Source sheet at Smartsheet's cell limit
+
+**Owned by:** Python billing pipeline for the warning; the sheet owner
+in Smartsheet for the fix.
+
+Smartsheet caps a sheet at 500,000 cells (rows × columns, empty cells
+included). Past the cap it refuses ordinary reads with API error 5732.
+
+- `🧱 Sheet near cell limit` (WARNING, discovery): the sheet is at 90%
+  or more. Nothing is broken yet. Start a new intake sheet, or archive
+  rows or delete unused columns on this one.
+- `🧱 Sheet over cell limit` (WARNING, discovery): the sheet is past
+  the cap and this run reads it in pages. At this point only a
+  validation page has been read, so the line alone does not show that
+  the full sheet was fetched. `is over Smartsheet's cell limit; reading
+  it in pages` (WARNING, fetch) marks the full paged read starting.
+  A green run then means every row of the sheet was read; a paged
+  read that fails stops the run (next item). Green does not prove every
+  report was written: one group can fail to generate or upload without
+  failing the run, so check that `groups_errored` is 0 and compare
+  `groups_generated` with `groups_uploaded` in `run_summary.json`.
+  Sentry gets one warning
+  per phase tagged `error_location=sheet_over_cell_limit` with the
+  sheet ID. Bring the sheet back under the cap.
+- `Over-cell-limit source sheet(s) could not be read in pages` (session
+  failure, red run): the paged read failed or its pages disagreed three
+  times, usually because the sheet was edited during the read. The run
+  stopped before any purge, generation or upload, so nothing was
+  written. Re-run; if it repeats, bring the sheet under the cap.
+- Never delete a column the pipeline maps (the Job # columns, the
+  helper columns) or one that another column's formula uses. An empty,
+  unreferenced column is the safe one to remove.
+- Moving rows to a sheet outside the discovery folders removes them
+  from the reports.
 
 ## Restoring from a bad run
 
@@ -183,6 +235,7 @@ than ~26 weeks self-heals on the next natural edit; no action needed.
 | Revert bulk-prefetch wiring | Set `BILLING_AUDIT_AVAILABLE=false` to disable all attribution; pipeline falls back to current-foreman for all variants. |
 | Turn off run-memory writes (Phase 11) | Delete the `RUN_MEMORY_WRITE_ENABLED: '1'` line from the `Generate reports` step (or set it to `'0'`). No code change; rows already in `pipeline_memory` are harmless. See the section below. |
 | Revert the local-cache retirement (PR #373, Phase 11 Plan 08 / INC-05) | Revert PR #373. There is no local JSON cache to restore or reset — the retirement removed the cache files and their GitHub Actions restore/save steps outright, so rollback is a code revert, not a cache operation. |
+| Turn off audit-memory writes (Phase 13) | Leave `AUDIT_MEMORY_ENABLED` unset, or set it to `'0'`, in the workflow env (not set today — code default off). No code change; rows already written to `pipeline_memory.audit_finding` / `audit_finding_event` are harmless. See [Audit-memory findings](#audit-memory-findings-phase-13) below. |
 
 ## Run-memory writes and the incremental-read rollout (Phase 11)
 
@@ -251,3 +304,92 @@ self-gates on this flag plus `TEST_MODE`, so no code change is needed.
 Data already written to `pipeline_memory` stays and is harmless. Full
 operator checklist: `docs/run-memory-write-flip-checklist.md` in the
 repository.
+
+## Audit-memory findings (Phase 13) {#audit-memory-findings-phase-13}
+
+**Owned by:** the Python billing pipeline (`generate_weekly_pdfs.py` →
+`pipeline/orchestrate.py`) plus the `pipeline_memory` Supabase schema.
+Neither the `portal-v2` web app nor the Notion sync is involved — there
+is no Excel workbook, portal page, or Smartsheet row for audit findings
+in this version.
+
+`audit_billing_changes.py` already computes three WR-scoped checks every
+run (`rate_sanity_mismatch`, `price_variance_anomaly`,
+`data_consistency_issue`). Phase 13 adds an optional second step: when
+enabled, each finding is also persisted into `pipeline_memory.audit_finding`
+/ `pipeline_memory.audit_finding_event` so a finding survives across runs
+like a task list — open while unresolved, `fixed` once a re-audited group
+stops reproducing it, `resurfaced` if it comes back after acknowledgement.
+
+| Flag | Where | State | What it turns on |
+|---|---|---|---|
+| `AUDIT_MEMORY_ENABLED` | `Generate reports` step env | **not set today** (code default `'0'`, off) | Persisting the three findings above into `pipeline_memory.audit_finding` / `audit_finding_event`. Does not change what `audit_billing_changes.py` computes, the run's `risk_level`, Excel generation, uploads, or the process exit code. |
+
+**With the flag off, nothing is written.** If the flag has never been
+on, `pipeline_memory.audit_finding`, `audit_finding_event` and the views
+below are empty: zero rows means nothing was written, not that nothing
+was found, so check this flag first before suspecting a defect. If the
+flag was on and is turned off again (rollback), the findings already
+stored stay in both tables and stay visible in the views, but they stop
+updating: no new findings, no `last_seen_run` change, and nothing moves
+to `fixed` until the flag is turned back on.
+
+**When a finding moves to `fixed`.** Only on a full run, and only when
+the check that raised it evaluated **every row of that work request,
+across all of its weeks**, and did not reproduce it. (Some findings are
+stored without a week, so one unchecked row in any week of the WR blocks
+closing all of that WR's findings for that check.) A corrected finding
+stays open after any of these, and closes on the next full run that
+checks the whole WR:
+
+- the run was incremental (`RUN_MEMORY_INCREMENTAL_ENABLED`, a weekday
+  `production_frequent` run): incremental runs read only some sheets, so
+  they neither record nor close findings (the log says `Audit-memory:
+  incremental run -- findings not persisted`);
+- the run's audit reported an error, or the check was switched off or
+  failed part-way;
+- the check could not evaluate one of the WR's rows (no rate for the CU,
+  zero quantity, unreadable price);
+- a source sheet's read failed or was partial: some WRs' rows are
+  missing, so that run neither records nor closes findings (the log says
+  `Audit-memory: source read incomplete -- findings not persisted`).
+
+Every other run type (the Monday `weekly_comprehensive` deep run,
+weekend and manual runs) is a full run, so findings are recorded and
+re-checked at least weekly. Today `RUN_MEMORY_INCREMENTAL_ENABLED` is
+off, so every run is a full run. Each run logs one `🧮 Audit-memory counters:` line
+(counts only) showing how many findings were dropped or skipped and
+whether the upsert failed.
+
+### Reading open findings and per-WR history
+
+Both are plain SQL views, service-role only (no anon/authenticated
+access) — query them from the Supabase SQL editor:
+
+- `pipeline_memory.open_findings` — every finding currently `open` or
+  `resurfaced` (a `fixed`, `acknowledged`, or `suppressed` finding never
+  appears here), ordered by severity then most-recently-seen run first.
+- `pipeline_memory.finding_history_by_wr` — every finding and every
+  transition event it has ever had, joined so a brand-new finding with no
+  events yet still appears. Filter with `WHERE wr = '...'` at query time.
+
+### Acknowledging or suppressing a finding
+
+The only manual-transition path is the
+`pipeline_memory.acknowledge_finding(p_finding_key, p_actor, p_transition, p_note)`
+SQL helper, called directly from the Supabase SQL editor with the
+service-role connection — the helper exists precisely so the transition's
+`audit_finding_event` row is never forgotten. Parameters, in order:
+
+1. `p_finding_key` — the finding's `finding_key` (from either view above).
+2. `p_actor` — who is acknowledging it (free text, recorded on the event).
+3. `p_transition` — `'acknowledged'` or `'suppressed'`; any other value
+   raises rather than silently doing nothing.
+4. `p_note` — free-text note recorded on the event.
+
+**Acknowledgement is service-role SQL only in this version.** There is no
+portal page, no `workflow_dispatch` input, and no Smartsheet surface for
+this — Juan runs the SQL directly. A `suppressed` finding never appears
+in `open_findings` again and its status never changes on its own; an
+`acknowledged` finding returns to `open_findings` as `resurfaced` if the
+same finding key reproduces on a later run.

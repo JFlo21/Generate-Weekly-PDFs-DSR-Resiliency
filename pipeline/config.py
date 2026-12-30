@@ -52,8 +52,34 @@ HELPER2_ENABLED = os.getenv(
 
 # Activity log-based foreman assignment has been removed - we now use helper column logic only
 
+# Phase 15 (Foreman Notes + Smartsheet colour carry-over, GF pilot;
+# D-15-01/02/03):
+# FOREMAN_NOTES_SCOPE is the CONFIGURED scope (off | pilot | all). It is
+# validated and
+# resolved to the EFFECTIVE scope in
+# pipeline.foreman_notes.compute_effective_scope, so
+# a production cron run (TEST_MODE unset, FOREMAN_NOTES_UPLOAD unset) stays
+# 'off'.
+FOREMAN_NOTES_SCOPE = os.getenv('FOREMAN_NOTES_SCOPE', 'pilot').strip().lower()
+# D-15-04: comma-separated General Foreman allowlist. The code default is EMPTY
+# (zero pilot groups, fail-closed). Real names live only in a local .env or the
+# GitHub Actions repository SECRET of the same name (masked in run logs; never
+# a repository variable) -- never in this public repository.
+FOREMAN_NOTES_PILOT_GFS = os.getenv('FOREMAN_NOTES_PILOT_GFS', '')
+# Rollout switch: a publishing run (this on) resolves to the configured scope.
+FOREMAN_NOTES_UPLOAD = os.getenv(
+    'FOREMAN_NOTES_UPLOAD', '0'
+).strip().lower() in ('1', 'true', 'yes', 'on')
+
 # Skip Smartsheet uploads for local testing (files still saved to OUTPUT_FOLDER)
 SKIP_UPLOAD = os.getenv('SKIP_UPLOAD', 'false').lower() == 'true'
+
+# Owner-approved reporting corrections (pipeline/reporting_corrections.py).
+# Path to a private JSON file; unset/blank = feature off (byte-identical
+# behaviour). Runbook: website/docs/runbook/reporting-corrections.md.
+REPORTING_CORRECTIONS_FILE = (
+    os.getenv('REPORTING_CORRECTIONS_FILE', '').strip() or None
+)
 
 # --- CORE CONFIGURATION ---
 API_TOKEN = os.getenv("SMARTSHEET_API_TOKEN")
@@ -73,6 +99,14 @@ def _coerce_sheet_id(raw_value, default=None):
         return default
 
 TARGET_SHEET_ID = _coerce_sheet_id(_target_sheet_id_env, 5723337641643908)
+# Phase 15 (D-15-04): target-sheet columns the General Foreman lookup reads.
+# Verified by title ('Work Request #' / 'General Foreman') at load time.
+FOREMAN_NOTES_GF_WR_COLUMN_ID = _coerce_sheet_id(
+    os.getenv('FOREMAN_NOTES_GF_WR_COLUMN_ID'), 5180541294563204
+)
+FOREMAN_NOTES_GF_COLUMN_ID = _coerce_sheet_id(
+    os.getenv('FOREMAN_NOTES_GF_COLUMN_ID'), 2159630534528900
+)
 _audit_sheet_id_int = _coerce_sheet_id(AUDIT_SHEET_ID) if AUDIT_SHEET_ID else None
 
 if _target_sheet_id_env:
@@ -106,12 +140,92 @@ QUIET_LOGGING = os.getenv('QUIET_LOGGING','0').lower() in ('1','true','yes')
 PARALLEL_WORKERS = int(os.getenv('PARALLEL_WORKERS', '8') or 8)
 PARALLEL_WORKERS_DISCOVERY = int(os.getenv('PARALLEL_WORKERS_DISCOVERY', '8') or 8)
 
-# Graceful time budget (minutes). When set and running in GitHub Actions, the script will
-# stop processing new groups once this many minutes have elapsed since session start.
-# This prevents the Actions runner from hard-killing the job and losing cache/artifact saves.
+# Graceful time budget (minutes). When set and running in GitHub Actions,
+# the budget covers generation + the parallel upload phase + the
+# post-upload hash flush: the group loop stops early enough to leave an
+# upload reserve (UPLOAD_RESERVE_* below) and no upload STARTS after the
+# upload deadline (this budget minus a hash-save allowance for the queued
+# files and a publish allowance for the post-Python artifact publish
+# step; late tasks are 'deferred': nothing touched, hash not
+# advanced). This prevents the Actions runner from hard-killing the
+# job mid-upload and losing the hash flush and cache/artifact saves.
 # Set to 0 to disable. The weekly workflow sets this to 165 (2h45m) with a matching
 # timeout-minutes: 180 on the runner (15min cushion for cache/artifact save steps).
 TIME_BUDGET_MINUTES = int(os.getenv('TIME_BUDGET_MINUTES', '0') or 0)
+
+
+def _parse_nonneg_float(raw: str | None, default: float, name: str) -> float:
+    """Parse an env value that must be a finite number ``>= 0``.
+
+    Blank/unset returns *default* silently; anything else that is not a
+    finite non-negative number (``abc``, ``-3``, ``inf``, ``nan``) falls
+    back to *default* with a WARNING instead of crashing import.
+    """
+    if raw is None or raw.strip() == '':
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = float('nan')
+    if not (value == value and 0.0 <= value < float('inf')):
+        logging.warning(
+            f"⚠️ {name}={raw!r} is not a finite number >= 0; "
+            f"using the default {default}"
+        )
+        return default
+    return value
+
+
+# Upload reserve for the TIME_BUDGET_MINUTES family (2026-12-21, full-reset
+# run hard-killed mid-upload). While TIME_BUDGET_MINUTES is set and running
+# in GitHub Actions, the group loop stops once
+#   elapsed + BASE + files / FILES_PER_MINUTE >= TIME_BUDGET_MINUTES
+# where files = max(workbooks generated this run, upload legs queued) --
+# a workbook with no upload task (no-target-row gate failing open) is
+# still published by the workflow post-step (no reserve while there are
+# no files), and the upload phase starts no
+# upload after the upload deadline = session start + TIME_BUDGET_MINUTES
+# minus a hash-save allowance for the queued files (0.25 s per file,
+# pipeline.upload.HASH_SAVE_SECONDS_PER_FILE) and a publish allowance
+# for the workbooks the "Publish artifacts to Supabase" post-step will
+# process (0.5 s per file beyond an 8-minute credit,
+# pipeline.upload.PUBLISH_SECONDS_PER_FILE /
+# PUBLISH_CUSHION_CREDIT_MINUTES; 0 below 960 files; the credit is
+# coupled to the 180/165 runner gap) ('deferred': nothing
+# touched, hash not advanced; the group is picked up next run only if its
+# data changed or its attachment is missing, so a forced regeneration must
+# be re-run for deferred and never-reached groups).
+# FILES_PER_MINUTE is the combined PLANNING rate for all per-file work that
+# follows generation -- upload + hash save + the workflow's "Publish
+# artifacts to Supabase" post-step (same 180-minute job) -- not the raw
+# upload speed. Measured on ONE run (2026-12-21 scheduled production run):
+# upload 1,216 files / 507.8 s with 8 workers (~144/min); hash-store flush
+# 1,198 sequential upserts / ~171 s (~0.14 s per group; the group_state
+# flush is one bulk upsert); artifact publish 1,197 files / 8m49s (~0.44 s
+# per file). Combined ~1.0 s per file (~60/min); the default 50 sits
+# deliberately below it. Raise it if the publish step gets faster.
+# BASE is fixed slack on top of the per-file rate. The fixed tail after the
+# flush (sheet cleanup, ledger finish, small post-steps, ~6-7 min) is
+# covered by the 15-minute runner cushion. Residual bound: uploads already
+# in flight at the deadline still finish (at most PARALLEL_WORKERS, each
+# bounded by the retry wrapper's 90 s backoff ceiling plus call time; a
+# hung socket is not bounded -- the client has no HTTP timeout). That
+# tail plus any hash-flush overrun lands in the 15-minute runner cushion.
+# Known limits: the publish allowance is a planning figure from one run,
+# and the Python tail is bounded by nothing. The publish step is limited
+# by the workflow to the time the job has left ("Compute publish time
+# limit", scripts/publish_time_limit.py), so it cannot hard-kill the job.
+# UPLOAD_RESERVE_FILES_PER_MINUTE=0 is the single rollback switch: it
+# disables BOTH the reserve and the upload deadline (exact legacy
+# behaviour).
+UPLOAD_RESERVE_FILES_PER_MINUTE = _parse_nonneg_float(
+    os.getenv('UPLOAD_RESERVE_FILES_PER_MINUTE'), 50.0,
+    'UPLOAD_RESERVE_FILES_PER_MINUTE',
+)
+UPLOAD_RESERVE_BASE_MINUTES = _parse_nonneg_float(
+    os.getenv('UPLOAD_RESERVE_BASE_MINUTES'), 3.0,
+    'UPLOAD_RESERVE_BASE_MINUTES',
+)
 
 # RETIRED (Phase 11 Plan 08, INC-05, CONTEXT.md D-12): the bulk
 # attachment pre-fetch phase and its three sub-budget constants
@@ -536,6 +650,20 @@ RUN_MEMORY_INCREMENTAL_ENABLED = os.getenv(
 # subtraction, which would compound the overlap every run with no added
 # safety). Not self-scaling -- the run cadence is locked by 10-CONTEXT D-07.
 SAFETY_WINDOW_MINUTES = int(os.getenv('SAFETY_WINDOW_MINUTES', '15') or 15)
+
+# Phase 13 (AUD-01): audit-memory write flag -- the direct analog of
+# RUN_MEMORY_WRITE_ENABLED (D-09). Default OFF -- ship dormant. Gates
+# independently of both RUN_MEMORY_* flags above: this flag governs only
+# whether an emitted audit_billing_changes.py finding is also persisted to
+# the new pipeline_memory.audit_finding / audit_finding_event tables via
+# pipeline_memory.upsert_audit_findings; it never affects RUN_MEMORY_WRITE_
+# ENABLED's row_state/row_event/group_state/run_ledger writes or vice
+# versa. Re-read live in pipeline_memory.client._audit_write_enabled() as
+# defence in depth -- both this constant AND that live re-read must be
+# true for a write to happen, so no direct writer call can bypass the flag.
+AUDIT_MEMORY_ENABLED = os.getenv(
+    'AUDIT_MEMORY_ENABLED', '0'
+).strip().lower() in ('1', 'true', 'yes', 'on')
 
 # Phase 11 Plan 05 (INC-04, CONTEXT.md D-07/D-08): sub-budget for the
 # shadow-incremental parity block (pipeline/parity.py) -- mirrors

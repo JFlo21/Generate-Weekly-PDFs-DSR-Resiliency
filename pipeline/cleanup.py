@@ -210,6 +210,7 @@ def cleanup_untracked_sheet_attachments(
     primary_wr_scope: set[str] | None = None,
     dry_run: bool = False,
     keep_historical: bool | None = None,
+    held_wr_weeks: set[tuple[str, str]] | None = None,
 ):
     """Prune only older variants for identities processed this run (VARIANT-AWARE).
 
@@ -306,6 +307,16 @@ def cleanup_untracked_sheet_attachments(
         absent identity means "not processed this run", not "no longer
         valid" — never flips the global env-driven constant itself.
 
+    held_wr_weeks: quick 261030-suf F7. ``(wr, week_mmddyy)`` pairs whose
+        groups were HELD this run because the Foreman Notes General
+        Foreman lookup failed (nothing was regenerated or uploaded for
+        them). An attachment for a held pair skips every migration /
+        off-contract / superseded branch below (it can only lose an older
+        duplicate of its own identity), because their "a replacement is
+        live" premise does not hold until the replacement is uploaded.
+        The per-sheet ``variant_whitelist`` gate still applies. None or
+        empty (every run without a hold) is byte-identical.
+
     CRITICAL: Identity includes variant dimension to prevent primary/helper cross-deletion.
               Each (wr, week, variant, identifier) is treated as independent.
     """
@@ -367,6 +378,13 @@ def cleanup_untracked_sheet_attachments(
                 ident = build_group_identity(name)
                 if ident:
                     wr, week, variant, _identifier = ident
+                    # Quick 261030-suf F7: a held (wr, week) keeps its
+                    # files until its replacement is actually uploaded.
+                    # Checked before every prune rule, including the
+                    # per-sheet variant whitelist below.
+                    if held_wr_weeks and (wr, week) in held_wr_weeks:
+                        identity_groups[ident].append(att)
+                        continue
                     # Phase 1.1 Bug B2 (D-07 / SUB-10): per-sheet
                     # variant whitelist gate. variant_whitelist=None
                     # (TARGET cleanup) preserves legacy "accept
@@ -805,10 +823,18 @@ def _has_existing_week_attachment(client, target_sheet_id, target_row, wr_num: s
     
     return False
 
-def purge_existing_hashed_outputs(client, target_sheet_id: int, wr_subset: set | None, test_mode: bool, dry_run: bool = False):
+def purge_existing_hashed_outputs(
+    client, target_sheet_id: int, wr_subset: set | None, test_mode: bool,
+    dry_run: bool = False, exclude_wrs: set | None = None,
+):
     """Delete existing hashed Excel attachments and local files so hashes recompute fresh.
 
     wr_subset: if provided, only purge attachments for these WR numbers; otherwise purge all WR_*.xlsx attachments.
+    exclude_wrs: WR numbers (filename identity token) never purged, local
+    or remote (2026-11-04: Foreman Notes token-held pilot WRs keep their
+    attachments). While it is set, a ``WR_*.xlsx`` name with no parsable
+    identity is kept too (it could be a held WR's). ``None`` / empty
+    leaves the purge unchanged.
     """
     # Phase 09 W5 (behaviour-preserving relocation): bind the
     # test-mutable / facade-resident constant from the
@@ -824,6 +850,8 @@ def purge_existing_hashed_outputs(client, target_sheet_id: int, wr_subset: set |
         for f in local_files:
             wr_ident = build_group_identity(f)
             if wr_subset and wr_ident and wr_ident[0] not in wr_subset:
+                continue
+            if exclude_wrs and (not wr_ident or wr_ident[0] in exclude_wrs):
                 continue
             try:
                 os.remove(os.path.join(OUTPUT_FOLDER, f))
@@ -858,6 +886,8 @@ def purge_existing_hashed_outputs(client, target_sheet_id: int, wr_subset: set |
                 continue
             ident = build_group_identity(name)
             if wr_subset and ident and ident[0] not in wr_subset:
+                continue
+            if exclude_wrs and (not ident or ident[0] in exclude_wrs):
                 continue
             scanned += 1
             try:

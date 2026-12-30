@@ -255,6 +255,14 @@ CU pricing, rate recalculation, and billing formulas do not change.
   > alternative (Option B: raw-column schema extension + read-time enrichment) is
   > gated on this hybrid running clean for ≥5 consecutive `production_frequent` runs
   > (CONTEXT.md D-05).
+  > **[2026-09-14] ACCEPTED OVERRIDE (Phase 11 Plan 10):** Juan explicitly accepted the
+  > D-05 Option C deferral above as satisfying this clause's practical intent, recorded
+  > as an `overrides:` entry in `11-VERIFICATION.md`'s frontmatter (`accepted_by: "Juan
+  > Flores"`, `accepted_at: "2026-09-14T17:36:08Z"`). Option B (raw-column schema
+  > extension) remains deferred under D-05, gated on a clean ≥5-run
+  > `production_frequent` streak; `pipeline_memory/schema.sql` stays a protected area
+  > untouched by this override. Whether the accepted override ticks the checkbox above
+  > is left to the next re-verification pass.
 
 - [x] **INC-03**: The weekly deep run performs a full read + reconciliation (deletions,
   formula-only changes) and refreshes `sheet_registry.column_mapping`.
@@ -262,6 +270,24 @@ CU pricing, rate recalculation, and billing formulas do not change.
 - [x] **INC-04**: Behind `RUN_MEMORY_INCREMENTAL_ENABLED` (default OFF) with parity
   proof: incremental output set == full-run output set for ≥5 consecutive scheduled
   runs before the flag defaults ON.
+  > **[2026-09-14] Streak reset, fix shipped, fresh reading pending (Phase 11 Plan
+  > 09/10):** two live `production_frequent` runs (34648318434.1, 34541106039.1)
+  > produced `actual_not_in_candidate` parity FAILs, resetting the D-09
+  > `get_parity_streak()` count to zero (`11-VERIFICATION.md` Gap 2). Plan 11-09 fixed
+  > the confirmed cause (`pipeline/orchestrate.py::_resolve_row_wr_week`, commit
+  > `04c618a`) with a passing reproduction test and a bidirectional contract test. A
+  > fresh, currently-held ≥5 consecutive-pass `production_frequent` streak taken AFTER
+  > the fix is required before the INC-04 / ROADMAP SC2 gate condition is considered
+  > held again (D-09 as amended); that owner-supplied reading is recorded in
+  > `11-VERIFICATION.md`'s `#### Post-Fix Parity Streak Observation` subsection.
+  > `RUN_MEMORY_INCREMENTAL_ENABLED` stays OFF; the flip remains a separate
+  > operator-gated PR under D-11.
+  > **[2026-10-30] G-11-37 post-deploy run passed the billing-impact check (plan 11-15):**
+  > run 41013512543 uploaded 8 / generated 8 groups (prior runs 7 and 10), each from new rows,
+  > none from the one-time re-key. Per D-09 as amended by PR #435, Phase 11 closes on this
+  > one run; the as-is `get_parity_streak()` reading (streak 0, stopped at pre-fix run
+  > 40757294483.1) is an observation, not a gate. Evidence: `11-VERIFICATION.md`
+  > `#### G-11-37 Post-Deploy Observation`. `RUN_MEMORY_INCREMENTAL_ENABLED` stays OFF.
 
 - [x] **INC-05**: `hash_history.json`, `discovery_cache.json`,
   `billing_audit_frozen_rows.json` and the attachment pre-fetch phases are retired only
@@ -274,17 +300,22 @@ CU pricing, rate recalculation, and billing formulas do not change.
   backfill_cell_history → sentinel, recorded with provenance columns on
   `attribution_snapshot`; sentinels (`Unknown Foreman`, `#NO MATCH`) are never stored
   as names.
-  > Re-scoped per D-12-A: the originally specified `wr_week_ownership` table and its
-  > `last_known_before_week` rung were not built; the table is deferred to Phase 13.
+  > Closed per D-13-A (2026-09-11): the `wr_week_ownership` table, its view, and the
+  > `last_known_before_week` rung are permanently dropped, not deferred. OWN-01 is
+  > satisfied by the `resolve_claimer` ladder over `billing_audit.attribution_snapshot`
+  > plus the `backfill_source` / `backfill_run_id` provenance columns, validated live
+  > 2026-09-05. A future consumer would add a derived read-only view in its own phase.
 
 - [x] **OWN-02**: `freeze_row` / `resolve_claimer` treat the sentinel as no-claimer (the
   2026-08-24 defect) and Subproject B/C/D partition by the frozen `attribution_snapshot`
   claimer.
   > Shipped 2026-09-01 (policy A); originally written as "partition by
-  > `wr_week_ownership`" — see D-12-A.
+  > `wr_week_ownership`" — superseded by D-13-A (2026-09-11): no such table was built;
+  > Subproject B/C/D partition directly by the frozen `attribution_snapshot` claimer.
 
 - [x] **OWN-03**: One-time, dry-run-first backfill from `public.artifacts` filenames,
   non-sentinel `attribution_snapshot`, and the Supabase hash store (`group_content_hash`
+
   + `group_state` identifier tokens — never a JSON file, D-12-B);
   the `Unknown Foreman` rows with recoverable evidence are remediated and their
   `_User_Unknown_Foreman` attachments replaced. Validated against a known-good sample
@@ -300,14 +331,33 @@ CU pricing, rate recalculation, and billing formulas do not change.
 
 ### Audit memory (Phase 13)
 
-- [ ] **AUD-01**: `audit_finding` / `audit_finding_event` persist every finding with a
+- [x] **AUD-01**: `audit_finding` / `audit_finding_event` persist every finding with a
   stable key and lifecycle open → fixed | resurfaced | acknowledged | suppressed.
 
 - [ ] **AUD-02**: Each audit run evaluates only affected groups + open findings; findings
   not reproduced on a re-audited group transition to `fixed` with the fixing run id.
+  *(2026-10-29, PR #435: reverted to Pending. Full runs meet it. On an incremental run
+  (`RUN_MEMORY_INCREMENTAL_ENABLED`) only the candidate pairs' sheets are re-fetched, so an
+  open finding whose rows sit only on unchanged sheets is not re-checked that run: it is
+  never closed (an incremental run persists and closes nothing -- a partial WR pool can
+  raise a false price-variance finding; a full run closes a WR's findings only
+  when the check evaluated every row of that WR, because a NULL-week finding matches any
+  week of its WR) but its `last_seen_run` is not bumped until the next full run. Re-checking them is tracked in
+  `.planning/todos/pending/2026-10-29-audit-memory-open-findings-incremental-recheck.md`
+  and must land before AUD-02 is claimed with incremental reads on. Until then such
+  findings are re-checked on the next full run: trigger 7 makes every run except
+  `production_frequent` (the Monday `weekly_comprehensive` deep run, weekend and manual
+  runs) resolve full, so each open finding is re-checked at least weekly -- pinned by
+  `tests/test_incremental_read.py::test_every_non_frequent_execution_type_resolves_full`.
+  Both flags are off in production today.)*
 
 - [ ] **AUD-03**: Excel/portal audit surfaces open + resurfaced findings only; history is
   queryable per WR.
+  *(2026-10-29, PR #435: reverted to Pending. Phase 13 v1 shipped the SQL views only —
+  `pipeline_memory.open_findings` and `pipeline_memory.finding_history_by_wr`, which
+  cover "open + resurfaced only" and "history queryable per WR". The Excel/portal
+  visual surface is deferred (D-07; ROADMAP Phase 13 backlog entry), so this
+  requirement is not complete.)*
 
 ### Foreman Helper #2 (Phase 14)
 
@@ -344,6 +394,57 @@ CU pricing, rate recalculation, and billing formulas do not change.
   flag only if a real deployment boundary requires it), default off, with a scoped pilot,
   comparison criteria, and a rollback that preserves created Helper #2 evidence and never
   moves claimed units back to the primary foreman.
+
+### Foreman Notes and colour carry-over - GF pilot (Phase 15)
+
+- [x] **FN-01**: A scope switch (`off` / `pilot` / `all`, default `pilot`) controls Foreman Notes
+  rendering. With the switch `off`, and for every non-pilot group, workbook output stays
+  cell-identical and the change-detection hash stays byte-identical to the BASE golden record
+  (D-15-01).
+
+- [x] **FN-02**: The pilot is selected by a separate comma-separated General Foreman allowlist
+  setting with NO name default in code (empty default = zero pilot groups, fail-closed, logged
+  as a count only). The three pilot GFs (aliases GF-1, GF-2, GF-3) are supplied only via the
+  local `.env` for the dry run and a GitHub Actions repository secret at rollout - public-repo
+  identifier rule, living ledger `[2026-08-27 21:10]` / `[2026-08-28 18:45]` (D-15-02).
+
+- [x] **FN-03**: The General Foreman is resolved once per run from the `General Foreman` column
+  on TARGET_SHEET_ID by `Work Request #`, case/whitespace-insensitive, and fails closed (no
+  pilot rendering) on NA, blank, miss, read failure, ambiguity, or title mismatch
+  (D-15-04/05).
+
+- [x] **FN-04**: `Foreman Notes` is mapped by discovery behind a mapping-schema marker bump and
+  is identical on full-read and delta-read rows (D-15-08).
+
+- [x] **FN-05**: Pilot workbooks render column I `Foreman Notes` per CU row, the day header
+  spans A:I, and the TOTAL row fills column I, all through `safe_merge_cells` (D-15-06).
+
+- [x] **FN-06**: Pilot workbooks use a landscape fit-to-width print setup; `oddFooter.right.text`
+  is never written (D-15-07).
+
+- [x] **FN-07**: Colour carry-over copies fill and font colour only, with per-slot precedence
+  cell conditional > row conditional > cell static > row static, and fails closed to plain
+  `BODY_FONT` when a colour cannot be resolved (D-15-09/10, live probe).
+
+- [x] **FN-08**: A pilot-gated `NOTES_FP` meta token enters the group hash; the non-pilot hash
+  stays byte-identical (D-15-11).
+
+- [x] **FN-09**: A pilot-gated notes component enters `row_group_hash_fingerprint` and the
+  globals fingerprint, with a coverage test and full-read vs delta-read parity (D-15-11).
+
+- [x] **FN-10**: Colour-only edits never trigger regeneration (D-15-12).
+
+- [x] **FN-11**: Pilot rendering runs only on a `TEST_MODE` dry run with every
+  `pipeline_memory` write path disabled, or when `FOREMAN_NOTES_UPLOAD` is on; `SKIP_UPLOAD`
+  alone keeps the effective scope `off`; a dry run never persists pilot-flavoured state to
+  `pipeline_memory`; `SKIP_UPLOAD` / `TEST_MODE` semantics are unchanged (D-15-03).
+
+- [x] **FN-12**: Every output path - primary, Helper, Helper #2, VAC crew, and the subcontractor
+  variants - gets the same treatment through the single `generate_excel`.
+
+- [ ] **FN-13**: Merge of Phase 15 is gated on Phase 11 closure (D-15-13).
+  Gate condition met 2026-10-30: plan 11-15's billing-impact check passed and the parity
+  reading is recorded in `11-VERIFICATION.md`. FN-13 itself closes at merge.
 
 ## v2 / Future Requirements
 
@@ -444,9 +545,9 @@ Which phases cover which requirements.
 | OWN-02 | Phase 12 | Complete |
 | OWN-03 | Phase 12 | Complete |
 | OWN-04 | Phase 12 | Complete |
-| AUD-01 | Phase 13 | Pending |
+| AUD-01 | Phase 13 | Complete |
 | AUD-02 | Phase 13 | Pending |
-| AUD-03 | Phase 13 | Pending |
+| AUD-03 | Phase 13 | Pending (v1 SQL views only; Excel/portal surface deferred, D-07 — 2026-10-29) |
 | HLP-01 | Phase 14 | Complete |
 | HLP-02 | Phase 14 | Complete |
 | HLP-03 | Phase 14 | Complete |
@@ -454,6 +555,19 @@ Which phases cover which requirements.
 | HLP-05 | Phase 14 | Complete |
 | HLP-06 | Phase 14 | Complete (14-12 closed O-14-B; D-14-13-VERIFIED 2026-09-09) |
 | HLP-07 | Phase 14 | Complete |
+| FN-01 | Phase 15 | Complete |
+| FN-02 | Phase 15 | Complete |
+| FN-03 | Phase 15 | Complete |
+| FN-04 | Phase 15 | Complete |
+| FN-05 | Phase 15 | Complete |
+| FN-06 | Phase 15 | Complete |
+| FN-07 | Phase 15 | Complete |
+| FN-08 | Phase 15 | Complete |
+| FN-09 | Phase 15 | Complete |
+| FN-10 | Phase 15 | Complete |
+| FN-11 | Phase 15 | Complete |
+| FN-12 | Phase 15 | Complete |
+| FN-13 | Phase 15 | Pending |
 
 **Coverage:**
 
@@ -461,7 +575,8 @@ Which phases cover which requirements.
 - v1.2 requirements: 6 total — mapped to phases: 6 (Phase 08: 6); unmapped: 0 ✓
 - v1.4 requirements: 16 total — mapped to phases: 16 (Phase 10: 4, Phase 11: 5, Phase 12: 4, Phase 13: 3); unmapped: 0 ✓ (DRAFT — Phase 10 pending spec §8 decisions)
 - v1.4 Foreman Helper #2 (HLP-01..07, Phase 14): 7 total — mapped to phases: 7 (Phase 14: 7); unmapped: 0 ✓ — 7 Complete (HLP-06 closed by 14-12, D-14-13-VERIFIED, after PR #389 `ba6eeaf`)
+- v1.4 Foreman Notes (FN-01..13, Phase 15): 13 total - mapped to phases: 13 (Phase 15: 13); unmapped: 0
 
 ---
 *Requirements defined: 2026-05-29*
-*Last updated: 2026-09-10 — OWN-01..04 Complete (Phase 12 closed; D-12-A/C/E scope notes) · 2026-09-09 (HLP-01..07 Complete) · 2026-08-24 — appended v1.4 MEM-01..04 / INC-01..05 / OWN-01..04 / AUD-01..03 (Supabase Run Memory), mapped to Phases 10–13; merged from `.planning/milestones/v1.4-REQUIREMENTS.md` so plan-phase's requirements-coverage gate can see them; 2026-09-08 — HLP-01..07 (Foreman Helper #2, Phase 14) HLP-01..07 Complete (HLP-06 closed by 14-12 on 2026-09-09, D-14-13-VERIFIED).*
+*Last updated: 2026-10-29 — AUD-03 reverted to Pending (PR #435: v1 shipped SQL views only; visual surface deferred) · 2026-09-10 — OWN-01..04 Complete (Phase 12 closed; D-12-A/C/E scope notes) · 2026-09-09 (HLP-01..07 Complete) · 2026-08-24 — appended v1.4 MEM-01..04 / INC-01..05 / OWN-01..04 / AUD-01..03 (Supabase Run Memory), mapped to Phases 10–13; merged from `.planning/milestones/v1.4-REQUIREMENTS.md` so plan-phase's requirements-coverage gate can see them; 2026-09-08 — HLP-01..07 (Foreman Helper #2, Phase 14) HLP-01..07 Complete (HLP-06 closed by 14-12 on 2026-09-09, D-14-13-VERIFIED).*

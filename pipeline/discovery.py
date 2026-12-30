@@ -37,6 +37,7 @@ from typing import Any
 
 import sentry_sdk
 
+from pipeline import foreman_notes as _fn
 from pipeline.config import (
     PARALLEL_WORKERS_DISCOVERY,
     _parse_sheet_ids,
@@ -44,8 +45,13 @@ from pipeline.config import (
 from pipeline.observability import (
     sentry_add_breadcrumb,
     sentry_capture_sheet_drop,
+    sentry_capture_sheet_over_cell_limit,
 )
-from pipeline.retry import smartsheet_call_with_retry
+from pipeline.retry import (
+    CELL_LIMIT,
+    is_cell_limit_error,
+    smartsheet_call_with_retry,
+)
 from pipeline_memory.reader import get_sheet_watermarks
 
 logger = logging.getLogger(__name__)
@@ -69,7 +75,15 @@ _FOLDER_DISCOVERED_ORIG_IDS: set[int] = set()
 # current value and the sheet is admitted again on the next run.
 # Bumping this constant is the mechanism a future synonym addition uses
 # to force exactly one more revalidation across every sheet.
-MAPPING_SCHEMA_MARKER = "helper2-v1"
+#
+# Phase 15 (D-15-08): the ``+fn1`` suffix is appended by
+# ``foreman_notes.mapping_schema_marker`` ONLY when the Phase 15 effective
+# scope is not off (the 'Foreman Notes' synonym is then active). With the
+# scope off the marker is exactly ``helper2-v1``, so off-state stored
+# mappings stay admissible and production behaviour is unchanged; with it
+# on, a sheet whose stored mapping lacks the notes column takes one full
+# validation instead of being admitted from cache.
+MAPPING_SCHEMA_MARKER = _fn.mapping_schema_marker("helper2-v1")
 
 # Phase 14 Plan 13 (O-14-E): the sheet ids ADMITTED from the discovery
 # skip index on the most recent ``discover_source_sheets`` call -- i.e. the
@@ -193,6 +207,60 @@ def discover_folder_sheets(client, folder_ids: list[int], label: str) -> set[int
 
 def _title(t):
     return (t or "").strip().lower()
+
+
+# Share of Smartsheet's cell limit at which discovery starts warning.
+_CELL_CAPACITY_WARN_RATIO = 0.90
+
+
+def _warn_sheet_cell_capacity(
+    sid: Any, sheet: Any, *, paged: bool = False,
+) -> None:
+    """Log a WARNING when a source sheet nears or passes the cell limit.
+
+    Cells are rows x columns, counted empty or not. Past
+    ``CELL_LIMIT`` Smartsheet refuses unpaged reads (the 2026-12
+    outage), so operators need the warning before that point. Uses
+    only ``total_row_count`` and the column count from the validation
+    response already in hand: no extra API call, no row data. A
+    response without usable counts logs nothing. ``paged`` says the
+    validation read needed the paged fallback; only then does the
+    over-limit line say the sheet is read in pages.
+    """
+    total_rows = getattr(sheet, 'total_row_count', None)
+    try:
+        column_count = len(sheet.columns)
+    except (AttributeError, TypeError):
+        return
+    if (
+        not isinstance(total_rows, int)
+        or isinstance(total_rows, bool)
+        or column_count <= 0
+    ):
+        return
+    cells = total_rows * column_count
+    if cells < CELL_LIMIT * _CELL_CAPACITY_WARN_RATIO:
+        return
+    name = getattr(sheet, 'name', None) or 'unknown'
+    share = cells / CELL_LIMIT
+    detail = (
+        f"{name} (ID {sid}): {total_rows:,} rows x {column_count} "
+        f"columns = {cells:,} cells, {share:.1%} of Smartsheet's "
+        f"{CELL_LIMIT:,}-cell limit"
+    )
+    if cells > CELL_LIMIT:
+        how = (
+            "Read in pages this run; archive" if paged else "Archive"
+        )
+        logging.warning(
+            f"🧱 Sheet over cell limit: {detail}. {how} rows or "
+            "delete unused columns on the sheet."
+        )
+    else:
+        logging.warning(
+            f"🧱 Sheet near cell limit: {detail}. Archive rows or "
+            "delete unused columns before it is reached."
+        )
 
 
 def _normalize_column_title_for_vac_crew(t):
@@ -534,10 +602,30 @@ def discover_source_sheets(client):
             # RESILIENCE FIX: retry transient API errors (residual 4000, server
             # timeout, network drop) so a single blip does not silently drop a
             # whole source sheet (and its billing rows). Bounded backoff.
-            sheet = smartsheet_call_with_retry(
-                client.Sheets.get_sheet, sid, row_numbers=list(range(1, 4)),
-                label=f"validate sheet {sid}",
-            )
+            _paged_validation = False
+            try:
+                sheet = smartsheet_call_with_retry(
+                    client.Sheets.get_sheet, sid,
+                    row_numbers=list(range(1, 4)),
+                    label=f"validate sheet {sid}",
+                )
+            except Exception as _limit_exc:
+                # 2026-12 outage: a sheet over Smartsheet's cell limit
+                # answers this unpaged read with API 5732, which made
+                # the fail-closed guard below abort every run. The same
+                # three rows are still served by a PAGED read, so use
+                # that instead of dropping the sheet. Any other error
+                # takes the unchanged failure path.
+                if not is_cell_limit_error(_limit_exc):
+                    raise
+                sheet = smartsheet_call_with_retry(
+                    client.Sheets.get_sheet, sid, page_size=3, page=1,
+                    label=f"validate sheet {sid} (paged, over cell limit)",
+                )
+                _paged_validation = True
+                sentry_capture_sheet_over_cell_limit(sid, "discovery")
+            _warn_sheet_cell_capacity(
+                sid, sheet, paged=_paged_validation)
             cols = sheet.columns
             mapping = {}
             by_title = { _title(c.title): c for c in cols }
@@ -647,6 +735,10 @@ def discover_source_sheets(client):
                 'Helper #2 Job [#]':'Helper #2 Job #',   # bracket form -> canonical
                 'Foreman Helper #2 Email':'Foreman Helper #2 Email',
             }
+            # Phase 15 (D-15-08): Foreman Notes column, exact title, only
+            # when the effective scope is not off.
+            if _fn.mapping_enabled():
+                synonyms[_fn.NOTES_KEY] = _fn.NOTES_KEY
             # COLUMN MAPPING DEBUG: Log all column titles to verify helper and VAC Crew columns
             helper_columns_found = []
             vac_crew_columns_found = []

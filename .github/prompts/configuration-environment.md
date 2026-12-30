@@ -16,6 +16,13 @@ re-exported by the `generate_weekly_pdfs.py` facade). Env var NAMES only — nev
   sheet with all six Helper #2 columns mapped. Wired into the workflow `env:` block as
   `${{ vars.HELPER2_ENABLED || '0' }}` (`D-14-14-ENABLE`): the repo variable `HELPER2_ENABLED` is the
   on/off switch for scheduled runs — see `website/docs/runbook/foreman-helper-2.md`.
+- `AUDIT_MEMORY_ENABLED` (default `'0'`, truthy `1`/`true`/`yes`/`on`) — Phase 13 default-off flag;
+  ships dormant. Gates only whether the three WR-scoped findings `audit_billing_changes.py` already
+  computes are also persisted into `pipeline_memory.audit_finding` / `audit_finding_event` via
+  `pipeline_memory.upsert_audit_findings`. Independent of `RUN_MEMORY_WRITE_ENABLED` and
+  `RUN_MEMORY_INCREMENTAL_ENABLED` — none of the three implies another. Fail-open on its own
+  `audit_finding_upsert` circuit-breaker op; never changes the audit engine's output, `risk_level`,
+  Excel generation, uploads, or exit code — see `website/docs/runbook/operations.md`.
 - `TEST_MODE`, `FORCE_GENERATION`, `WR_FILTER` (comma list), `MAX_GROUPS`
 - `RESET_HASH_HISTORY=true` for full CI regeneration — forces the `pipeline_memory.group_state`-backed
   change detection to treat every group as changed (D-02 trigger 5)
@@ -27,11 +34,71 @@ re-exported by the `generate_weekly_pdfs.py` facade). Env var NAMES only — nev
 - **Time-budget family (GitHub Actions only):** `TIME_BUDGET_MINUTES` — session graceful-stop budget,
   default `0` (disabled) locally; the weekly workflow sets `165` and must stay strictly below the job's
   `timeout-minutes` (`180`). Schedule and timeout history: `docs/ai/architecture.md` § Runtime.
+  The budget covers generation + uploads + the post-upload hash flush (2026-12-21):
+  `UPLOAD_RESERVE_FILES_PER_MINUTE` (default `50`) is the combined planning rate for all per-file work
+  after generation (upload + hash save + the workflow's "Publish artifacts to Supabase" step), not the
+  raw upload speed; one 2026-12-21 run measured ~1.0 s per file (~60/min). `UPLOAD_RESERVE_BASE_MINUTES`
+  (default `3`) is fixed slack on top. The group loop stops at `elapsed + base + files / rate >= budget`, files = files generated this run
+  (or upload legs, whichever is larger);
+  no upload starts after the upload deadline = the time budget minus a hash-save allowance for the
+  queued files (0.25 s per file, `pipeline.upload.HASH_SAVE_SECONDS_PER_FILE`) and minus a publish allowance
+  for the "Publish artifacts to Supabase" step (`max(0, publish files × 0.5 s − 8 min)`,
+  `PUBLISH_SECONDS_PER_FILE` / `PUBLISH_CUSHION_CREDIT_MINUTES`; publish files counted like the reserve
+  files; 0 below 960; the credit is coupled to the 180/165 gap; planning figure from one run; the Python
+  tail is not bounded; the workflow limits the publish step to the time the job has left,
+  `scripts/publish_time_limit.py`) (it is `deferred`: nothing touched, hash
+  not advanced; picked up next run only if its data changed or its attachment is missing, so re-run a
+  forced regeneration for deferred and unreached groups). `UPLOAD_RESERVE_FILES_PER_MINUTE=0` disables
+  both (legacy). Invalid / negative values fall back to the default with a warning. In production both
+  are set through repository variables of the same names, which the weekly workflow passes through
+  (unset = code default).
 - Debug flags: `QUIET_LOGGING`, `PER_CELL_DEBUG_ENABLED`, `FILTER_DIAGNOSTICS`, `FOREMAN_DIAGNOSTICS`,
   `LOG_UNKNOWN_COLUMNS`, `DEBUG_SAMPLE_ROWS`
 - Sentry Logs gate: `SENTRY_ENABLE_LOGS` (default `false`). Keep off by default because INFO-path logs
   can embed row PII; the `before_send_log` sanitizer in `pipeline/observability.py` is the
   defense-in-depth backstop.
+
+**Foreman Notes + colour pilot (Phase 15, default-safe: production stays unchanged).** Owner: the Python
+billing pipeline (`pipeline/foreman_notes.py`); operator page: `website/docs/runbook/foreman-notes-pilot.md`.
+A pilot General Foreman (GF) workbook gains a `Foreman Notes` column I and the Smartsheet fill/font colours
+on the Smartsheet-sourced cells; every other workbook is cell-identical to today's.
+- `FOREMAN_NOTES_SCOPE` ∈ {`off`, `pilot`, `all`} (default `pilot`; any other value is treated as `off`
+  with one WARNING). This is the CONFIGURED scope; the EFFECTIVE scope is resolved as below.
+- `FOREMAN_NOTES_PILOT_GFS` — comma-separated General Foreman allowlist, matched case- and
+  whitespace-insensitively; a name that itself contains a comma is unsupported. The code default is
+  EMPTY (zero pilot groups, fail-closed). The value is set in env / a repository secret and is never
+  written into this repository: the operator's local `.env` for the dry run (loaded by the facade's
+  `load_dotenv()`, never committed), the GitHub Actions repository secret `FOREMAN_NOTES_PILOT_GFS`
+  at rollout (a secret, not a variable, so the names are masked in this public repo's run logs).
+- `FOREMAN_NOTES_UPLOAD` (default off; truthy `1`/`true`/`yes`/`on`) — the rollout switch. Pilot output
+  reaches the pre-planned pricing sheet only when this is on.
+- `FOREMAN_NOTES_GF_WR_COLUMN_ID` / `FOREMAN_NOTES_GF_COLUMN_ID` (defaults `5180541294563204` /
+  `2159630534528900`) — the `Work Request #` and `General Foreman` columns of `TARGET_SHEET_ID`. Titles are
+  verified at runtime; a mismatch or any read failure means no pilot groups (fail-closed).
+
+*Effective scope (the rule the code applies).* Invalid configured value -> `off`. `FOREMAN_NOTES_UPLOAD`
+on -> the configured scope. Otherwise a pilot only renders on a `TEST_MODE` run with every pipeline_memory
+write path off; the same `TEST_MODE` run with any of them on falls back to `off` with one WARNING (the
+no-persist guard: a dry run can never persist pilot-flavoured fingerprints, markers or hashes, and its
+files then look like today's, which is correct, not a bug). The write paths counted are
+`SUPABASE_HASH_STORE_WRITE_ENABLED`, `RUN_MEMORY_WRITE_ENABLED` and `AUDIT_MEMORY_ENABLED`.
+`SKIP_UPLOAD` alone never renders pilot output. The production cron (no `TEST_MODE`, upload off) is
+always `off`.
+
+*Dry run (single recipe).* Export the token in your own shell and put the real pilot GF names in
+`FOREMAN_NOTES_PILOT_GFS` in your local `.env`; with it unset there are zero pilot groups. `WR_FILTER` is
+honoured only with `TEST_MODE`:
+
+```bash
+TEST_MODE=true SKIP_UPLOAD=true WR_FILTER=<pilot WR> RUN_MEMORY_WRITE_ENABLED=0 AUDIT_MEMORY_ENABLED=0 SUPABASE_HASH_STORE_WRITE_ENABLED=0 PYTHONUTF8=1 python generate_weekly_pdfs.py
+```
+
+*Rollout and rollback.* Turning `FOREMAN_NOTES_UPLOAD` on in the scheduled cron is a separate, explicitly
+approved workflow env change (not part of Phase 15): it passes the `FOREMAN_NOTES_PILOT_GFS`
+repository secret (created 2026-10-29) to the job env as `${{ secrets.FOREMAN_NOTES_PILOT_GFS }}`. Enabling re-sends every pilot GF file once (notes-only
+edits then re-send; colour-only edits never do) and makes every source sheet take one full validation
+(mapping marker `helper2-v1+fn1`). Rollback: `FOREMAN_NOTES_SCOPE=off` (or switch the upload variable
+off); the next run re-validates once and pilot files regenerate in today's shape.
 
 **Retired / no-op (Phase 11 Plan 08, INC-05 — setting them has no effect):** `USE_DISCOVERY_CACHE`,
 `DISCOVERY_CACHE_TTL_MIN`, `HASH_HISTORY_PATH`, `ATTACHMENT_PREFETCH_MAX_MINUTES`,

@@ -56,7 +56,7 @@ the OPEN QUESTION decisions the first time.
 | File | Canonical for | Cap / freshness | Must NOT contain | Refreshed by |
 |---|---|---|---|---|
 | `CLAUDE.md` | Rules, guardrails, pointers, validation commands | ≤ 150 lines | Status, history, env-var catalogs, cron tables, architecture prose (→ `docs/ai/`, `.github/prompts/`) | This skill (step 3) |
-| `.claude/rules/*.md` | Always-loaded invariants (pointer style) | each ≤ 60 lines | Second copies of CLAUDE.md text | Bootstrap / this skill |
+| `.claude/rules/*.md` | Invariants in pointer style; loads every turn unless `paths:`-scoped | each ≤ 60 lines | Second copies of CLAUDE.md text | Bootstrap / this skill |
 | `.claude/context-map.md` | Read order + where knowledge lives | ≤ 80 lines | Status | This skill (step 6) |
 | `.claude/project-state.md` | Current status block only (overwrite in place) | ≤ 120 lines | History (→ ledger) | Every session close; cut in step 4 |
 | `.planning/PROJECT.md` / `STATE.md` / `ROADMAP.md` | GSD planning truth, decisions table | GSD-managed | Hand edits outside GSD verbs | `/gsd-core:health`, phase/milestone verbs |
@@ -143,7 +143,7 @@ never push to `master`; `haiku-verifier` checks the pointer list; Opus reviewer 
   in a rule or `docs/ai/` before the CLAUDE.md line goes.
 - Never `/init` over CLAUDE.md. Never hand-edit a mirror. Never delete ledger history.
 - Show the diff for every existing file before rewriting it.
-- `.claude/rules/*.md` auto-load into every context: keep them pointer-sized.
+- `.claude/rules/*.md` load every turn unless `paths:`-scoped: keep them pointer-sized.
 - Harness boundary: `AGENTS.md`/`.codex/` are foreign; no Codex invocation to sync them, and no
   ClaudeOS write to `AGENTS.md` at all (the hook denies it — hand the freeze header to Juan).
 - GSD files change only through GSD verbs (`health`, `phase`, `complete-milestone`).

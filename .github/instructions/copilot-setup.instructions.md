@@ -28,7 +28,7 @@ This repository is a **production billing automation system** that generates wee
 - `SMARTSHEET_API_TOKEN`, `SENTRY_DSN`, `AUDIT_SHEET_ID`, `TARGET_SHEET_ID` (default: 5723337641643908)
 
 **Performance Tuning:**
-- `USE_DISCOVERY_CACHE` (default: true), `DISCOVERY_CACHE_TTL_MIN` (60), `EXTENDED_CHANGE_DETECTION` (true)
+- `EXTENDED_CHANGE_DETECTION` (true). `USE_DISCOVERY_CACHE` and `DISCOVERY_CACHE_TTL_MIN` are retired no-ops.
 - `MAX_GROUPS`, `WR_FILTER` (comma list), `QUIET_LOGGING`, `SKIP_CELL_HISTORY`
 
 **Debug Controls:**
@@ -105,7 +105,7 @@ WR_FILTER = [w.strip() for w in os.getenv('WR_FILTER','').split(',') if w.strip(
 **Sheet Discovery Pattern:**
 - Hardcoded `base_sheet_ids` list (12 sheets)
 - Column synonym mapping: 'Weekly Reference Logged Date' required, others flexible
-- Caching with TTL (60min default) in `generated_docs/discovery_cache.json`
+- No local discovery cache; cross-run sheet identity lives in `pipeline_memory.sheet_registry`
 - Strict validation: skip sheets missing required date column
 
 **File Naming Convention:**
@@ -221,9 +221,8 @@ MAX_GROUPS=50 REGEN_WEEKS=081725,082425 RESET_WR_LIST=WR123,WR456
 **Runtime Artifacts:**
 - `generated_docs/` - Output directory (safe to clear)
   - `WR_*.xlsx` - Generated Excel files
-  - `discovery_cache.json` - Sheet discovery cache (60min TTL)
   - `audit_state.json` - Audit system state
-  - `hash_history.json` - Change detection history
+  - Change-detection state is not stored here: it lives in Supabase (`billing_audit.group_content_hash`, with `pipeline_memory.group_state` as the fallback)
 
 **Key Constants:**
 - Base sheet IDs: 12 hardcoded Smartsheet IDs

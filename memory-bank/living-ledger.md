@@ -9678,3 +9678,652 @@ the candidate, never narrow it, and the unmodified hash-skip gate then skips the
 exactly as the full run does. Full suite green (2426 passed / 1 skipped / 610 subtests, zero
 regressions). The fresh ≥5 consecutive-pass `production_frequent` streak this fix requires before any
 future flag-flip decision remains owner-gated in plan 11-10.
+
+## [2026-10-29 10:45] Instruction-file alignment run 2; GitNexus index added (docs-only)
+
+`/global-project-bootstrap` found the repo fully bootstrapped, and its Step 0 drift check found
+`CLAUDE.md` at 152 lines (cap 150) and a stale `.github/copilot-instructions.md`. Moves:
+`CLAUDE.md` header compressed (provenance line kept, the ledger pointer kept); the TEST_MODE
+two-line validation comment folded into one line with its warning intact ("blank the token or
+TEST_MODE reads every sheet LIVE"); the duplicate status/navigation pointer in "Second-brain
+write-back" now points at "Where to read next", which already lists both. No guardrail text
+removed: every guardrail keyword still greps to `CLAUDE.md`. 152 → 150 lines. The Copilot mirror
+was regenerated from the trimmed file and now carries three guardrails added after 2026-09-02
+(attachment identity from `group_state` with per-row fallback, the `sheet_registry` +
+`helper2-v1` validation-skip conditions, the Sentry `before_send_log` backstop).
+
+Not done, owner-visible: `AGENTS.md` is still unfrozen (367 lines; harness-boundary hook blocks
+ClaudeOS writes, so the Step 3.4 `FROZEN MIRROR` header is a hand step for Juan, although
+`docs/AI_CONTEXT_RESUME.md` already calls it frozen). `.claude/rules/documentation-maintenance.md`
+(65) and `.claude/rules/smartsheet-python-optimization.md` (108) exceed the 60-line rule cap and
+auto-load everywhere; trimming them is owner-controlled policy, so they are left for a decision.
+`/gsd-core:docs-update` (`docs/ai/*` last verified 2026-09-02) was deferred to Phase 11 close.
+`plan/phase-13` and `master` carry divergent `.planning/STATE.md` (phase 11 executing vs phase 13
+planning); this run touched no `.planning/` file. GitNexus 1.6.12 index built with
+`analyze --index-only` (no `CLAUDE.md`/`AGENTS.md`/skill injection; `.gitnexus/` is excluded via
+`.git/info/exclude`, so nothing tracked changed): 8,900 nodes, 18,194 edges, 326 flows.
+
+## [2026-10-29 12:30] docs/ai implementation truth re-verified against master (scoped `/gsd-core:docs-update`)
+
+Owner chose a scoped run over the full `/gsd-core:docs-update` (which would have spawned ~48 agents,
+created `docs/ARCHITECTURE.md` / `CONFIGURATION.md` / `TESTING.md` duplicating `docs/ai/*`, and does
+not touch `.planning/STATE.md`, so it cannot clear the W011/W024 health warnings). gsd-doc-verifier
+first pass: `architecture` 66/70, `implementation-truth` 75/94, `safe-commands` 42/48, `known-bugs`
+11/21, `decisions` 19/22, `README.md` 66/66. Real status corrections: CR-01 (`_is_sentinel_identifier`
+now an `_SANITIZED_ERROR_IDENTIFIERS` allowlist, `pipeline/cleanup.py:98/116`, commit `1f159bc` #388)
+and WR-01 (`AttachmentParentType` import now function-local, `pipeline/orchestrate.py` ~1352) are
+FIXED, not open; OWN-01/03/04 complete; D-12-A ladder as implemented is `observed_in_week →
+backfill_artifacts → backfill_hash_history → backfill_cell_history → sentinel` (`operator` is a
+provenance tag). Everything else was drift: Phase 14 moved line anchors, and the 2026-09-02
+`CLAUDE.md` trim renamed the section headings `docs/ai/*` cited. Fixes were surgical (no
+restructure); the re-verify pass found 6 residual items (1 introduced by the fix round), all fixed
+and grep-checked; every `CLAUDE.md "…"` citation now resolves to a real heading. Follow-ups:
+`architecture.md` (142), `implementation-truth.md` (138), `safe-commands.md` (133) exceed the
+130-line `docs/ai` cap; `portal-v2/README.md` still documents a Vite `/api` proxy that
+`vite.config.ts` no longer has.
+
+## [2026-10-29 15:10] Phase 11 gap closure G-11-37 (plans 11-11, 11-12, 11-13): the shadow-parity streak was being reset by runs that were not true candidate-selector failures. Live trigger: cancelled run 40751825583, then manual run 40757294483 regenerated ~12 groups against 4 affected pairs.
+**Mechanism A (11-11): the `row_state.content_hash` domain was narrower than the group-hash domain.** Group KEYS derive from `Foreman Assigned?` and the helper / VAC raw columns, and `calculate_data_hash` also reads Dept #, Scope, Customer Name, Job #, Work Order #, CU Description, Unit of Measure, Area and raw Quantity / Snapshot text, none of which were in `HASH_FIELDS`, so an edit to them regenerated a group without moving a row hash. Fix: `pipeline/memory_candidate.py::row_group_hash_fingerprint` is stamped on each row as `__mem_group_fp` and folded into `content_hash` via the writer's hash-only fields (never stored or sent; no DDL; `HASH_FIELDS` stays pinned to the RPC contract). Derived double-underscore keys are excluded and covered through their raw source columns because the delta-read path attaches none of them (mode invariance). Expect a one-time re-key of `row_state` on deploy with no Excel / upload effect; an AST drift test fails when grouping or change-detection reads a key outside the covered sets.
+**Mechanism B (11-12): regeneration debt.** `row_state` advances during the memory write, before uploads, and the affected set is "changed this run" only, so groups stranded by a cancelled, timed-out or partly failed run fell out of the next candidate. Debt rides `run_ledger.notes` (no DDL): `regen_pending_pairs` is a mid-run UPDATE-by-run_id note, replaced at finish by `regen_debt_pairs`, reduced newest-first back to the last `success` row (`regen_debt_from_ledger_rows`). Debt that cannot be established (legacy rows, overflow past 5000 pairs, killed before the note, read failure) is UNKNOWN: the shadow verdict is `skipped` (`regen_debt_unknown`) and the incremental path resolves to full before any read or write, so scope only widens. The first post-deploy run has unknown debt and is therefore `skipped` once.
+**Shadow fallback modelling (11-13, owner decision 2026-10-29 by Juan, recorded as a D-09 amendment in 11-CONTEXT.md).** Q1 yes: a run whose previous run_ledger row is unfinished or not `success` (D-02 trigger 6) is `skipped` (`would_fallback_full:trigger6`); triggers 4 (empty watermark map) and 5 (operator flag) are modelled the same way, and trigger 7 is never modelled. Q2: `manual` runs with `streak_eligible` true keep counting (the 2026-08-29 amendment stands; the streak reader is unchanged). A change since the previous successful run in the group-hash GLOBALS (`EXTENDED_CHANGE_DETECTION`, `RATE_CUTOFF_DATE`, contract and subcontractor rates fingerprints, tracked as `notes.group_hash_globals_fp`) is `skipped` (`would_fallback_full:group_hash_globals_changed`; unknown -> `group_hash_globals_unknown`). `skipped` neither counts nor resets, and a comparison against a path that would not execute is never a pass or a fail. The first post-deploy run has no prior fingerprint, so it is `skipped` too.
+**Open blocker (todo `2026-10-29-inc02-incremental-globals-fallback-trigger.md`).** The REAL incremental path has no globals-change full fallback; the rates fingerprint is final only after `get_all_source_rows` rebinds it, so a pre-PHASE-2 trigger needs an owner-approved change to rate-load timing (pricing / fetch territory). `RUN_MEMORY_INCREMENTAL_ENABLED` MUST NOT be defaulted ON while it is open; it stayed OFF throughout.
+**Classes that can STILL produce a `fail` and reset the streak:** (a) an attachment deleted outside the pipeline (stored hash equals computed hash, the group regenerates for the missing attachment; 11-12 tags it `only_in_actual_attachment_repair` but the verdict is unchanged); (b) a group re-keyed by a `billing_audit` claim-attribution change with no row edit (outside the row domain, the 11-11 residual); (c) a WR move on a row, until plan 11-14 is applied live. Rate / config global changes and post-interruption runs are `skipped`, not fails.
+
+## [2026-10-29 21:05] Phase 11 gap closure G-11-37 mechanism C (plan 11-14): `upsert_rows_bulk` now also returns a row's PRIOR (wr, week_ending) pair when its Work Request # changed.
+**Why:** the RPC returned (new wr, prior week) for a moved row, never (prior wr, prior week), so a WR edit on a row missed the OLD WR's group in the D-04 candidate (diagnosed from the RPC body; not observed in the cited runs).
+**Change (owner-approved ADDITIVE, Juan 2026-10-29; D-04 amended in 11-CONTEXT.md):** one new `prior_wr` column in the `prior`/`changed` CTEs and one new `UNION` branch; insert-only diff of `pipeline_memory/schema.sql` (the `test_schema_changes_are_additive_only` tripwire stays the guard), both legacy return branches kept, signature / `SET search_path = ''` / grants / every column list unchanged, no table DDL. The returned set is a strict superset, so scope can only widen (T-11-18 direction); `row_state` / `row_event` writes and `content_hash` are untouched, so applying it triggers no Excel regeneration or upload.
+**Applied live 2026-10-29 20:54:14Z** (Supabase migration 20261029205414, project poeyztlmsawfoqlanucc) only after the owner reviewed the exact FORWARD SQL and replied apply-now; read-only post-apply check: live function md5 (comments + whitespace stripped) equals the repo FORWARD block, service_role EXECUTE kept, search_path pinned, no new security advisor finding.
+**Rollback:** `pipeline_memory/upsert_rows_bulk_prior_pair_migration.sql` ROLLBACK section, equal by contract test to the verbatim pre-change body `tests/fixtures/incremental/upsert_rows_bulk_pre_g1137.sql`; seconds, no data migration.
+**Durable rule:** a protected RPC change ships as repo-first (snapshot fixture + RED contract test before the edit), insert-only, with a verbatim rollback pinned by test, and the live apply is gated on showing the owner the exact SQL.
+
+## [2026-10-29 23:59] PR #435 bot round: audit memory skips incomplete reads, deletion pairs noted early, acknowledge_finding grant (repo only).
+**Audit memory:** a full run whose source read failed or was partial now persists and closes nothing (like an incremental run), because a missing sheet can hold rows of any WR and a WR-pooled `price_variance_anomaly` or a resolved week could be false. The rate-sanity counter `findings_skipped_multi_week` is renamed `findings_rate_week_ambiguous` (the finding is kept with `week_ending=None`) and is now in the per-run counters line.
+**Regen debt:** the deep run re-notes `regen_pending_pairs` with the deletion-reconciliation pairs right after `mark_rows_deleted`, so a run killed after reconciliation no longer loses them. At finish, a group regenerated outside the candidate set whose upload was attempted but not confirmed is carried as debt.
+**`acknowledge_finding` EXECUTE:** live read-back 2026-10-29 shows owner-only EXECUTE (service_role false). schema.sql now GRANTs service_role; `pipeline_memory/acknowledge_finding_grant_migration.sql` is **NOT APPLIED** and needs the owner's go-ahead on its FORWARD SQL. The SQL editor (postgres) path works either way.
+
+## [2026-10-30 07:20] Phase 11 G-11-37 closed: the first post-merge run passed the billing-impact check (plan 11-15).
+Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, against 7 and 10 in the two prior runs. Every regenerated group came from new rows, and the one-time `row_state` re-key regenerated nothing (3,520 groups skipped as unchanged). Per D-09 as amended by PR #435, Phase 11 closes on this one run. The as-is streak reading (0, stopped at pre-fix run 40757294483.1) is an observation, not a gate. Evidence: `11-VERIFICATION.md` `#### G-11-37 Post-Deploy Observation`. `RUN_MEMORY_INCREMENTAL_ENABLED` stays OFF; that flip is still blocked by the globals-fallback todo. This unblocks the Phase 15 merge gate D-15-13 (PR #437).
+
+## [2026-10-30 07:30] acknowledge_finding grant applied live; regeneration debt carries every unconfirmed group.
+**Grant:** the owner approved it, and `pipeline_memory/acknowledge_finding_grant_migration.sql` FORWARD was applied 2026-10-30 (Supabase migration `acknowledge_finding_grant`, project poeyztlmsawfoqlanucc). Read-only check afterwards: service_role EXECUTE true, anon / authenticated false, proacl `{postgres=X/postgres,service_role=X/postgres}`. The migration header now records APPLIED.
+**Regen debt (PR #435 Codex follow-up):** at finish, every group this run built but did not confirm is carried, inside the candidate set or not: a failed upload, a generation error, or a group the time budget never reached. That covers attachment-repair and group-hash-globals regenerations. Groups quarantined for a sanitized-WR collision add no new debt, and they are recorded before the group loop so a time-budget stop cannot miss them (`_quarantined_group_keys`). They never clear a pair (owner decision on PR #439, which rejected counting them as confirmed): a pending pair leaves the debt only on a proven outcome, so a quarantined pair stays carried until the source fix regenerates it, and no special run is needed afterwards. The collision scan now runs before the incremental filter and `MAX_GROUPS`. Open gate QUAR-01 in `docs/ai/known-bugs.md` (a colliding raw WR on a sheet the incremental run did not read) must close before `RUN_MEMORY_INCREMENTAL_ENABLED` can default on. Scope only widens: more debt means more pairs in the next incremental candidate set, and an overflow past 5000 pairs is UNKNOWN, which resolves to a full run.
+
+## [2026-10-29 23:30] Phase 15: Foreman Notes column and Smartsheet colour carry-over for a pilot set of General Foreman (GF) workbooks (plans 15-01..15-06, branch `feat/phase-15-foreman-notes`).
+**Why:** the owner asked for the existing `Foreman Notes` text and the Smartsheet row colours to appear on pilot GF workbooks (D-15-01..13), without any risk to production billing output: scope is off unless a run is a dry run or the upload switch is on (D-15-01/03), the pilot set is a GF allowlist read from the pre-planned pricing sheet and fail-closed (D-15-04/05), notes go in a new column I (D-15-06/07/08), only fill and font colour are copied (D-15-09/10), a notes-only edit re-sends the pilot file while a colour-only edit does not (D-15-11/12).
+**Change:** new owning module `pipeline/foreman_notes.py`; thin pilot-gated seams in `pipeline/config.py` (`FOREMAN_NOTES_*`), `discovery.py` (mapping synonym and the `+fn1` marker suffix), `change_detection.py` (`NOTES_FP`), `memory_candidate.py` (row fingerprint and globals component), `excel.py` (column I, A:I day header, red TOTAL I, fit-to-width, carried colours) and `orchestrate.py` (run-start GF load, pre-render style attach, `memory_write_blocked` on every pipeline_memory write site). Docs: `.github/prompts/configuration-environment.md`, `docs/ai/architecture.md`, `website/docs/runbook/foreman-notes-pilot.md`, `website/docs/reference/environment.md`, blog entry `2026-10-30-phase-15-foreman-notes-pilot`.
+**Rollback:** `FOREMAN_NOTES_SCOPE=off` (or `FOREMAN_NOTES_UPLOAD` off). Production already defaults to effective scope off, so nothing changes until the upload switch is turned on in a separately approved workflow env change that also passes the `FOREMAN_NOTES_PILOT_GFS` repository secret (created 2026-10-29; a secret so names are masked in public run logs) to the job env. Enabling or disabling re-sends every pilot GF file once and forces one full validation per source sheet (marker `helper2-v1` <-> `helper2-v1+fn1`).
+**Durable rules:** (1) Effective scope: invalid -> off; upload on -> configured; `TEST_MODE` with every write path off -> configured; `TEST_MODE` with any write path on -> off with one WARNING; production cron -> off. `SKIP_UPLOAD` is not an input and never renders pilot output. `AUDIT_MEMORY_ENABLED` counts as a write path (the audit-findings upsert is not `TEST_MODE`-gated). (2) A dry-run pilot never persists state: every pipeline_memory, hash-store and audit-hash write sits behind `memory_write_blocked`, inside its existing gate, and an AST drift test pins the write-site count. (3) Notes reach hashes only through the pilot-gated `NOTES_FP` meta token in `calculate_data_hash` and the fingerprint third element / globals component; `Foreman Notes` must never be added to `_extended_row_fields` or `GROUP_DERIVATION_KEYS` (that would change every group's hash). (4) Colours are never hash, fingerprint or payload inputs. (5) The mapping marker gains `+fn1` only while the effective scope is not off, so each enable or disable forces exactly one revalidation. (6) Notes text, GF names, WR numbers and colour descriptors never reach Sentry or logs (counts only); the allowlist lives in env or the repository secret `FOREMAN_NOTES_PILOT_GFS`, never in the repo or a repository variable (public repo; secrets are masked in logs). (7) Pilot sheets read colours with a lazy, pilot-only `include=format` call; any unparseable descriptor leaves the whole cell plain (fail-closed).
+**Merge gate (D-15-13):** Phase 15 merges only after the Phase 11 plan 11-15 live parity reading closes Phase 11. Known unrelated item: Gate 4 (mypy delta) of `scripts/run_6_gates.sh` fails on a stale `tests/golden/mypy_baseline_count.txt` (70) that predates Phase 15; Phase 15 adds zero mypy errors.
+
+## [2026-10-30 13:50] PR #437 review fixes: Sentry frames, notes bound to rows, parity reading recorded.
+**Sentry:** while the Foreman Notes mapping is active, `before_send` strips frame locals and source context from EVERY event (`_notes_may_be_in_frames`, fails closed). A location list could not hold: any frame with source rows carries the column, including `group_processing` and `main`. With the effective scope off, events keep their locals as before. This rule covers frames only; a note placed in an exception message would still travel, and no code path does that today.
+**Notes hash:** `group_notes_token` now binds each note to `__source_sheet_id` and `__row_id`, and both identity callers use `repr`. Before this, a note moved between rows that tied on identity left the hash unchanged, so the workbook kept it beside the wrong line. Non-pilot and off groups still get `''`, so their hashes are unchanged. The formula has no fingerprint bump, which is safe only because no pilot state has been persisted.
+**Parity (owner-requested reading):** streak 5 at 2026-10-30T18:32:34Z, recorded as-is in `11-VERIFICATION.md`. D-09 as amended by PR #435 closes Phase 11 on one passing billing-impact run, so the streak was never the Phase 15 merge gate; plan 11-15 meets the D-15-13 condition, and FN-13 itself closes at merge. INC-04 still needs its own five-pass evidence before incremental mode.
+**Open (blocks `FOREMAN_NOTES_UPLOAD`):** a failed General Foreman lookup empties `pilot_wrs`, so pilot groups regenerate without notes. Todo `2026-10-30-foreman-notes-gf-lookup-failure-churns-pilot-groups.md`.
+
+## [2026-10-30 21:40] Foreman Notes: hold changed groups when the GF lookup fails; Sentry gap closure.
+**Hold rule (quick 261030-suf, owner decision 2026-10-30, option 1):** a GF lookup failure in an effective pilot scope sets `FnState.gf_failed` (with `gf_fail_reason` `columns_mismatch` / `partial_read` / `exception` / `initialize_failed`, the exception class and a redacted message). While `gf_failed` is True, `main()` holds every group whose fresh hash differs from the stored hash (`_fn.should_hold_group`): no billing-audit freeze, no Excel, no upload. The hold sits right after the no-target gate and before the billing-audit freeze and `generate_excel`. Unchanged non-pilot groups skip exactly as before, including the attachment-missing repair path. Scope off / all, an empty allowlist and a good lookup never enter the branch.
+**Regeneration debt:** held groups are never added to `_mem_confirmed_skip_keys`, so `_regen_debt_finish_kwargs` carries them; they keep their stored hash and attachment and stay in `groups`, so attachment cleanup (Site 2 `valid_wr_weeks`) keeps their file like an unchanged skip. The next good run self-heals with no `RESET_*`.
+**Why hash-based:** nothing durable marks a group as pilot. `group_state` stores only the hash, and the `NOTES_FP=` suffix inside it is one-way, so every pilot group's hash moves when `pilot_wrs` empties. Option 2 (reuse the last known pilot WR set) was rejected and is not built; a persisted marker would need a protected schema change.
+**Approved decisions:** (1) the hold wins over `FORCE_GENERATION` / `REGEN_WEEKS` / `RESET_HASH_HISTORY` / `RESET_WR_LIST`: the stored hash is compared regardless, and forced groups whose hash still matches regenerate as forced; (2) changed and new non-pilot groups wait one run; (3) the attachment-cleanup tolerance stands; (4) the `initialize` outer handler sets `gf_failed` only when the effective scope is pilot and the allowlist is non-empty, otherwise it keeps `FnState()` exactly.
+**WR exception (owner-approved, `docs/DECISIONS.md` 2026-10-30):** Foreman Notes Sentry events may carry WR numbers only inside the structured `foreman_notes` context, set on a forked `sentry_sdk.new_scope()`. `_redact_exception_message` is unchanged for every other event. GF names (counts only) and note text are never sent.
+**Sentry gap closure:** C1 a failed lookup sends `foreman-notes/gf-lookup-failed/<reason>` at initialize, and its breadcrumb reads "gf lookup failed" (warning). C2 `memory_write_blocked` logs its ERROR inside a forked scope tagged `foreman_notes=1`, `memory_kind`, fingerprint `foreman-notes/memory-write-blocked/<kind>`. C3 style-fetch failures are counted per run and sent once as `foreman-notes/style-fetch-failed`. C4 notes-digest failures are counted per function and sent once as `foreman-notes/notes-digest-failed`. C5 run tags `foreman_notes_scope`, `foreman_notes_pilot_wrs` (count) and `gf_lookup` (ok / failed / skipped); `session_summary` gains `foreman_notes` counts only when the report is non-empty. C6 breadcrumb keys `gf`, `gf_name`, `general_foreman`, `allowlist`, `note`, `notes`, `foreman_notes_text` are stripped, and only the narrow log marker `foreman_notes_text` was added (markers match by substring). The breadcrumb count key is now `allowlist_count`.
+**Closes** the open item in the [2026-10-30 13:50] entry. Span names that embed WR numbers stay out of scope (todo `2026-10-30-wr-numbers-in-sentry-span-names.md`).
+**Evidence:** `tests/test_foreman_notes_gf_hold.py` (good run -> failed lookup -> recovery, accepted cost, hold event, 200 cap, AST placement, cleanup tolerance), `tests/test_foreman_notes_sentry.py` (C1-C6, frame-local leak test), `tests/test_foreman_notes_state.py` (`gf_failed` reasons, outer handler).
+
+## [2026-10-30 23:30] Foreman Notes GF-lookup hold: review fix round (owner decisions D1/D2, findings F1-F8).
+**D1 (owner):** the `gf-lookup-failed` and `gf-hold` events are level `error` on every failed publishing run (`warning` in TEST_MODE), and a run that held any group checks in to the Sentry cron monitor as ERROR (`_fn_held_groups` hoisted beside `_session_failed` so the finally block can read it). Billing output is unchanged. Changed/new non-pilot groups are held EVERY run until the GF read works, not "one run".
+**D2 (owner):** no hold in TEST_MODE: `gf_lookup_failed()` / `should_hold_group` return False there (a dry run never uploads). The failure is still in the state, the `gf_lookup=failed` tag and a warning event.
+**F1:** the RESET_HASH_HISTORY / RESET_WR_LIST purge ran after `_fn.initialize` and deleted attachments the hold never rebuilt. `_run_reset_purge(client, hold_active, test_mode=...)` now skips it while the lookup has failed (one WARNING; `reset_purge_skipped` in the hold event). **F2:** `report_run_end` moved after `group_hash_globals_fingerprint` (the last notes-digest call). **F3:** `fn.stored_hash_matches(eligible, hash_unchanged, resolve)` pins the force-flag-proof stored-hash comparison. **F5:** held groups are passed in the shadow-parity `unobservable` set; finding: candidate-only groups are not a D-07 divergence, so they could never cause `fail`, only `only_in_candidate` noise. **F7 (verified real):** the legacy-scope (`_primary_scope` etc.) and helper-migration-orphan cleanup branches deleted a held WR's only file while its replacement was held; `cleanup_untracked_sheet_attachments` gained trailing kwarg `held_wr_weeks` (default None) and a held (wr, week) now only loses older duplicates of its own identity. **F8:** the group-phase log line gains `, N held (GF lookup failed)` (only when non-zero) and the run tag `foreman_notes_held`; `run_summary.json` keys are unchanged (30-key gate).
+**Evidence:** `tests/test_foreman_notes_gf_hold.py` (ResetPurgeTests, StoredHashMatchTests, RunEndOrderingTests, ParityAndVisibilityTests, rebuilt CleanupToleranceTests), `tests/test_foreman_notes_sentry.py` (levels, TEST_MODE event, scope-leak probes); signature contract in `tests/test_security_audit_followup.py` updated in place.
+
+## [2026-10-31 00:30] Foreman Notes GF-lookup hold: PR #444 bot findings (R1-R4).
+**R4 (rule):** Foreman Notes Sentry payloads never carry free-text exception text, not even after `_redact_exception_message`: that redactor strips only key=value / WR / money / email tokens, so an unstructured GF name or note in a Smartsheet error string would pass. `FnState.gf_fail_msg` and the context field `exception_message` are gone; the lookup-failed and hold events carry `exception_class`, `api_error_code` and `http_status` (from `pipeline.retry._api_error_code` / `_http_status_code`, plain ints only) and the `reason` enum. The local log stays class-only.
+**R1:** `_report_initialized` sets the run tags (`gf_lookup`, `foreman_notes_pilot_wrs`, `foreman_notes_scope`) BEFORE capturing the lookup-failed event, so that event carries them. **R2:** requested rows that a successful style response omits are counted as `style_rows_missing` (style event `rows_missing`, run report), counted only on the success path so a chunk that raised is never double-counted. **R3:** `_run_reset_purge(client: Any, ...)`.
+**Evidence:** `tests/test_foreman_notes_sentry.py` (`test_lookup_event_itself_carries_run_tags`, `test_free_text_exception_message_never_sent`, `test_partial_style_response_counted`), `tests/test_foreman_notes_gf_hold.py` (`test_failure_fields_are_structured`, `test_helper_annotates_client_like_neighbours`).
+
+## [2026-10-31 01:10] Foreman Notes GF-lookup hold: PR #444 Copilot round 3.
+**Rule:** in `cleanup_untracked_sheet_attachments`, the `held_wr_weeks` check runs FIRST, before every prune rule including the per-sheet `variant_whitelist`. Before this fix the PPP cleanup (whitelist `{'reduced_sub','reduced_sub_helper'}`) deleted a held pair's file as off-contract before the hold guard was reached. A held (wr, week) now only loses older duplicates of its own identity, on every sheet. Off-contract pruning for that pair resumes on the next unheld run.
+**Evidence:** `tests/test_foreman_notes_gf_hold.py::CleanupToleranceTests::test_f7_ppp_whitelist_cannot_delete_held_file` (RED before the move, GREEN after).
+
+## [2026-10-31 02:55] Foreman Notes pilot: variable switch (PR #445).
+
+- Rule: the cron runs Foreman Notes only for scope `pilot` (fixed in the workflow) and only while the repo
+  variable `FOREMAN_NOTES_UPLOAD` is `1`; unset or `0` keeps the effective scope `off`. The GF allowlist lives
+  only in the masked secret `FOREMAN_NOTES_PILOT_GFS`, never in a variable or tracked file.
+- Widening past the 3 pilot GFs (scope `all`) is a reviewed workflow PR, not a variable flip.
+- Evidence: PR #445; workflow-contract + Foreman Notes tests 824 passed / 2 skipped; diff name scan 0.
+
+## [2026-11-02 18:30] Reporting corrections module (owner-approved re-credit path) + docs-update pass
+
+- What: `pipeline/reporting_corrections.py` (opt-in via `REPORTING_CORRECTIONS_FILE`; template
+  `docs/templates/reporting_corrections.template.json`; runbook `website/docs/runbook/reporting-corrections.md`).
+  Seams: fetch-time recovery of listed blank-date rows, exclusive credit override after the claimer maps,
+  `reporting_workday` day placement, `CORR=` token in both hash modes, stale-identity removal for retired /
+  blocked / superseded cases bounded to the WR/week, side-effect-free identity pass (`group_source_rows(...,
+  side_effects=False)`), recovered rows held out of memory/audit/drift phases until validated.
+- Why: a mis-assigned week (one foreman out, another covering, an email with two days reversed) needed a
+  row-level re-credit without editing Python or raw cells; future corrections must be data, not code.
+- Rules learned: (1) a correction case must pin `week_ending` to every row's weekly date or rows fall out of the
+  day blocks silently; (2) rollback = append a `retired: true` revision, run, wait for the
+  `🗑️ Reporting corrections … deleted` line, then remove — never edit a revision in place and never delete the
+  secret first, or a correction-only workbook stays on the sheet and bills twice; (3) $0.00 rows are
+  reconcile-only (never rendered), so approved row counts and rendered counts differ by design;
+  (4) `SKIP_UPLOAD` does not stop Supabase writes — only `TEST_MODE`/blank env does.
+- Evidence: commits `c5536351`..`462796d9` on `fix/wr-91006877-reporting-correction` (worktree, not pushed);
+  pytest 2909 passed / 3 skipped; `run_6_gates.sh` exit 0; feature-off golden hashes pinned to `ead47993`;
+  staged-diff name scan 0; reviewer + production-risk-reviewer + re-verification (GO-with-fixes → closed).
+- Docs pass (`63787962`): 48 docs verified by `gsd-doc-verifier`; Azure mirror docs now describe the PAT
+  pipeline; `AGENTS.md` is Codex-owned and never read.
+- Open for owner: workflow step + secret (protected), PR, helper-vs-primary file for the covering helper.
+## [2026-11-03 14:05] Foreman Notes pilot verified live; corrections branch opened as PR #447.
+
+- Pilot: `FOREMAN_NOTES_UPLOAD=1` read back; run 41681444921 (2026-11-03 17:09Z) logged
+  `Foreman notes: allowlist=3 gf_rows=920 pilot_wrs=289`; 8 consecutive scheduled runs succeeded
+  (2026-11-02 19:08Z .. 2026-11-03 19:07Z, run list read 21:00Z). Sentry 7-day error search for foreman notes / notes upload /
+  GF lookup: 0 events.
+- Rule: after a Sentry SDK/tagging change (PR #444), expect existing alerts to reappear under a NEW issue
+  id. `GENERATE-WEEKLY-EXCEL-AK` (2026-11-03) is the same "154 groups across 137 WR values have no row on
+  target sheet" data-entry alert as `GENERATE-WEEKLY-EXCEL-A3` (since 2026-08-27, 234 events) — compare the
+  message before treating a "new" issue as a regression.
+- Corrections: `fix/wr-91006877-reporting-correction` opened as PR #447 — created as a draft, marked ready the same day (10 commits, no workflow
+  file); pytest 2909/3 skipped/856 subtests, 6 gates passed. Secret + workflow step stay out until approved.
+- Branch hygiene: 22 local branches whose upstream is gone all map to MERGED PRs (3 still hold worktrees
+  `gwp-1115`, `gwp-mermaid`, `gwp-regen`, all clean); 9 tracked branches map to merged/closed PRs. Deletion
+  is an owner call.
+
+## [2026-11-03 15:00] PR #447 review rounds 1-3 (corrections module).
+
+- Rule: a review-fix round on a branch runs in ONE session at a time; two sessions edited `gwp-corr`
+  concurrently today and the second coder had to stop. Settle ownership before dispatching a writer.
+- Rule: correction cleanup (`_remove_empty_displaced_attachments`) runs only when the full read had no
+  failed/partial sheets, `RES_GROUPING_MODE=both` and claim attribution is on; stand-in identities for
+  withdrawn rows make this gate load-bearing (a transient read failure must never delete a credit file).
+- Rule: a correction the active switches cannot honour (helper under `primary`, helper2 with
+  `HELPER2_ENABLED` off, VAC-claimed unit, primary owner change under legacy identity) BLOCKS; it never
+  lands in the wrong workbook. Preview applies the same checks.
+- Evidence: `8bceceaa` full suite 2928 passed / 3 skipped, 6 gates passed; CodeQL clean from `3eed17a0`.
+
+## [2026-11-03 19:30] PR #447 review rounds 4-6 (published-identity cleanup) -- supersedes the 15:00 switch rule.
+
+- Rule (replaces "cleanup runs only under RES_GROUPING_MODE=both + claim attribution on"): a stale credit
+  identity is the one the correction PUBLISHED, fixed by the approved entry (`_credit_identity`: owner /
+  helper name + variant, one slot per workbook), never re-derived by re-grouping stand-ins under the retire
+  run's switches -- re-grouping merged owners into the legacy file or dropped helper workbooks, so the old
+  file was never matched and kept billing. Today's groups are still judged under the run's switches.
+- Rule: a stale credit row is pinned to the CASE WR and week (cleanup reads both from the row); a row moved
+  to another WR must never point cleanup at the new WR's target row.
+- Rule: cleanup fails closed on an early corrections failure -- `hold_recovered_rows` raising, or the
+  `prepare_run` fallback `drop_all_corrections` -- via a run-wide hold that survives `prepare_run` and
+  clears only per run; unsettled correction pairs (generated-but-not-uploaded group, placement / read hold,
+  TEST_MODE, MAX_GROUPS, time budget, failed pass) also join the Foreman Notes holds handed to the
+  sheet-wide `cleanup_untracked_sheet_attachments`, whose variant-migration branch trusts generated files.
+- Rule: under the legacy primary identity (attribution off or `RES_GROUPING_MODE=primary`) EVERY primary
+  credit blocks, not only an owner change -- the bare file carries no `_User_` suffix, so the published
+  identity could never be found on retirement.
+- Evidence: `f429f892`, `9aad5b91`, `759ccbd4`, `abc93bae` on PR #447; full suite 2933 passed / 3 skipped /
+  856 subtests, 6 gates passed at `abc93bae`; preview on the private file still APPLIED 260 / 90 / blocked 0.
+## [2026-11-03 20:10] Foreman Notes: fail closed when a pilot group's notes token raises.
+
+- Root cause: `group_notes_token` caught every exception and returned `''`, the same value as a
+  non-pilot group, and `calculate_data_hash` appends `NOTES_FP=` only when the token is non-empty. A
+  failing pilot group was hashed without its notes digest, regenerated once in that state, and later
+  note edits stopped changing its hash (or it churned when the failure was intermittent). The
+  GF-lookup hold never engaged, because it is run-wide GF state only.
+- Rule: the `except` now records the group in `_RUN_FAILURES["token_failed_groups"]`, keyed by an
+  order-independent digest of its `(__source_sheet_id, __row_id, __variant)` triples (no note, no
+  name). `notes_token_failed(rows)` (never raises, False in TEST_MODE, D2) makes main() hold the
+  group right after the GF-lookup hold, regardless of the stored-hash comparison:
+  `_fn_held_groups[key] = (wr, week_raw, variant, "notes_token_failed")` and `continue`, so it is
+  regeneration debt like a GF hold (cleanup tolerance, shadow-parity unobservable, cron ERROR).
+  A 3-tuple still means a GF-lookup hold.
+- Hashes are byte-identical: `change_detection` is untouched; successful tokens and non-pilot
+  groups hash exactly as on master 13a1dcb1 (pinned in the tests, extended and legacy modes).
+- Reporting: the `gf-hold` event and its WARNING keep their shape and now count GF holds only. The
+  token-held `{wr, week_ending, variant}` list (capped at 200) and `held_reason` ride the existing
+  forked-scope `notes-digest-failed` event; the returned run report stays counts-only
+  (`held_by_reason`, `token_failed_total`, `token_failures_recorded`) because main() puts it on the
+  shared `session_summary` context, where WR numbers are not allowed (DECISIONS 2026-10-30).
+- Evidence: `tests/test_foreman_notes_gf_hold.py` (TokenFailureHoldTests, TokenHoldReportTests,
+  TokenHoldPlacementTests; 16 RED on master, the pinned-hash test GREEN on master and after).
+## [2026-11-03 20:30] Instruction files re-aligned for context cost (Claude Code docs pass).
+
+- What moved: `CLAUDE.md` § Pipeline flow (one screen) → pointer to `docs/ai/architecture.md` § Diagram-in-words
+  (every fact was already there: registry skip rule, filename pattern, audit levels, `TARGET_SHEET_ID`);
+  Living-Ledger and second-brain paragraphs compressed, no rule dropped; new § "Session hygiene and compact
+  instructions" (what a `/compact` must keep). `.claude/project-state.md` cut 239 → 107 lines (cap 120); the dropped
+  Phase 11/13/14 detail is in the ledger (`[2026-09-09..14]`, `[2026-10-30 07:20]`) and `.planning/`.
+- Carried here from project-state (no ledger header existed for 2026-09-12/13): Phase 11 Nyquist closed
+  2026-09-12 (`ccdaa08`, 30 rows green); security gates closed 11 (`7965507`, 45 threats, 5 accepted
+  AR-11-01..05), 11.1 (`ad24b01`, 18 threats, 2 accepted), 12 (`61b40d3`, 61 entries, 2 accepted), 13
+  (`2047a67`, 41 threats, 8 accepted → AR-13-01..03) on 2026-09-12 and 14 (`c96a141`, 70 threats, 14
+  accepted AR-14-01..04) on 2026-09-13; Phase 13 Nyquist 2026-09-12 (`e320155`, 14/14 rows); v1.4
+  re-audit 2026-09-13 (`859c98c`, `gaps_found` 19/23, SECURITY.md complete for 11/11.1/12/13/14).
+- Rule: `.claude/rules/*.md` load every turn unless they carry `paths:` frontmatter (Claude Code memory
+  docs, read 2026-11-03). `documentation-maintenance.md` is now scoped to `website/**` and the docs
+  changelog workflow; `smartsheet-python-optimization.md` to `**/*.py` (`python-module-architecture.md`
+  was already scoped to `**/*.py`) — together ~175 lines leave every non-matching turn. Path-scoped rules
+  reload on demand after compaction; the one rule that must survive compaction unconditionally stays
+  unscoped (`billing-pipeline-guardrails.md`).
+- Rule: the Copilot mirror is regenerated with the CLAUDE.md change (header date + hygiene section), never
+  hand-edited. `AGENTS.md` (367 lines, auto-loaded) frozen to the 5-line `FROZEN MIRROR` pointer with the
+  owner's chat approval (`32c6e7ff`); the harness-boundary hook did not block the shell redirect write.
+  Review round: `smartsheet-python-optimization.md` full text moved to
+  `.github/instructions/smartsheet-python-optimization.instructions.md` (rule now a pointer under the
+  60-line cap), `documentation-maintenance.md` rewritten under the cap with the same rules, and
+  `CLAUDE.md` § Conventions carries the always-loaded "operator-visible change needs a changelog
+  entry" reminder.
+- Evidence: drift check (skill step 0) after the edits — CLAUDE.md 150, project-state 107, context map
+  64, mirror in sync, zero `MISSING:` pointers. Docs-only branch `docs/claudeos-doc-alignment` stacked on
+  PR #448. Skipped on purpose: `/gsd:health` and `/gsd:docs-update` (Phase 15 pilot live; GSD STATE churn
+  would collide with the docs PR — the skill's own "when not to use" case).
+
+## [2026-11-04 00:40] Instruction-file drift check round 2 (docs PR #449)
+
+- Step 0 after the 2026-11-03 alignment: CLAUDE.md 150, project-state 114 at check time (120 after
+  this round's own entries; cap 120), context-map 64 (71 after the source-of-truth section), rules ≤ 60,
+  copilot mirror in sync, AGENTS.md frozen, 0 dangling pointers in CLAUDE.md / context map. Breaches:
+  `docs/ai/architecture.md` 147, `implementation-truth.md` 138, `safe-commands.md` 133 (cap 130).
+- Repairs (no claim changed, no Last-verified date bumped): the "Source-of-truth hierarchy" block the
+  three pages repeated → one pointer to `.claude/context-map.md` § Read order; time-budget raise history
+  and the retired local-JSON-cache row → this ledger (`[2026-04-22 17:10]`, INC-05); Last-verified
+  provenance compressed. `docs/AI_CONTEXT_RESUME.md` now says `.planning/debug/*` is session-local
+  (gitignored) and points at `[2026-06-26 14:30]`. `.agents/skills/run-billing-pipeline-locally` had
+  drifted from `.claude/skills` (WR_FILTER needs TEST_MODE) → resynced. `.gitignore` ignores
+  `**/.claude/session-delta.jsonl` (hook output in `website/.claude/`). `.serena/project.yml` +
+  `.serena/.gitignore` tracked (Serena ignores cache + local file itself; memories dir empty).
+- Rule: `docs/ai/*` pages carry no copy of the source-of-truth order — it lives in the context map.
+- Left to the owner: whether `.agents/` (untracked since 2026-08-12, documented as a cross-runtime
+  mirror) is tracked or ignored; `.planning/state.json` / `.continue-here.md` / `.gitkeep` are GSD
+  working files; `/gsd:health` and `/gsd:docs-update` skipped again (Phase 15 live).
+
+## [2026-11-04 00:39] Reporting corrections fail closed when the configured file cannot be loaded.
+
+- Root cause: `get_active_set()` turned ANY load failure of a set `REPORTING_CORRECTIONS_FILE` into
+  "feature off for this run". After a correction had been applied, that off run regenerated the old
+  owner's workbook (`ATTACHMENT_REQUIRED_FOR_SKIP` forces it) while the correction workbook survived
+  pruning (the off run's displaced cleanup lists and deletes nothing), so the same rows billed twice until
+  the next readable run; unstamped rows also became first-write-wins freeze candidates.
+- Rule (owner decision): variable SET + file unloadable (CorrectionError from OSError / ValueError /
+  validation / allowed-roots, AND any unexpected exception) = `main()` stops before any Smartsheet read,
+  upload or Supabase billing write: `_rc.require_loadable()` right after `_set_sentry_session_tags` and
+  the start log, a dedicated `except _rc.CorrectionsUnavailable` clause (ahead of `FileNotFoundError` /
+  `Exception`) logs `🚫 Reporting corrections: file unavailable (<cls>) -- run stopped, nothing generated
+  or uploaded`, captures to Sentry (`subsystem=reporting_corrections`, class + count only, no chained
+  cause), sets `_session_failed` (cron check-in ERROR) and raises `SystemExit(1)` after the finally.
+  The only Supabase touch is the existing failure-path `run_ledger_finish(status='failed')`. Variable
+  unset stays byte-identical feature-off; `get_active_set()` keeps its None fallback for the CLI/tests.
+- Note: the existing missing-token stop still exits 0 (only the cron check-in is ERROR); this gate is
+  the first main() stop that fails the job. The gate precedes the token / synthetic branches, so
+  TEST_MODE, SKIP_UPLOAD and synthetic runs with a broken file stop too. `require_loadable` drops the
+  path from its frame locals before raising (Sentry `include_local_variables=True`).
+- Rule (workflow, owner-gated): the paste-ready "Stage reporting corrections" step reads repo variable
+  `REPORTING_CORRECTIONS_REQUIRED`; `true` + empty secret fails the job, so a deleted / renamed /
+  invisible secret cannot run feature-off after a correction was applied. Set it `true` while a
+  correction is applied; delete it only after the retire run logs the stale-identity cleanup line, then
+  delete the secret. Unset / any other value keeps "empty secret = feature off".
+- Files: `pipeline/reporting_corrections.py` (`CorrectionsUnavailable`, `require_loadable`),
+  `pipeline/orchestrate.py` (gate + handler), `tests/test_reporting_corrections.py`
+  (`FailClosedLoadTests`, `FailClosedMainGateTests`), runbook step 5 (+ paste-ready "Stage reporting
+  corrections" YAML, still owner-gated) and "Turning it off", `docs/guides/configuration.md`.
+- Evidence: RED 11 failed before the fix (loader + AST placement + behavioural main()); GREEN
+  `tests/test_reporting_corrections.py` + `tests/test_foreman_notes_gf_hold.py` 134 passed; after the
+  review fix round (allowlist placement test, frame-locals test) `tests/test_reporting_corrections.py`
+  96 passed, full suite 2949 passed / 3 skipped / 856 subtests. FIXTURE PASS only -- not a dry run, not production observed.
+
+## [2026-11-04 01:45] PR #447 review round 8 (corrections module) -- verdicts and rules.
+
+- Rule (A, valid): a correction `credit.name` in the attribution sentinel family (`Unknown Foreman`,
+  `Unknown`, `Unknown Helper`, `Unknown Helper 2`, `Unknown VAC Crew`, `#`-tokens, `_NO_MATCH`; any case,
+  `_`/space spelling) fails file validation. `pipeline/reporting_corrections.py` carries a TWIN of
+  `billing_audit.writer.is_sentinel_claimer` (`_SENTINEL_CREDIT_NAMES`), not an import: the validate /
+  preview CLI must never load `billing_audit` (`test_cli_never_imports_writer_packages`). A test pins the
+  twin to the writer's sets and predicate -- extend BOTH when the sentinel family grows.
+- Rule (W1, fix round): the sentinel check runs on the raw name AND on the sanitized workbook token
+  (`_credit_token`, the `_credit_identity` sanitizer): `Unknown/Foreman` / `Unknown,Foreman` (primary) and
+  `Unknown.Helper` (helper drops `.`) publish the real placeholder identity (`USER_Unknown_Foreman`). The
+  parity test also walks every writer frozenset named `*SENTINEL*`, so a later third set reaches the twin.
+- Rule (C, valid): two distinct credit names that sanitize to one workbook token in one correction
+  (`_credit_identity` suffix: primary keeps `.@-`, helpers keep `-`; 50-char cut) fail validation --
+  they would merge into one `_User_` / `_Helper_` file. Problem texts carry row indices only (they are
+  logged at ERROR), never a name.
+- Rule (B, valid): an `EXCLUDE_WRS` WR has no group today, so "no group carries this identity" proves
+  nothing -- its correction pairs are held out of the displaced pass AND carried into
+  `_corr_unsettled_pairs` (`_corr_excluded_pairs`, read from the facade like grouping; counts-only log).
+  Without it a retired / superseded case's published file was deleted with no replacement.
+- E (valid, defense in depth): the `hold_recovered_rows` except handler raises `_rc.hold_cleanup` FIRST,
+  before the log and the recovered-row drop (AST-pinned).
+- D (unreachable in one process): the version map is cumulative, but every fetch scope of one `main()`
+  (2a probe / 2a full / 2b narrowed, which always adds `correction_sheet_ids()`, or the full fallback)
+  re-reads every correction sheet present in `source_sheets`, and a read failure lands in the failed set;
+  production runs one `main()` per process. No change.
+- F / G / H (no defect): the `side_effects=False` pass runs only after the main side-effecting grouping and
+  reads `_attr_map` without mutating it; `apply_credit_overrides` pops from the three per-call claimer
+  dicts (typed `dict`, intentionally not `Mapping`); `_allowed_roots` rejects the root path itself (a
+  directory, never a file).
+- Evidence: RED->GREEN `test_rejects_sentinel_credit_names`, `test_sentinel_rule_matches_the_attribution_
+  layer`, `test_rejects_credits_colliding_on_one_workbook_identity`, `Round8Tests` (excluded-WR displaced
+  pass + sheet-wide hold, unreadable-EXCLUDE_WRS fail-closed, handler order), fix round RED->GREEN
+  `test_rejects_names_that_sanitize_to_a_sentinel`; full suite 2946 passed / 3 skipped / 921 subtests
+  (uncommitted).
+
+## [2026-11-04 02:40] PR #447 -- moved credited row holds its old credit file (bug lane).
+
+- Verdict REAL (reproduced, fixture): a credited row later moved to another WR or week blocks its case
+  (`row_differences`: work request / week differs); `_register_credited` registers the published credit
+  identity under the CASE pair, and both cleanup passes only checked groups of that pair. With the row's
+  NEW group generated but not uploaded, `_remove_empty_displaced_attachments` deleted the old credit file,
+  and the sheet-wide pruning's variant-migration branch did too (`_corr_unsettled_pairs` saw no unsettled
+  group in any active pair; a live `_Helper_` in the case pair fires the gate) -- the only published
+  report of those units was removed.
+- Rule: a credited slot records the credited `(sheet, row)` ids (`_DISPLACED[...]['row_keys']`,
+  `_rc.displaced_row_keys()`). `orchestrate._corr_moved_row_pairs` finds each id's group TODAY (any
+  WR / week) and holds the case pair while any such group is unsettled; carried into BOTH the displaced
+  pass (counts-only warning) and `_corr_unsettled_pairs`. A row in no group today has no replacement
+  upload to wait for (unchanged semantics); `settled_group_keys=None` stays "no gate" in the displaced
+  pass; a failed lookup holds every stale pair (fail closed).
+- Note: parity with today's non-correction behaviour (a plain row moving WR with a failed destination
+  upload also leaves its units in no published file for one run) -- this hold covers the
+  correction-owned cleanup only.
+- Evidence: RED->GREEN `MovedCreditedRowTests` (displaced pass, sheet-wide hold, fail-closed lookup;
+  control `test_settled_destination_releases_cleanup` green before and after); corrections suite 97
+  passed; full suite 2950 passed / 3 skipped / 921 subtests (uncommitted).
+- Review follow-up: a row moved into an `EXCLUDE_WRS` WR (in no group) holds via its live WR
+  (`_rc.displaced_row_wrs()`, fail closed on an unreadable list); groups of the case's own pair are
+  skipped (per-pair gate owns them, no false "moved" warning); the warning lists held WR/week ids.
+  Incremental filter needs no change (a changed row's new pair is always affected; unconfirmed
+  pairs carry as regen debt). Corrections suite 100 passed; full suite 2953 passed / 3 skipped.
+## [2026-11-04 20:50] Foreman Notes: the RESET_* purge spares a notes-token-held pilot WR (PR #450).
+
+- Root cause: `main()` runs `_run_reset_purge` BEFORE the group loop, but the notes-token hold
+  (`_fn.notes_token_failed(group_rows)`) is only known inside the loop, after `calculate_data_hash`
+  called `group_notes_token`. On a `RESET_HASH_HISTORY` / `RESET_WR_LIST` run the purge deleted the
+  held pilot group's attachment and the hold then never rebuilt it. The GF-lookup hold was safe
+  because its failure is known before the purge (purge skipped entirely).
+- Rule: outside TEST_MODE, `_run_reset_purge(..., groups=groups)` first runs
+  `_notes_token_held_wrs`: for pilot groups in the reset scope (every group for a global reset;
+  groups whose WR is in `RESET_WR_LIST` otherwise) it builds the token through
+  `change_detection.notes_token_for_group` (same mode switch, sort and identity callable as the
+  hash) and reads the shared registry like the in-loop hold. Held WRs are left out: subset purge
+  gets `RESET_WR_LIST - held`; if that is empty the purge is NOT called (an empty `wr_subset` is
+  falsy in cleanup and would purge every WR); a global purge gets the additive
+  `purge_existing_hashed_outputs(exclude_wrs=...)` (local files and remote attachments; `None` is
+  byte-identical). A preflight exception skips the whole purge (fail closed, returns True).
+- WR comparison: the held WR is `derive_group_wr(rows)` (the loop's `wr_num`:
+  `str(raw).split('.')[0]` + `_RE_SANITIZE_HELPER_NAME` + `[:50]`), the token `excel.py` writes
+  into the filename and `build_group_identity(name)[0]` returns, and what
+  `config._normalize_reset_wr` reduces `RESET_WR_LIST` entries to.
+- Counts: `_fn.predict_token_failures` snapshots and restores `digest`, `digest_exc` and
+  `token_failed_groups`, so the in-loop hash call still counts and records the failure once, as
+  before. No `run_summary.json` or run-report key changed; hashes and `calculate_data_hash` untouched.
+  One counts-only WARNING per outcome; the preflight adds one duplicate `group token failed`
+  log line per failing group (class name only).
+- Evidence: `tests/test_foreman_notes_gf_hold.py` (ResetPurgeTokenHoldTests, PurgeExcludeWrsTests,
+  a reset run through `main()`): 13 test functions RED on cd31ed9e, GREEN after.
+- Review round 1 (2026-11-05): a pilot group whose preflight `token_fn` raises is held (its WR
+  spared) instead of aborting the preflight, counters still restored; while `exclude_wrs` is set
+  an identity-less `WR_*.xlsx` is kept (local and remote); the subset INFO log prints the subset
+  actually purged. 5 new tests RED then GREEN.
+- Review round 2 (Greptile P1, 2026-11-05): an identity-less `WR_*.xlsx` passes the `wr_subset`
+  filter in both cleanup loops, so the subset purge now also passes `exclude_wrs=held` whenever a
+  WR is held (the no-held subset call is unchanged); global and subset resets keep such names
+  alike. 1 new test RED then GREEN.
+
+## [2026-11-30 00:30] Production outage: open sentry-sdk range let 3.x in; capped `<3`.
+
+- Symptom (run on `2feb120`, 2026-11-29 16:09 CT): every weekly-excel-generation run ended in
+  0.85s with `Session failed ... module 'sentry_sdk' has no attribute 'start_transaction'`, after
+  `Sentry initialization failed: ThreadingIntegration.__init__() got an unexpected keyword
+  argument 'propagate_hub'`. No discovery, no Excel, no uploads.
+- Root cause: `requirements.txt` carried `sentry-sdk>=2.54.0` with no ceiling. sentry-sdk 3.0.0 /
+  3.0.1 reached PyPI and `pip install -r requirements.txt` resolved to it. 3.x removed `sentry_sdk.start_transaction` (root transaction at
+  `pipeline/orchestrate.py`, "Start root Sentry transaction") and the `propagate_hub` keyword
+  (`pipeline/observability.py` init). No repo commit caused it.
+- Fix: `sentry-sdk>=2.54.0,<3`. `tests/test_sentry_sdk_pin.py` fails if the ceiling is removed
+  or if the installed SDK lacks the two APIs. No pipeline code changed.
+- Rule (extends 260608-gwm and the 2026-07-21 exact-pin rule): every dependency imported on the
+  production run path carries at least a major-version ceiling. Moving to sentry-sdk 3.x is a
+  deliberate migration PR (the ~40 `start_span` call sites, `push_scope` / `configure_scope` in
+  `pipeline_memory/writer.py`, `billing_audit/writer.py`, `audit_billing_changes.py`, and the
+  root transaction all need review against the 3.x migration guide), never a range drift.
+- Follow-up worth its own PR: an observability-only failure (the Sentry root transaction)
+  aborted billing. Guarding that call site so tracing failures degrade instead of abort is a
+  behavior change and was left out of this hotfix.
+
+## [2026-12-21 02:40] portal-v2 lint had no config and no declared ESLint; both lockfiles move together.
+
+- Symptom: `cd portal-v2 && npm run lint` exited 2 with "ESLint couldn't find an
+  eslint.config.(js|mjs|cjs) file". No workflow runs it, so nothing flagged the gap.
+- Root cause: `portal-v2/package.json` declared a `lint` script but no `eslint` dependency and
+  no config file. The script only ran at all where a global `eslint` binary happened to be on
+  `PATH`, and its `--ext` flag is rejected under flat config (ESLint 9+).
+- Fix: added `portal-v2/eslint.config.js` (flat config: `@eslint/js` + `typescript-eslint`
+  recommended, the two classic `react-hooks` rules) and the four dev dependencies it needs;
+  dropped `--ext` from the script. `@typescript-eslint/no-unused-vars` exempts `_`-prefixed
+  names to match tsconfig `noUnusedParameters`. Two intentional `exhaustive-deps` cases carry a
+  justified `eslint-disable-next-line`; no runtime code changed.
+- Rule: `portal-v2/` carries BOTH `package-lock.json` and `pnpm-lock.yaml`. Any dependency
+  change regenerates both (`npm install`, then `pnpm install --lockfile-only`) and confirms no
+  existing package version moved; a stale lockfile fails a frozen install at deploy time.
+- Not done here: wiring `npm run lint` into CI is a separate, explicit decision.
+- Node floor: ESLint 10 declares Node `^20.19.0 || ^22.13.0 || >=24`, and the cache packages
+  it pulls in (`hashery`, `hookified`) declare `>=22.18`. Node 18 was already excluded on
+  `master` by Vitest 4 and React Router 7. `portal-v2/README.md` now states Node.js 22.18+.
+  Observed on Node 20.19.0: lint exits 0; 6 tests in `useDownloadArtifact.test.ts` fail
+  (`HTMLDocument is not defined`). No `engines.node` was added: Vercel treats that field as
+  an override of the project's Node setting (24.x), so declaring it is an owner decision.
+
+## [2026-12-21 03:15] Instruction-file audit: skills, agents and Copilot guides corrected against code.
+
+- Root cause: skills, subagents and Copilot guides kept describing retired mechanics after the
+  code moved on (local `hash_history.json` / `discovery_cache.json`, the monolithic
+  `generate_weekly_pdfs.py`, the six `memory-bank/` pages), and three reproduce-a-bug recipes
+  were wrong against `pipeline/config.py` and `pipeline/grouping.py`.
+- Fix (docs only, 16 files): `.claude/skills/` (`force-week-regeneration`,
+  `investigate-price-anomaly`, `run-billing-pipeline-locally`, `align-instruction-files`),
+  `.claude/agents/` (`billing-audit-analyst`, `smartsheet-pipeline-debugger`,
+  `excel-output-verifier`), `.claude/rules/billing-pipeline-guardrails.md` (dead `CLAUDE.md`
+  section names now `§ Guardrails`), `.github/agents/smartsheet-debugger.agent.md`, four
+  `.github/instructions/` guides (`memory-bank` is now a pointer), one `.github/prompts/` guide,
+  `replit.md`, and the `CLAUDE.md` Role sentence (still 150 lines). The Copilot mirror was
+  regenerated; its text did not change.
+- Facts the files now state, each checked in code:
+  - `WR_FILTER` applies only under `TEST_MODE` and matches bare WR numbers exactly (no `WR_`
+    prefix); without `TEST_MODE` it is ignored and every group processes.
+  - `TEST_MODE` is synthetic only while `SMARTSHEET_API_TOKEN` is blank; with a token it reads
+    every sheet live.
+  - `RESET_HASH_HISTORY=true` bypasses the unchanged-skip for every group and first purges
+    existing `WR_*.xlsx` attachments on `TARGET_SHEET_ID` only (every WR, or only
+    `RESET_WR_LIST`). The remote purge is skipped under `TEST_MODE` / `SKIP_UPLOAD`, leaves out
+    WRs with a group held by the Foreman Notes token, and is skipped whole if the Foreman Notes
+    lookup or its preflight fails. Groups in collision quarantine or held by Foreman Notes still
+    get no file, and neither do groups without a target-sheet row on a live upload run (that
+    check is off under `TEST_MODE` / `SKIP_UPLOAD` and when the target map is empty); the purge
+    does not spare a quarantined WR's old attachments. It is not needed on routine CI runs because change detection persists in
+    `group_state`.
+  - `KEEP_HISTORICAL_WEEKS` is a boolean, not a week count.
+  - `audit_billing_changes.py` has no command-line entry point; the audit runs inside a pipeline run.
+  - Excel generation, `safe_merge_cells()` and the filename forms live in `pipeline/excel.py`.
+- Rule: when a flag, cache or module is retired or moved, grep `.claude/skills/`,
+  `.claude/agents/`, `.github/agents/`, `.github/instructions/` and `.github/prompts/` for its
+  name in the same PR. A skill or agent that names a retired mechanic sends a session to
+  debug something that no longer exists.
+- Not done here: the audit's decision items (`weekly-release.prompt.md` offering a push to
+  `master`, `AGENTS.md` ownership, stale PR list in `.claude/project-state.md`, retired caches in
+  six more Copilot guides, `portal-v2/README.md` Express-backend text, tracked
+  `Copilot-Processing.md`) are left for the owner.
+
+## [2026-12-21 03:25] portal-v2 declares `engines.node` (owner decision, follow-up to PR #462).
+
+- Decision (Juan, 2026-12-21): declare the Node range that PR #462 left open.
+  `portal-v2/package.json` now has `"engines": { "node": "^22.18.0 || ^24.0.0" }`.
+- Why this range: `>=22.18` is the strictest floor in the lockfile (`hashery`, `hookified`, via
+  ESLint 10). The upper bound is deliberate. Vercel treats `engines.node` as an override of the
+  project's Node.js setting and resolves a range to the newest major it offers, so an open
+  `>=` range could move production builds off 24.x without a change to the Vercel project.
+- Rule: raising the portal to a new Node major is a two-place change — this range and the
+  Vercel project setting — made together, with the preview build log checked for the Node
+  version before merge.
+- Lockfiles: `package-lock.json` records the range on the root package; `pnpm-lock.yaml` does not
+  record engines and is unchanged.
+
+## [2026-12-21 06:45] Silent four-day outage: over-limit source sheet + failed session exiting 0 (PR #463).
+
+- Incident: weekly-excel runs #3486 (2026-12-16 23:07Z) to #3514 all aborted about 57 s in and
+  all showed green. One Intake Promax source sheet had grown to 5,909 rows x 85 columns =
+  502,265 cells. Smartsheet answers every UNPAGED `get_sheet` on a sheet over 500,000 cells with
+  API 5732 (HTTP 400, `shouldRetry` false), including `row_numbers`, `column_ids` and
+  `rows_modified_since` reads. Discovery's validation read failed, the INC-05 fail-closed guard
+  raised, and nothing was purged, generated or uploaded. Six manual `RESET_HASH_HISTORY` runs
+  aborted the same way before the purge.
+- Root cause 1 (visibility): `main()`'s general `except Exception` handler (and the
+  `FileNotFoundError` one) logged, captured to Sentry and wrote `run_ledger` `failed`, then
+  returned, so the process exited 0. Fix: both end with `raise SystemExit(1) from None`; the
+  `finally` still runs first. `tests/test_session_failure_exit_code.py`.
+- Root cause 2 (availability): no read path survived 5732. Fix: `pipeline/retry.py` gains
+  `is_cell_limit_error` and `get_sheet_paged`; discovery validation retries as
+  `page_size=3, page=1`, the full fetch retries through `get_sheet_paged`. Both only on 5732;
+  every other error keeps its old path. `tests/test_cell_limit_paged_read.py`.
+- Verified against the live sheet (read-only, 2026-12-21) before any change to it:
+  - unpaged reads return 5732; `pageSize` + `page` reads return 200 with the same rows;
+  - one paged read returned 5,909 of 5,909 unique rows in 3 pages (7.7 s);
+  - every page carries the sheet `version` and `totalRowCount`;
+  - Smartsheet pages by row POSITION and filters inside the page: a `rowsModifiedSince`
+    read returned 0 rows on page 1 and 20 on page 2.
+- RULE - a failed session must exit non-zero. Any new `except` clause on `main()`'s outer `try`
+  ends in `raise SystemExit(1) from None` (pinned by an AST test). Recording a failure in logs,
+  Sentry and `run_ledger` is not enough: operators watch the Actions colour.
+- RULE - paged reads never stop at a short or empty page. Read `ceil(total_row_count /
+  page_size)` pages. Fail closed when page versions differ or an unfiltered read does not add
+  up to `total_row_count`: `get_sheet_paged` re-reads up to 3 times, then raises, so the
+  caller sees a failed read and never a short row set. A page 1 without `total_row_count`
+  is the same failure, except on an `if_version_after` probe, whose unchanged answer is
+  abbreviated by design. A page 1 without a sheet `version` fails too: two missing versions
+  would compare equal and hide an edit between pages.
+- RULE - a failed paged read of an over-limit sheet aborts the run (Greptile P1, PR #463).
+  `get_all_source_rows` raises after the pool drains, before the caller reaches purge or
+  generation. The legacy per-sheet handler would otherwise drop the sheet and let a Work
+  Request shared with other sheets regenerate without its billing rows; before the paged
+  fallback such a sheet stopped the run in discovery, and that outcome is kept. Other
+  per-sheet fetch failures keep the legacy drop-and-continue contract (pre-existing).
+- RULE - cells are rows x columns, empty cells included. Adding template columns to a large
+  sheet can push it over the cap without a single new row. Discovery now warns at 90%
+  (`🧱 Sheet near cell limit`). On 2026-12-21 three source sheets were at 97% or more.
+- RULE - every unpaged `get_sheet` on a source sheet needs the 5732 fallback, not only the
+  row fetch (Greptile P2, PR #463). The pilot colour read (`attach_group_styles`) made the
+  same unpaged call, so an over-limit sheet's rows would have lost their fill and font
+  colours; it now falls back to `get_sheet_paged`, once per sheet with no row filter
+  (a filtered paged read still walks every page, so paging per row-id chunk multiplies calls). Colours stay presentation-only: a failed
+  paged colour read leaves the rows plain and never fails the run.
+- RULE - a green run proves the sheets were read, not that every report was written. A group
+  can fail to generate or upload without failing the session: check `groups_errored` and the
+  generated/uploaded counts in `run_summary.json`.
+- Operator-visible: a missing `SMARTSHEET_API_TOKEN` outside `TEST_MODE` is a session failure
+  and now exits 1 too. Four `RunLedgerFailurePathTests` asserted the old "main() swallows the
+  exception" behaviour and now assert `SystemExit(1)`; their ledger assertions are unchanged.
+- Not changed: the INC-05 guard (a sheet that cannot be read at all still aborts the run), the
+  delta-read path (off in production; it escalates to the full read), hashing, grouping,
+  filenames, uploads. Skipping an over-limit sheet was rejected: it would upload short billing
+  files for every group that sheet feeds.
+
+## [2026-12-21 14:40] Time budget now covers generation + uploads + hash flush (upload reserve).
+
+- Incident: a manual full-reset run was hard-killed at the runner's 180-minute ceiling in the
+  middle of the parallel upload phase. `TIME_BUDGET_MINUTES` (165) was only checked at the top of
+  the group loop; more than 3,600 queued uploads then ran with no deadline, and the durable hash /
+  `group_state` flush (which runs only after the whole upload phase) never ran, so the run saved
+  no change-detection state.
+- RULE - `TIME_BUDGET_MINUTES` covers generation + the upload phase + the post-upload hash flush.
+  In GitHub Actions the group loop stops once `elapsed + reserve >= TIME_BUDGET_MINUTES`, with
+  `reserve = UPLOAD_RESERVE_BASE_MINUTES + files / UPLOAD_RESERVE_FILES_PER_MINUTE` (0 with no files),
+  files = `max(_groups_generated, len(_upload_tasks))` (`upload.reserve_file_count`, shared by the
+  group loop and the shadow-parity guard): files generated this run or upload legs, whichever is
+  larger. A workbook can be generated with NO upload task when the no-target-row gate fails open,
+  yet the workflow's artifact publish still processes it; `reduced_sub` queues two legs per
+  workbook. The deadline's hash-save allowance counts upload legs only; its publish allowance
+  counts the same max(generated, legs) as the reserve. The log line is
+  `⏰ Time budget exhausted (upload reserve: ... N file(s) to publish ...)` with counts only.
+- RULE - no upload STARTS after the upload deadline = session start + `TIME_BUDGET_MINUTES` minus a
+  hash-save allowance of queued files x `pipeline.upload.HASH_SAVE_SECONDS_PER_FILE` (0.25 s, a
+  constant, deliberately above the ~0.14 s per group measured on 2026-12-21; the base reserve is NOT
+  subtracted, so with few files queued the deadline stays at the budget), minus a publish allowance
+  for the post-Python "Publish artifacts to Supabase" step = max(0, publish files x
+  `PUBLISH_SECONDS_PER_FILE` (0.5 s; ~0.44 s measured) - `PUBLISH_CUSHION_CREDIT_MINUTES` (8.0)),
+  publish files = max(`_groups_generated`, upload legs). Below 960 publish files that term is 0.
+  Examples at budget 165: 1,200 / 1,200 -> 158.0 min; 3,400 / 3,400 -> ~130.5 min. The 8-minute
+  credit is the part of the 15-minute cushion (180 - 165) that publish may use; the rest covers the
+  Python tail (~6 min measured) and other post-steps (~1 min). It is COUPLED to that gap: revisit it
+  if `timeout-minutes` or `TIME_BUDGET_MINUTES` changes. Known limits: the publish figure is a
+  planning number from one run, the Python tail is bounded by nothing, and the publish step itself
+  still has no step timeout. `_upload_one` checks once,
+  before any Smartsheet call, and returns `'deferred'`: nothing touched (old attachment kept),
+  hash and `group_state` not advanced, NO `withheld:` sentinel (that stays `'error'`-only),
+  carried as regeneration debt, not counted as uploaded or as an error. One counts-only WARNING
+  (`⏰ Upload deadline reached ...`) and a `time_budget` breadcrumb; `_time_budget_exceeded` is set,
+  which holds the reporting-corrections stale-attachment cleanup exactly like a loop stop.
+- RULE - a phase that runs after the group loop and before the uploads is budgeted net of the
+  reserve for the uploads already queued (today: the shadow parity check, in `orchestrate.main`
+  and `parity.run_shadow_delta_reads(reserve_minutes=...)`). Phases before the group loop are
+  unaffected (nothing is queued yet).
+- RULE - a deferred or budget-unreached group is picked up next run ONLY if its data changed or its
+  attachment is missing (e.g. after a global reset purge). On a FORCED run (`FORCE_GENERATION` /
+  `REGEN_WEEKS` / `RESET_WR_LIST`) with unchanged data the stored hash still matches and the old
+  attachment exists, so the next unforced run skips it: re-run the forced regeneration. No sentinel
+  was added for this (pre-existing limitation, same as unreached groups).
+- Flags: `UPLOAD_RESERVE_FILES_PER_MINUTE` (default `50`) is the combined PLANNING rate for all
+  per-file work after generation (upload + hash save + the workflow's "Publish artifacts to
+  Supabase" post-step, same 180-minute job), not the raw upload speed. Measured on ONE run (the
+  2026-12-21 scheduled production run): upload 1,216 files / 507.8 s with 8 workers (~144/min);
+  hash-store flush 1,198 sequential upserts / ~171 s (~0.14 s per group; `group_state` is one bulk
+  upsert); artifact publish 1,197 files / 8m49s (~0.44 s per file); combined ~1.0 s per file
+  (~60/min), so 50 sits deliberately below. Raise it if the publish step gets faster.
+  `UPLOAD_RESERVE_BASE_MINUTES` (default `3`) is fixed slack on top of the per-file rate; the fixed
+  tail after the flush (sheet cleanup, ledger finish, small post-steps, ~6-7 min) fits in the
+  15-minute runner cushion. Residual bound: uploads already in flight at the deadline still finish
+  (at most `PARALLEL_WORKERS`, each bounded by `smartsheet_call_with_retry`'s 90 s backoff ceiling
+  plus call time; a hung socket is not bounded, the client has no HTTP timeout - pre-existing); that
+  tail plus any hash-flush or publish overrun lands in the 15-minute cushion. Bad / negative values fall back to the default with a warning. `UPLOAD_RESERVE_FILES_PER_MINUTE=0` is the single rollback switch: no
+  reserve, no deadline, exact legacy behaviour. The weekly workflow passes both flags from repository
+  variables of the same names (`${{ vars.NAME }}`, no `||` so a value of `0` is never swallowed; unset
+  arrives blank and keeps the code default), so rollback is a repository-variable change, not a code
+  change. RULE - a new operator flag is only settable in production once the workflow passes it.
+- Operational: a full reset (`RESET_HASH_HISTORY=true`) is a MULTI-RUN job. Each run uploads what
+  fits and saves those hashes; the following scheduled runs regenerate the groups whose
+  attachments the reset purge removed. Do not raise
+  `TIME_BUDGET_MINUTES` to force one run to finish. `run_summary.json` is unchanged (Gate 6 pins
+  its key set); the deferred count is in the run log and Sentry breadcrumb.
+- Tests: `tests/test_upload_time_reserve.py` (pure helpers, config parsing, real `main()` driver).
+
+## [2026-12-21 18:25] Publish step gets a time limit sized to what the job has left.
+
+- Gap left by `[2026-12-21 14:40]`: the "Publish artifacts to Supabase" step runs after Python has
+  exited, takes about 0.44 s per generated workbook, and had no limit of its own. On a very large
+  run it could reach the job's `timeout-minutes` (180) and get the whole job killed, which skips
+  the artifact-bundle, summary and Notion steps and marks the run failed.
+- Change (workflow only, no pipeline behaviour change): the job's first step "Record job start"
+  records the epoch; "Compute publish time limit" runs `scripts/publish_time_limit.py`
+  (`JOB_TIMEOUT_MINUTES` minus minutes used, rounded up, minus `POST_PUBLISH_RESERVE_MINUTES`,
+  never below 1); the publish step takes that as its step-level `timeout-minutes`, falling back
+  to 30 if no value was produced. When less than one minute is left after the reserve the script
+  also outputs `skip=true` and the publish step is skipped, so the later steps keep their time.
+  "Note incomplete Supabase publish" writes one warning and a step-summary line when the publish
+  step's outcome is `failure` or it was skipped that way.
+- A publish stopped by the limit does not fail the run (`continue-on-error: true`, and the
+  runner applies continue-on-error to a step timeout). It touches nothing on Smartsheet and no
+  change-detection state. Cost: some of that run's workbooks are missing from Supabase Storage
+  and `public.artifacts`.
+- RULE - `JOB_TIMEOUT_MINUTES` in "Compute publish time limit" must equal the job's
+  `timeout-minutes`. It is a third member of the time-budget family: when `timeout-minutes` or
+  `TIME_BUDGET_MINUTES` changes, change it in the same PR
+  (`tests/test_publish_time_limit.py` fails otherwise) and revisit
+  `pipeline.upload.PUBLISH_CUSHION_CREDIT_MINUTES`.
+- RULE - "Record job start" stays the FIRST step of the job; anything placed before it is time
+  the limit cannot see.
+- RULE - a step added after the publish step must fit in `POST_PUBLISH_RESERVE_MINUTES` (5), or
+  raise it. The 5 is an estimate from one run (the other post-steps took about 40 s for 1,197
+  files), not a measured bound.
+- On an ordinary run the limit is far above what publish needs (about 81 minutes left on the
+  2026-12-21 scheduled run, where publish took under 9), so it only fires on runs that would
+  otherwise hit the job ceiling. Not exercised on a live run at the time of writing.
+- Tests: `tests/test_publish_time_limit.py` (arithmetic, `main()`, workflow wiring).
+

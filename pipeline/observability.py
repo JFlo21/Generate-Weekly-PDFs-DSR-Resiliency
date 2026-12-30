@@ -17,11 +17,12 @@ Symbols relocated from ``generate_weekly_pdfs.py`` (Phase 09 Wave 1).
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import sys
 import re
-from typing import Any, Literal, cast, TYPE_CHECKING
+from typing import Any, Iterator, Literal, cast, TYPE_CHECKING
 
 import sentry_sdk
 from sentry_sdk.integrations.logging import LoggingIntegration
@@ -179,17 +180,42 @@ def _strip_frame_vars(event: Any, hint: Any = None) -> Any:
     return event
 
 
-def _scrub_sheet_drop_frame_vars(event: Any) -> Any:
-    """``before_send`` hook: strip frame-local ``vars`` from the discovery
-    sheet-drop event ONLY.
+# Events whose frames hold raw source-row data. Phase 15 (PR #436):
+# ``sheet_row_processing`` fires while ``row_data`` may carry the free-text
+# ``Foreman Notes`` cell, and SENTRY_ENABLE_LOGS=false does not cover
+# exception events.
+_FRAME_SCRUB_LOCATIONS = frozenset({
+    "discovery_sheet_drop",
+    "sheet_over_cell_limit",
+    "sheet_row_processing",
+})
 
-    Gated on the ``error_location`` tag so ``include_local_variables`` stays
-    intact for every other event (debugging non-PII errors still gets locals).
-    This is the load-bearing PII scrub for ``sentry_capture_sheet_drop`` — the
-    thread-stacktrace ``vars`` that ``attach_stacktrace=True`` adds only exist
-    at ``before_send`` time, after scope processors have run.
+
+def _notes_may_be_in_frames() -> bool:
+    """Whether frame locals can hold ``Foreman Notes`` text.
+
+    While the column is mapped, any frame holding source rows carries it, on
+    any event, so no list of locations can cover it. Fails closed.
     """
-    if (event.get("tags") or {}).get("error_location") == "discovery_sheet_drop":
+    try:
+        from pipeline import foreman_notes as _fn
+        return _fn.mapping_enabled()
+    except Exception:  # noqa: BLE001 - an unknown state must scrub
+        return True
+
+
+def _scrub_sheet_drop_frame_vars(event: Any) -> Any:
+    """``before_send`` hook: strip frame-local ``vars`` from the tagged
+    source-row events, and from EVERY event while notes are mapped.
+
+    Gated so ``include_local_variables`` stays intact for every other event
+    (debugging non-PII errors still gets locals). This is the load-bearing PII
+    scrub for ``sentry_capture_sheet_drop`` — the thread-stacktrace ``vars``
+    that ``attach_stacktrace=True`` adds only exist at ``before_send`` time,
+    after scope processors have run.
+    """
+    _location = (event.get("tags") or {}).get("error_location")
+    if _location in _FRAME_SCRUB_LOCATIONS or _notes_may_be_in_frames():
         _strip_frame_vars(event)
     return event
 
@@ -221,6 +247,180 @@ def sentry_capture_sheet_drop(sheet_id: object, exc: BaseException) -> None:
             f"({type(exc).__name__})",
             level="error",
         )
+
+
+def sentry_capture_sheet_over_cell_limit(
+    sheet_id: object, phase: str,
+) -> None:
+    """PII-safe Sentry warning: a source sheet is over the cell limit.
+
+    The sheet is read through the paged fallback (``pipeline.retry``)
+    and needs an operator: archive rows or delete unused columns. The
+    event alone does not show billing output is complete: the
+    ``discovery`` phase follows a validation page only, and a paged
+    fetch that fails later aborts the session. Tagged
+    ``error_location=sheet_over_cell_limit`` so ``before_send_filter``
+    strips frame locals exactly as it does for a sheet drop. Sheet id
+    and phase only; no sheet name and no row data. Never raises.
+    """
+    if not SENTRY_DSN:
+        return
+    try:
+        with sentry_sdk.isolation_scope() as scope:
+            scope.set_tag("error_location", "sheet_over_cell_limit")
+            scope.set_tag("sheet_id", str(sheet_id))
+            scope.set_tag("phase", phase)
+            # One issue for all over-limit sheets; the id is a tag.
+            scope.fingerprint = ["sheet-over-cell-limit"]
+            sentry_sdk.capture_message(
+                f"Source sheet {sheet_id} is over Smartsheet's cell "
+                f"limit; read in pages ({phase})",
+                level="warning",
+            )
+    except Exception as exc:
+        # Copilot review (PR #463): this follows a successful sheet
+        # read, so a telemetry error must never fail that read. Type
+        # only in the log line; the message could quote event data.
+        logging.warning(
+            "⚠️ Over-cell-limit Sentry warning failed for sheet ID %s "
+            "(%s); continuing.",
+            sheet_id,
+            type(exc).__name__,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Foreman Notes events (quick 261030-suf; owner-approved WR exception)
+# ---------------------------------------------------------------------------
+# WR numbers may appear ONLY inside the structured ``foreman_notes`` context
+# of these events, set on a forked scope (``sentry_sdk.new_scope()``), never
+# on the shared scope. General Foreman names (counts only) and note text are
+# never sent. ``_redact_exception_message`` is unchanged for every other
+# event. Decision record: docs/DECISIONS.md (2026-10-30).
+
+FOREMAN_NOTES_REMEDIATION: tuple[str, ...] = (
+    "1. Check the General Foreman and Work Request # column titles and IDs "
+    "on the pre-planned pricing (target) sheet against "
+    "FOREMAN_NOTES_GF_COLUMN_ID / FOREMAN_NOTES_GF_WR_COLUMN_ID.",
+    "2. Check the API token's sheet permissions.",
+    "3. The next run with a working lookup self-heals from regeneration "
+    "debt; no RESET_* is needed.",
+)
+
+_FOREMAN_NOTES_MESSAGES: dict[str, str] = {
+    "gf_lookup_failed": "Foreman notes: GF lookup failed ({reason})",
+    "gf_hold": "Foreman notes: groups held after GF lookup failure",
+    "style_fetch_failed": "Foreman notes: style fetch failed",
+    "notes_digest_failed": "Foreman notes: notes digest failed",
+}
+
+
+def _github_run_url() -> str | None:
+    """The Actions run URL, or ``None`` unless all three vars are set."""
+    server = os.getenv("GITHUB_SERVER_URL")
+    repo = os.getenv("GITHUB_REPOSITORY")
+    run_id = os.getenv("GITHUB_RUN_ID")
+    if not (server and repo and run_id):
+        return None
+    return f"{server}/{repo}/actions/runs/{run_id}"
+
+
+@contextlib.contextmanager
+def foreman_notes_scope(
+    tags: dict[str, str] | None = None,
+    fingerprint: list[str] | None = None,
+) -> Iterator[Any]:
+    """Yield a forked ``new_scope()`` carrying ``tags`` / ``fingerprint``.
+
+    Yields ``None`` (a no-op) when ``SENTRY_DSN`` is unset or the SDK
+    raises while forking, so callers never fail because of Sentry. The
+    forked scope ends with the ``with`` block, so nothing set on it leaks
+    onto later events.
+    """
+    with contextlib.ExitStack() as stack:
+        scope = None
+        if SENTRY_DSN:
+            try:
+                scope = stack.enter_context(sentry_sdk.new_scope())
+                for key, value in (tags or {}).items():
+                    scope.set_tag(key, str(value))
+                if fingerprint:
+                    scope.fingerprint = list(fingerprint)
+            except Exception:  # noqa: BLE001 - never break a run
+                scope = None
+        yield scope
+
+
+def sentry_capture_foreman_notes(
+    kind: str,
+    level: SentryLogLevel,
+    reason: str,
+    context: dict[str, Any],
+    fingerprint: list[str],
+) -> None:
+    """Send one Foreman Notes event on a forked scope. Never raises.
+
+    The message text is fixed per ``kind`` and never carries a WR, a GF
+    name or a note. Diagnostic detail (including held WR numbers, per the
+    owner-approved exception) lives only in the ``foreman_notes`` context.
+    """
+    if not SENTRY_DSN:
+        return
+    try:
+        from pipeline import foreman_notes as _fn
+
+        tags = {
+            "foreman_notes_scope": _fn.EFFECTIVE_SCOPE,
+            "foreman_notes_reason": reason or "none",
+        }
+        with foreman_notes_scope(tags, fingerprint) as scope:
+            if scope is None:
+                return
+            scope.set_context("foreman_notes", context)
+            template = _FOREMAN_NOTES_MESSAGES.get(
+                kind, "Foreman notes: {reason}"
+            )
+            sentry_sdk.capture_message(
+                template.format(reason=reason or "none"), level=level
+            )
+    except Exception:  # noqa: BLE001 - Sentry must never break a run
+        pass
+
+
+def set_foreman_notes_run_tags(
+    scope: str, pilot_wrs_count: int, gf_lookup: str
+) -> None:
+    """Run-level Foreman Notes tags on the isolation scope (C5).
+
+    Run-level by design, so they persist across the run: the effective
+    scope, the pilot WR COUNT and the lookup outcome (``ok`` / ``failed``
+    / ``skipped``). No names, no WRs. No-op without ``SENTRY_DSN``; never
+    raises.
+    """
+    if not SENTRY_DSN:
+        return
+    try:
+        iso = sentry_sdk.get_isolation_scope()
+        iso.set_tag("foreman_notes_scope", str(scope))
+        iso.set_tag("foreman_notes_pilot_wrs", str(int(pilot_wrs_count)))
+        iso.set_tag("gf_lookup", str(gf_lookup))
+    except Exception:  # noqa: BLE001 - Sentry must never break a run
+        pass
+
+
+def set_foreman_notes_held_tag(held_count: int) -> None:
+    """Run-level ``foreman_notes_held`` tag: groups held this run (F8).
+
+    A count only. No-op without ``SENTRY_DSN``; never raises.
+    """
+    if not SENTRY_DSN:
+        return
+    try:
+        sentry_sdk.get_isolation_scope().set_tag(
+            "foreman_notes_held", str(int(held_count))
+        )
+    except Exception:  # noqa: BLE001 - Sentry must never break a run
+        pass
 
 
 # Log level type for Sentry SDK 2.x
@@ -538,6 +738,11 @@ _PII_LOG_MARKERS: tuple[str, ...] = (
     # covers both the Sentry Logs plane and the breadcrumb plane; the
     # local GHA log keeps the full diagnostic.
     "Subcontractor price fall-through",
+    # Quick 261030-suf (C6): defence in depth for Foreman Notes text. Only
+    # this NARROW marker is registered: matching is SUBSTRING, so a broad
+    # "note" or "gf" marker would drop every counts-only "Foreman notes:"
+    # log (and its breadcrumb) the operator needs.
+    "foreman_notes_text",
 )
 
 
@@ -559,6 +764,10 @@ _PII_BREADCRUMB_DATA_KEYS: frozenset[str] = frozenset({
     "job", "job_number",
     "price", "point", "cu", "customer",
     "filename", "file_identifier",
+    # Quick 261030-suf (C6): General Foreman names and Foreman Notes text.
+    # Exact-key match, so the counts key ``allowlist_count`` survives.
+    "gf", "gf_name", "general_foreman", "allowlist",
+    "note", "notes", "foreman_notes_text",
 })
 
 
@@ -805,8 +1014,9 @@ def init_sentry() -> None:
             # PII guard (Codex P1, PR #281): strip frame-local vars from the
             # discovery sheet-drop event. MUST happen here — attach_stacktrace
             # appends thread-frame vars after scope processors run, so this is
-            # the only stage that sees them. Gated by tag; other events keep
-            # include_local_variables for debugging.
+            # the only stage that sees them. Gated by tag and by the Foreman
+            # Notes mapping; other events keep include_local_variables for
+            # debugging.
             event = _scrub_sheet_drop_frame_vars(event)
 
             return event

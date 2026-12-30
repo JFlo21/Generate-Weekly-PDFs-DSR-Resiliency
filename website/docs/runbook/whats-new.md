@@ -5,7 +5,7 @@ title: What's New
 
 # What's New
 
-_Last updated: October 23, 2026 (updated automatically)_
+_Last updated: December 29, 2026 (updated automatically)_
 
 This page explains what each of our tools does and its recent updates, in everyday language.
 
@@ -14,16 +14,16 @@ This page explains what each of our tools does and its recent updates, in everyd
 
 > ℹ️ **What this system does:** Generates inspector-facing manifest Excel workbooks of ProMax claimed units for the AEP Texas Resiliency / LineTec program — one Work Request (WR) at a time — plus the review-loop variants (GF Review, priced GF, billers/DIF) that grew out of it.
 
-### 📋 Changelog — October 23, 2026
+### 📋 Changelog — December 29, 2026
 
-- ✅ Problem fixed: BUG-183 compare-and-set account writes behind MANIFEST&#95;ACCOUNT&#95;CAS&#95;LIVE&#95;WRITE (migration 0028, not applied) -- supersedes
-- ✅ Problem fixed: post-merge Copilot triage -- /latest carries viewer&#95;wr&#95;scope; fence guarantee downgraded (BUG-183)
-- ✅ Problem fixed: PR Copilot round 4 -- lifecycle fence, ambiguous account writes, deep-link viewer scope
-- • Phase 39.1: GF supervisor scope (management wr&#95;scope=all), User Access scope control, access audit
-- ✅ Problem fixed: BUG-173 defer the approval while the new version's Register row is pending
-- ✅ Problem fixed: close the lingering PR Greptile findings (BUG-175..180) + Opus review round
-- ✅ Problem fixed: write Assigned Inspector as a contact objectValue (BUG-174)
-- ✨ New capability: Return is the single GF/admin approval path (unified GF Return, quick 261020-06k)
+- ✅ Problem fixed: accept the GF's copy on the version minted for the inspector (BUG-329)
+- ✅ Problem fixed: let a GF add the same unit more than once at a point (BUG-326)
+- ✅ Problem fixed: the approval relay refuses a Register row that names another week (BUG-315; starts from PR 's branch)
+- • Use the GF quantity for matching ProMax claims across returns and refreshes
+- ✅ Problem fixed: ignore routine Decision Sync Attention texts (BUG-143)
+- ✅ Problem fixed: hold an inspector decision when no unlock record can be read ()
+- ✅ Problem fixed: refuse an added unit whose Work Type has no price (BUG-284)
+- ✨ New capability: Sentry errors name their run, and Smartsheet API errors are split by status and code
 
 <!-- /runbook-repo -->
 
@@ -41,30 +41,9 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Production billing engine that turns Smartsheet field data into polished, audit-ready weekly Excel reports — automatically.
 
-### 📋 Changelog — October 23, 2026
+### 📋 Changelog — December 29, 2026
 
-- 📄 Help guides updated: daily code review 2026-10-20
 - 📄 Help guides updated: automated plain-language update from Notion Worker
-- 📄 Help guides updated: log b60c3a6 &#91;skip ci&#93;
-- 📄 Help guides updated: daily code review 2026-10-20 ()
-
-<!-- /runbook-repo -->
-
-<!-- runbook-repo: JFlo21/claudeos -->
-## ClaudeOS portable global config (skills, agents, hooks, launchers, bootstrap)
-
-> ℹ️ **What this system does:** ClaudeOS portable global config (skills, agents, hooks, launchers, bootstrap)
-
-### 📋 Changelog — October 23, 2026
-
-- ✨ New capability: Impeccable as per-profile tooling — strip self-guarded hook entries whose tool is not exported (integrity 44/44); personal dry run
-- 🔧 Behind-the-scenes maintenance to keep things running smoothly
-- 🔧 Behind-the-scenes maintenance to keep things running smoothly
-- 🔧 Behind-the-scenes maintenance to keep things running smoothly
-- ✨ New capability: account profiles, session handoff, VS Code/cloud continuity (code-complete, not activated)
-- • config(prompt-audit): apply the 2026-10-10 audit (Haiku 5.5 rubric lane, dead UI lanes, fable5-overlay.v2) + frontend-craft batch
-- • Merge pull request from JFlo21/chore/portability-impeccable-per-profile-2026-10-21
-- ✨ New capability: Impeccable is per-profile tooling; strip self-guarded hook entries whose tool is not exported (integrity 44/44); personal dry run
 
 <!-- /runbook-repo -->
 
@@ -73,9 +52,27 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Automated read-only auditor for Smartsheet data that detects duplicate rows, learns patterns over time using machine learning, and publishes a professional audit dashboard to GitHub Pages every week.
 
-### 📋 Changelog — October 23, 2026
+### 📋 Changelog — December 29, 2026
 
-- • 📊 Audit: 2026-10-19T07:10:13Z
+- • 📊 Audit: 2026-12-28T06:51:50Z
+
+<!-- /runbook-repo -->
+
+<!-- runbook-repo: JFlo21/claudeos -->
+## ClaudeOS portable global config (skills, agents, hooks, launchers, bootstrap)
+
+> ℹ️ **What this system does:** ClaudeOS portable global config (skills, agents, hooks, launchers, bootstrap)
+
+_Running steadily — no meaningful changes were detected in this period._ ✅
+
+<!-- /runbook-repo -->
+
+<!-- runbook-repo: JFlo21/supabase-smartsheet-promax-offload -->
+## supabase-smartsheet-promax-offload
+
+> ℹ️ **What this system does:** A Python script that automatically syncs data from multiple Smartsheet sheets to a Supabase database table. The script runs continuously and synchronizes data every 2 days (configurable).
+
+_Running steadily — no meaningful changes were detected in this period._ ✅
 
 <!-- /runbook-repo -->
 
@@ -88,10 +85,46 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 <!-- /runbook-repo -->
 
-<!-- runbook-repo: JFlo21/supabase-smartsheet-promax-offload -->
-## supabase-smartsheet-promax-offload
+<!-- runbook-repo: JFlo21/Preplanned-Pricing-Sync -->
+## "Daily sync: Supabase v&#95;wr&#95;pricing&#95;rollup → Smartsheet 'Master storms data' (1444139672489860)"
 
-> ℹ️ **What this system does:** A Python script that automatically syncs data from multiple Smartsheet sheets to a Supabase database table. The script runs continuously and synchronizes data every 2 days (configurable).
+> ℹ️ **What this system does:** Daily sync from Supabase pricing.vwrpricingrollup → Smartsheet sheet 1444139672489860 ("Master storms data").
+
+_Running steadily — no meaningful changes were detected in this period._ ✅
+
+<!-- /runbook-repo -->
+
+<!-- runbook-repo: JFlo21/vercel-ai-chatbot-with-supabase -->
+## vercel-ai-chatbot-with-supabase
+
+> ℹ️ **What this system does:** - Next.js App Router - React Server Components (RSCs), Suspense, and Server Actions - Vercel AI SDK for streaming chat UI - Support for OpenAI (default), Anthropic, Hugging Face, or custom AI chat models and/or LangChain - Edge runtime-ready - shadcn/ui - Styling with Tailwind CSS - Radix UI for headless component primitives - Icons from Phosphor Icons - Chat History with Supabase Postgres DB - Supabase Auth for authentication
+
+_Running steadily — no meaningful changes were detected in this period._ ✅
+
+<!-- /runbook-repo -->
+
+<!-- runbook-repo: JFlo21/linetec-uploader-api -->
+## linetec-uploader-api
+
+> ℹ️ **What this system does:** This system does not have a published overview yet. Use the repository link for source documentation.
+
+_Running steadily — no meaningful changes were detected in this period._ ✅
+
+<!-- /runbook-repo -->
+
+<!-- runbook-repo: JFlo21/sync-master-schedule -->
+## Master Schedule Sync
+
+> ℹ️ **What this system does:** Copies file attachments from Project List rows to the matching, already-existing rows of two target sheets, matched by Work Request #: all files to the Master Schedule, and PDF files only to Project List - Blank Copy. Runs daily at 5:00 AM UTC via GitHub Actions.
+
+_Running steadily — no meaningful changes were detected in this period._ ✅
+
+<!-- /runbook-repo -->
+
+<!-- runbook-repo: JFlo21/docs -->
+## docs
+
+> ℹ️ **What this system does:** Use the starter kit to get your docs deployed and ready to customize.
 
 _Running steadily — no meaningful changes were detected in this period._ ✅
 
@@ -133,15 +166,6 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 <!-- /runbook-repo -->
 
-<!-- runbook-repo: JFlo21/Preplanned-Pricing-Sync -->
-## "Daily sync: Supabase v&#95;wr&#95;pricing&#95;rollup → Smartsheet 'Master storms data' (1444139672489860)"
-
-> ℹ️ **What this system does:** Daily sync from Supabase pricing.vwrpricingrollup → Smartsheet sheet 1444139672489860 ("Master storms data").
-
-_Running steadily — no meaningful changes were detected in this period._ ✅
-
-<!-- /runbook-repo -->
-
 <!-- runbook-repo: JFlo21/notion-runbook-worker -->
 ## Runbook Automation
 
@@ -173,15 +197,6 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 ## Job Number Generator
 
 > ℹ️ **What this system does:** This system does not have a published overview yet. Use the repository link for source documentation.
-
-_Running steadily — no meaningful changes were detected in this period._ ✅
-
-<!-- /runbook-repo -->
-
-<!-- runbook-repo: JFlo21/sync-master-schedule -->
-## Master Schedule Sync
-
-> ℹ️ **What this system does:** Automatically synchronize attachments between two Smartsheet sheets based on matching column criteria. Runs daily at 5:00 AM UTC via GitHub Actions.
 
 _Running steadily — no meaningful changes were detected in this period._ ✅
 
@@ -288,15 +303,6 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 <!-- runbook-repo: JFlo21/cognos-parser -->
 ## cognos-parser
-
-> ℹ️ **What this system does:** This system does not have a published overview yet. Use the repository link for source documentation.
-
-_Running steadily — no meaningful changes were detected in this period._ ✅
-
-<!-- /runbook-repo -->
-
-<!-- runbook-repo: JFlo21/linetec-uploader-api -->
-## linetec-uploader-api
 
 > ℹ️ **What this system does:** This system does not have a published overview yet. Use the repository link for source documentation.
 
@@ -462,7 +468,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Internal Docusaurus 3.x runbook + changelog for the Linetec Resiliency platform.
 
-### 📋 Changelog — October 23, 2026
+### 📋 Changelog — December 29, 2026
 
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
 
