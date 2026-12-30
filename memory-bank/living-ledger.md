@@ -10346,7 +10346,7 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   `mem_confirmed` covers submitted rows, so a sheet that broke half way, or was left out of a
   `LIMITED_SHEET_IDS` run, still looked saved; and discovery's version check is older than the
   failure. `row_state` also holds accepted rows only, so a new rate or setting can make a row
-  billable with no edit: `rules_fingerprint` covers source code, rate files, the fetch settings and
+  billable with no edit: `rules_fingerprint` covers source code, rate tables, the fetch settings and
   sheet classification. The first run after a deploy therefore cannot narrow a hold.
 - Reports: the end-of-run line is a WARNING plus a tagged Sentry message
   (`error_location=failed_sheet_hold`, frames scrubbed). RULE - no `logging.error` from `main()`'s

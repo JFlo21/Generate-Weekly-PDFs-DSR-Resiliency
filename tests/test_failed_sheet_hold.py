@@ -874,8 +874,6 @@ class RulesFingerprintTests(unittest.TestCase):
         self.assertTrue(base)
         self.assertEqual(fsh.rules_fingerprint(), base)
         with tempfile.TemporaryDirectory() as tmp:
-            rates = Path(tmp) / "rates.csv"
-            rates.write_text("CU,price\nZZ-1,1\n", encoding="utf-8")
             code = Path(tmp) / "repo"
             for name in ("pipeline", "pipeline_memory"):
                 (code / name).mkdir(parents=True)
@@ -887,9 +885,10 @@ class RulesFingerprintTests(unittest.TestCase):
                 (gwp, "SUBCONTRACTOR_RATE_RECALC_PREACCEPTANCE_ENABLED",
                  not gwp.SUBCONTRACTOR_RATE_RECALC_PREACCEPTANCE_ENABLED),
                 (gwp, "SUBCONTRACTOR_SHEET_IDS", {SHEET_B}),
-                (pricing, "OLD_RATES_CSV", str(rates)),
-                (pricing, "NEW_RATES_CSV", str(rates)),
-                (pricing, "SUBCONTRACTOR_RATES_CSV", str(rates)),
+                (pricing, "load_contract_rates", lambda _p: {"ZZ-1": 1}),
+                (pricing, "build_cu_to_group_mapping",
+                 lambda _p: {"ZZ-1": "G"}),
+                (pricing, "_SUBCONTRACTOR_RATES", {"ZZ-1": {"p": 1}}),
                 (fsh, "_REPO_ROOT", code),
             ]
             for module, name, value in changes:
@@ -897,6 +896,17 @@ class RulesFingerprintTests(unittest.TestCase):
                     module, name, value,
                 ):
                     self.assertNotEqual(fsh.rules_fingerprint(), base)
+
+    def test_new_rate_table_counts_once_a_cutoff_is_set(self) -> None:
+        with mock.patch.object(gwp, "RATE_CUTOFF_DATE", "2031-01-01"):
+            seen = set()
+            for table in ({"G": {"install": 1}}, {"G": {"install": 2}}):
+                with mock.patch.object(
+                    pricing, "load_new_contract_rates",
+                    return_value=table,
+                ):
+                    seen.add(fsh.rules_fingerprint())
+        self.assertEqual(len(seen), 2)
 
     def test_failure_is_empty_not_an_error(self) -> None:
         with mock.patch.object(fsh, "_REPO_ROOT", Path("/nonexistent")):
