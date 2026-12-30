@@ -10337,20 +10337,33 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   sheets are done. Failure lists, ERROR lines and Sentry events come from the second try only. A
   partial first read is replaced, never added to. No extra Smartsheet call on a clean run.
 - Hold: `pipeline/failed_sheet_hold.py::resolve_hold_scope`. Scope is the failed sheet's recorded
-  WRs (`row_state.wr`, deleted rows included) only when the sheet is in discovery's
-  version-unchanged set, the newest `run_ledger` row is `success` with `mem_confirmed`, and the
-  rows can be read. Anything else holds every group that would be generated. WR level on purpose:
-  a missing row can move other rows of the same WR to another variant.
+  WRs (`row_state.wr`, deleted rows included) only when the newest `run_ledger` row is `success` and
+  its `notes.complete_sheet_reads` lists the sheet at the version Smartsheet reports AFTER the failed
+  tries, under the same rules fingerprint, and the rows can be read. Anything else holds every group
+  that would be generated. WR level on purpose: a missing row can move other rows of the same WR to
+  another variant.
+- Why not `mem_confirmed` plus discovery's unchanged set (first version, review findings on #468):
+  `mem_confirmed` covers submitted rows, so a sheet that broke half way, or was left out of a
+  `LIMITED_SHEET_IDS` run, still looked saved; and discovery's version check is older than the
+  failure. `row_state` also holds accepted rows only, so a new rate or setting can make a row
+  billable with no edit: `rules_fingerprint` covers source code, rate files, the fetch settings and
+  sheet classification. The first run after a deploy therefore cannot narrow a hold.
+- Reports: the end-of-run line is a WARNING plus a tagged Sentry message
+  (`error_location=failed_sheet_hold`, frames scrubbed). RULE - no `logging.error` from `main()`'s
+  call tree for this: the logging integration would attach `all_rows` as frame locals.
+- A run with zero rows still raises "No valid data rows found" (red), after naming the sheets.
 - A held group gets no freeze, workbook, upload, hash or skip confirmation, so it stays
   regeneration debt. `RESET_*` purge and the displaced-correction pass are skipped; sheet-wide
   cleanup leaves held WRs alone (`held_wrs`), or is skipped when the scope is everything.
 - RULE - a finally failed sheet must not save this run's `Sheet.version`: a partial read would look
   unchanged next run. A sheet proven current keeps its recorded version so a repeat failure stays
   scoped (`registry_versions`; not under `RUN_MEMORY_INCREMENTAL_ENABLED`, where a NULL version is
-  what forces the full re-read).
+  what forces the full re-read). Its stored read times are written back too (`registry_read_times`).
+- RULE - an over-limit sheet still unread after the second try stops the run, whichever error the
+  second try raised.
 - RULE - new code that generates, replaces or deletes an attachment must respect `_src_hold`.
 - Known limits: a folder-listing failure in discovery still drops sheets silently (not covered
-  here); edits made to a sheet after discovery's version check are not visible; a forced run must
+  here); a forced run must
   be repeated for held groups whose data did not change.
 - Tests: `tests/test_failed_sheet_hold.py` (real `main()` over several runs, in-memory services).
 

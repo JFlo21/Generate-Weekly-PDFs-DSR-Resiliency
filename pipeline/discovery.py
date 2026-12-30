@@ -897,11 +897,16 @@ def discover_source_sheets(client):
             f"🔁 {len(_retry_sids)} sheet(s) failed validation; trying "
             "them once more before continuing..."
         )
-        with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS_DISCOVERY) as executor:
+        with ThreadPoolExecutor(
+            max_workers=PARALLEL_WORKERS_DISCOVERY
+        ) as executor:
             for result in executor.map(_validate_single_sheet, _retry_sids):
                 if result is not None:
                     discovered.append(result)
-                    logging.info(f"   ✅ Second try discovered: {result['name']} (ID: {result['id']})")
+                    logging.info(
+                        f"   ✅ Second try discovered: {result['name']} "
+                        f"(ID: {result['id']})"
+                    )
     _discovery_elapsed = (datetime.datetime.now() - _discovery_start).total_seconds()
     logging.info(f"⚡ Discovery complete: {len(discovered)} sheets validated in {_discovery_elapsed:.1f}s (parallel w/{PARALLEL_WORKERS_DISCOVERY} workers)")
     # Phase 11.1 (D-11.1-01): operator-visible validation split. Additive

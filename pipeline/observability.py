@@ -186,6 +186,7 @@ def _strip_frame_vars(event: Any, hint: Any = None) -> Any:
 # exception events.
 _FRAME_SCRUB_LOCATIONS = frozenset({
     "discovery_sheet_drop",
+    "failed_sheet_hold",
     "sheet_over_cell_limit",
     "sheet_row_processing",
 })
@@ -246,6 +247,28 @@ def sentry_capture_sheet_drop(sheet_id: object, exc: BaseException) -> None:
             f"Discovery dropped source sheet {sheet_id} after retries "
             f"({type(exc).__name__})",
             level="error",
+        )
+
+
+def sentry_capture_failed_sheet_hold(message: str) -> None:
+    """Send the failed-source-sheet alert without any frame data.
+
+    ``main()`` holds every source row when this fires, and
+    ``attach_stacktrace`` would serialize its locals. The
+    ``error_location`` tag makes ``before_send_filter`` strip them (see
+    ``sentry_capture_sheet_drop``). ``message`` must hold sheet ids and
+    counts only.
+    """
+    if not SENTRY_DSN:
+        return
+    try:
+        with sentry_sdk.isolation_scope() as scope:
+            scope.set_tag("error_location", "failed_sheet_hold")
+            scope.fingerprint = ["failed-sheet-hold"]
+            sentry_sdk.capture_message(message, level="error")
+    except Exception as exc:  # noqa: BLE001 - never break a run
+        logging.warning(
+            "⚠️ Failed-sheet Sentry alert not sent (%s)", type(exc).__name__,
         )
 
 

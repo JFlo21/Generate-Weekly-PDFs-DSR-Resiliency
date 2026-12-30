@@ -96,6 +96,28 @@ _LAST_SHEET_VERSIONS: dict[int, int | None] = {}
 _LAST_SHEET_VERSIONS_LOCK = threading.Lock()
 
 
+def get_live_sheet_version(client: Any, sheet_id: Any) -> int | None:
+    """The sheet's version on Smartsheet right now, or None if unknown.
+
+    One light call per failed sheet (``pipeline.failed_sheet_hold``); a
+    run whose sheets all read cleanly never calls it.
+    """
+    try:
+        result = smartsheet_call_with_retry(
+            client.Sheets.get_sheet_version,
+            sheet_id,
+            label=f"version of failed sheet {sheet_id}",
+        )
+    except Exception as exc:  # noqa: BLE001 - unknown, never a guess
+        logging.warning(
+            f"⚠️ Version of failed sheet {sheet_id} could not be read "
+            f"({type(exc).__name__})"
+        )
+        return None
+    version = getattr(result, "version", None)
+    return version if isinstance(version, int) else None
+
+
 def get_last_sheet_versions() -> dict[int, int | None]:
     """Return a defensive copy of the per-sheet ``Sheet.version`` watermark
     captured during the most recent ``get_all_source_rows()`` call.
@@ -523,7 +545,10 @@ def get_all_source_rows(client, source_sheets):
         _corr_sheet_ids = set()
 
     def _fetch_and_process_sheet(source, final_attempt=True):
-        """Fetch and process a single source sheet. Returns (rows, sheet_exclusion_counts, sheet_foreman_counts, sheet_wr_exclusion_reasons, row_count).
+        """Fetch and process a single source sheet.
+
+        Returns (rows, sheet_exclusion_counts, sheet_foreman_counts,
+        sheet_wr_exclusion_reasons, row_count).
 
         ``final_attempt=False`` is the first pass: a failure is recorded
         for the second try but only logged as a WARNING (no Sentry event).
@@ -1462,14 +1487,19 @@ def get_all_source_rows(client, source_sheets):
                     unclean.append((source, None))
                     logging.log(
                         logging.ERROR if final_attempt else logging.WARNING,
-                        f"   ⚠️ [{i}/{len(futures)}] Sheet worker failed for {name}: {e}",
+                        f"   ⚠️ [{i}/{len(futures)}] Sheet worker failed "
+                        f"for {name}: {e}",
                     )
                     continue
                 if source.get('id') in failed_sheet_ids:
                     unclean.append((source, result))
                 else:
                     _merge_sheet_result(result)
-                logging.info(f"   📋 [{i}/{len(futures)}] Fetched {result[1]['accepted']} rows from {name} ({result[4]} total processed)")
+                logging.info(
+                    f"   📋 [{i}/{len(futures)}] Fetched "
+                    f"{result[1]['accepted']} rows from {name} "
+                    f"({result[4]} total processed)"
+                )
         return unclean
 
     _unclean = _run_fetch_pass(source_sheets, final_attempt=False)
@@ -1484,11 +1514,18 @@ def get_all_source_rows(client, source_sheets):
             "trying them once more before continuing..."
         )
         _first_results = {id(source): result for source, result in _unclean}
+        _first_over_limit = set(over_limit_failed_sheet_ids)
         failed_sheet_ids.clear()
         auth_error_sheet_ids.clear()
         over_limit_failed_sheet_ids.clear()
         _still_unclean = _run_fetch_pass(
             [source for source, _ in _unclean], final_attempt=True
+        )
+        # An over-limit sheet still unread must stop the run (raise below)
+        # even if its second try failed with a different error.
+        over_limit_failed_sheet_ids.extend(
+            source.get('id') for source, _ in _still_unclean
+            if source.get('id') in _first_over_limit
         )
         for source, result in _still_unclean:
             # Partial rows are still merged (legacy contract; the hold in

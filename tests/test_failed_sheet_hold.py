@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import logging
 import re
 import sys
 import tempfile
@@ -28,12 +29,17 @@ for _p in (str(_REPO_ROOT), str(_TESTS)):
 import _foreman_notes_golden as golden  # noqa: E402
 import sentry_sdk  # noqa: E402
 from sentry_sdk.crons.consts import MonitorStatus  # noqa: E402
+from sentry_sdk.integrations.logging import (  # noqa: E402
+    LoggingIntegration,
+)
 
 import generate_weekly_pdfs as gwp  # noqa: E402
 from pipeline import (  # noqa: E402
     config,
     discovery,
     fetch,
+    observability,
+    pricing,
 )
 from pipeline import failed_sheet_hold as fsh  # noqa: E402
 from pipeline import foreman_notes as fn  # noqa: E402
@@ -69,6 +75,10 @@ class World:
         self.live_version = dict.fromkeys(self.sheets, 1)
         self.broken: set[int] = set()
         self.fail_next: dict[int, int] = {}
+        self.no_version: set[int] = set()
+        self.unsaved: set[int] = set()
+        self.limited_to: set[int] | None = None
+        self.after_discovery: Any = None
         self.reads: list[int] = []
         self.attachments: dict[int, list[NS]] = {
             int(wr): [] for wr in ALL_WRS
@@ -131,6 +141,11 @@ class World:
             ]) for row in self.sheets[sheet_id]
         ])
 
+    def get_sheet_version(self, sheet_id: int) -> NS:
+        if sheet_id in self.no_version:
+            raise RuntimeError("still failing")
+        return NS(version=self.live_version[sheet_id])
+
     def attach(self, _sheet: int, row_id: int, spec: tuple) -> NS:
         att = NS(id=self.new_id(), name=spec[0])
         self.attachments[row_id].append(att)
@@ -146,6 +161,8 @@ class World:
     def client(self) -> mock.MagicMock:
         client = mock.MagicMock()
         client.Sheets.get_sheet.side_effect = self.get_sheet
+        client.Sheets.get_sheet_version.side_effect = (
+            self.get_sheet_version)
         att = client.Attachments
         att.attach_file_to_row.side_effect = self.attach
         att.list_row_attachments.side_effect = self.list_attachments
@@ -163,9 +180,13 @@ class World:
             if self.registry.get(sid, {}).get("last_sheet_version")
             == version
         ])
+        if self.after_discovery is not None:
+            self.after_discovery()
+            self.after_discovery = None
         return [
             {"id": sid, "name": f"Sheet {sid}",
              "column_mapping": dict(COLUMNS)} for sid in self.sheets
+            if self.limited_to is None or sid in self.limited_to
         ]
 
     # -- Supabase --------------------------------------------------------
@@ -198,16 +219,22 @@ class World:
 
     def memory_writer(self) -> mock.MagicMock:
         def rows(sheet_id: int, _run: str, bucket: list) -> dict[str, Any]:
+            if sheet_id in self.unsaved:
+                return {"status": "errored", "affected": set(),
+                        "rows_errored": len(bucket)}
             self.row_state.setdefault(sheet_id, set()).update(
                 str(r["Work Request #"]) for r in bucket)
             return {"status": "ok", "affected": set(), "rows_errored": 0}
 
         def registry(sheets: list, _run: str, _kind: Any, versions: dict,
-                     **_kw: Any) -> None:
+                     capture_times: dict, **_kw: Any) -> None:
             for sheet in sheets:
                 self.registry[sheet["id"]] = {
                     "last_sheet_version": versions.get(sheet["id"]),
                     "column_mapping": sheet["column_mapping"],
+                    "last_read_at": capture_times[sheet["id"]],
+                    "last_full_read_at": capture_times[sheet["id"]],
+                    "read_at": capture_times[sheet["id"]],
                 }
 
         def groups(records: list, _run: str) -> None:
@@ -257,6 +284,7 @@ class EndToEndHoldTests(unittest.TestCase):
         audit.any_flag_enabled.return_value = False
         audit.lookup_group_hash.return_value = None
         checkin, stdout = mock.MagicMock(), io.StringIO()
+        alert = mock.MagicMock()
         excel = mock.MagicMock(side_effect=orch.generate_excel)
         values: list[tuple[Any, str, Any]] = [
             (config, "TEST_MODE", False), (gwp, "TEST_MODE", False),
@@ -276,6 +304,7 @@ class EndToEndHoldTests(unittest.TestCase):
             (orch, "_mem_reader", world.memory_reader()),
             (orch, "capture_checkin", checkin),
             (orch, "generate_excel", excel),
+            (fsh, "sentry_capture_failed_sheet_hold", alert),
         ]
         values += [(orch, name, value) for name, value in overrides.items()]
         with contextlib.ExitStack() as stack:
@@ -292,8 +321,12 @@ class EndToEndHoldTests(unittest.TestCase):
                 orch, "discover_source_sheets", side_effect=world.discover))
             stack.enter_context(sentry_sdk.isolation_scope())
             stack.enter_context(contextlib.redirect_stdout(stdout))
+            exit_code: Any = 0
             with self.assertLogs(level="INFO") as logs:
-                orch.main()
+                try:
+                    orch.main()
+                except SystemExit as exc:
+                    exit_code = exc.code
         uploaded = sorted(
             WR_RE.match(a.name).group(1)  # type: ignore[union-attr]
             for atts in world.attachments.values() for a in atts
@@ -306,6 +339,9 @@ class EndToEndHoldTests(unittest.TestCase):
             text="\n".join(r.getMessage() for r in logs.records),
             stdout=stdout.getvalue(),
             checkin=checkin.call_args.kwargs["status"],
+            alerts=alert.call_count,
+            exit_code=exit_code,
+            alert_text=repr(alert.call_args_list),
             reads=sorted(world.reads),
             recorded_reads=list(world.recorded_wr_reads),
         )
@@ -313,6 +349,7 @@ class EndToEndHoldTests(unittest.TestCase):
     def _baseline(self) -> None:
         first = self.run_once()
         self.assertEqual(first.uploaded, ALL_WRS)
+        self.assertEqual(first.exit_code, 0)
 
     def _change_all(self) -> None:
         """Every work request gets a new row on a sheet that works."""
@@ -395,12 +432,12 @@ class EndToEndHoldTests(unittest.TestCase):
         run = self.run_once()
         errors = [r.getMessage() for r in run.records
                   if r.levelname == "ERROR"]
-        summary = [m for m in errors if "billing file(s) held" in m]
-        self.assertEqual(len(summary), 1)
-        self.assertIn(str(SHEET_B), summary[0])
-        self.assertIn("1 billing file(s) held", summary[0])
+        self.assertEqual(run.alerts, 1)
+        self.assertIn(str(SHEET_B), run.alert_text)
+        self.assertIn("1 billing file(s) held", run.alert_text)
         for wr in ALL_WRS:
-            self.assertNotIn(wr, "\n".join(errors) + run.stdout)
+            self.assertNotIn(
+                wr, "\n".join(errors) + run.stdout + run.alert_text)
         self.assertIn(
             f"Work request {WR_SHARED} week 072626 primary held", run.text)
         self.assertIn("1 held (source sheet failed)", run.text)
@@ -455,13 +492,6 @@ class EndToEndHoldTests(unittest.TestCase):
         self.world.broken.add(SHEET_B)
         self._assert_everything_held()
 
-    def test_unconfirmed_last_run_holds_every_changed_file(self) -> None:
-        self._baseline()
-        self._change_all()
-        self.world.ledger[0]["notes"]["mem_confirmed"] = False
-        self.world.broken.add(SHEET_B)
-        self._assert_everything_held()
-
     def test_reset_run_deletes_nothing_and_builds_the_rest(self) -> None:
         self._baseline()
         before = {wr: self.world.names(wr) for wr in ALL_WRS}
@@ -510,6 +540,109 @@ class EndToEndHoldTests(unittest.TestCase):
         with mock.patch.object(fetch, "parse_price", parse):
             run = self.run_once()
         self.assertEqual(run.uploaded, [WR_A, WR_C])
+
+    def test_partly_read_last_run_does_not_count_as_a_record(self) -> None:
+        # Greptile, PR #468: the first run stops inside sheet B, before
+        # its WR_SHARED row, yet ends green with its writes confirmed.
+        self.world.sheets[SHEET_B][1]["Units Total Price"] = "bad"
+        real = fetch.parse_price
+
+        def parse(value: Any) -> float:
+            if value == "bad":
+                raise ValueError("bad row")
+            return real(value)
+
+        with mock.patch.object(fetch, "parse_price", parse):
+            self.run_once()
+        self.assertNotIn(WR_SHARED, self.world.row_state[SHEET_B])
+        self.assertTrue(self.world.ledger[0]["notes"]["mem_confirmed"])
+        self._change_all()
+        self.world.broken.add(SHEET_B)
+        self._assert_everything_held()
+
+    def test_run_from_before_this_record_holds_every_changed_file(
+        self,
+    ) -> None:
+        self._baseline()
+        self._change_all()
+        del self.world.ledger[0]["notes"][fsh.COMPLETE_READS_KEY]
+        self.world.broken.add(SHEET_B)
+        self._assert_everything_held()
+
+    def test_changed_rules_hold_every_changed_file(self) -> None:
+        # Greptile, PR #468: a row can become billable without an edit.
+        self._baseline()
+        self._change_all()
+        self.world.broken.add(SHEET_B)
+        flipped = not gwp.RATE_RECALC_SKIP_ORIGINAL_CONTRACT
+        with mock.patch.object(
+            gwp, "RATE_RECALC_SKIP_ORIGINAL_CONTRACT", flipped,
+        ):
+            run = self._assert_everything_held()
+        self.assertIn("rates, settings or code changed", run.text)
+
+    def test_edit_after_discovery_holds_every_changed_file(self) -> None:
+        self._baseline()
+        self._change_all()
+        self.world.broken.add(SHEET_B)
+        self.world.after_discovery = (
+            lambda: self.world.add_row(SHEET_B, WR_C))
+        self._assert_everything_held()
+
+    def test_unknown_live_version_holds_every_changed_file(self) -> None:
+        self._baseline()
+        self._change_all()
+        self.world.broken.add(SHEET_B)
+        self.world.no_version.add(SHEET_B)
+        self._assert_everything_held()
+
+    def test_limited_run_neither_loses_nor_invents_a_record(self) -> None:
+        self._baseline()
+        self.world.limited_to = {SHEET_A, SHEET_C}
+        self.run_once()
+        self.world.limited_to = None
+        self._change_all()
+        self.world.broken.add(SHEET_B)
+        self.assertEqual(self.run_once().uploaded, [WR_A, WR_C])
+
+        # B is read again but its rows are not saved; the limited run
+        # after it confirms only its own sheets.
+        self.world.broken.clear()
+        self.world.add_row(SHEET_B, WR_C)
+        self.world.unsaved.add(SHEET_B)
+        self.run_once()
+        self.world.limited_to = {SHEET_A, SHEET_C}
+        self.run_once()
+        self.assertTrue(self.world.ledger[0]["notes"]["mem_confirmed"])
+        self.world.limited_to = None
+        self._change_all()
+        self.world.broken.add(SHEET_B)
+        self._assert_everything_held()
+
+    def test_failed_read_does_not_move_the_saved_read_times(self) -> None:
+        self._baseline()
+        before = {s: r["read_at"] for s, r in self.world.registry.items()}
+        self.world.broken.add(SHEET_B)
+        self.run_once()
+        after = {s: r["read_at"] for s, r in self.world.registry.items()}
+        self.assertEqual(after[SHEET_B], before[SHEET_B])
+        self.assertGreater(after[SHEET_A], before[SHEET_A])
+
+    def test_run_without_any_row_reports_the_sheets_and_stops(self) -> None:
+        self._baseline()
+        before = {wr: self.world.names(wr) for wr in ALL_WRS}
+        self._change_all()
+        self.world.broken.update(self.world.sheets)
+        run = self.run_once()
+        self.assertEqual(run.exit_code, 1)
+        self.assertIn("No valid data rows found", run.text)
+        self.assertIn("3 source sheet(s) failed every read", run.text)
+        self.assertIn("::warning title=Billing files held", run.stdout)
+        self.assertEqual(run.alerts, 1)
+        self.assertEqual(run.checkin, MonitorStatus.ERROR)
+        self.assertEqual(self.world.ledger[0]["status"], "failed")
+        self.assertEqual(
+            {wr: self.world.names(wr) for wr in ALL_WRS}, before)
 
 
 class FetchSecondTryTests(unittest.TestCase):
@@ -571,6 +704,31 @@ class FetchSecondTryTests(unittest.TestCase):
         self.assertNotIn(SHEET_B, fetch.get_last_sheet_versions())
         capture.assert_called_once()
 
+    def test_over_limit_sheet_stops_the_run_whatever_fails_second(
+        self,
+    ) -> None:
+        class OverLimit(Exception):
+            pass
+
+        real, tries = self.world.get_sheet, []
+
+        def get_sheet(sheet_id: int, **kw: Any) -> NS:
+            if sheet_id == SHEET_B:
+                tries.append(kw)
+                # First try: unpaged read, then the paged fallback.
+                raise (OverLimit() if len(tries) == 1
+                       else RuntimeError("other failure"))
+            return real(sheet_id, **kw)
+
+        with mock.patch.object(
+            self.world, "get_sheet", get_sheet,
+        ), mock.patch.object(
+            fetch, "is_cell_limit_error",
+            side_effect=lambda exc: isinstance(exc, OverLimit),
+        ), self.assertRaisesRegex(RuntimeError, str(SHEET_B)):
+            self.fetch()
+        self.assertEqual(len(tries), 3)
+
 
 class DiscoverySecondTryTests(unittest.TestCase):
     SHEET = 5551111
@@ -613,13 +771,15 @@ class DiscoverySecondTryTests(unittest.TestCase):
 
 
 class ResolveScopeTests(unittest.TestCase):
-    LEDGER = [{"started_at": "t", "status": "success",
-               "notes": {"mem_confirmed": True}}]
+    LEDGER = [{"started_at": "t", "status": "success", "notes": {
+        fsh.COMPLETE_READS_KEY: {
+            "rules": "r1", "versions": {"1": 5, "2": 6}}}}]
 
     def resolve(self, failed: set[int], **kw: Any) -> fsh.HoldScope:
         args: dict[str, Any] = {
-            "unchanged_sheet_ids": {1, 2}, "ledger_rows": self.LEDGER,
+            "ledger_rows": self.LEDGER, "rules": "r1",
             "rows": [], "correction_pairs": lambda: set(),
+            "read_live_version": {1: 5, 2: 6}.get,
             "read_recorded_wrs": {1: {"11"}, 2: {"22"}}.get,
         }
         args.update(kw)
@@ -628,7 +788,8 @@ class ResolveScopeTests(unittest.TestCase):
     def test_no_failure_reads_nothing(self) -> None:
         boom = mock.Mock(side_effect=AssertionError)
         scope = self.resolve(
-            set(), read_recorded_wrs=boom, correction_pairs=boom)
+            set(), read_recorded_wrs=boom, correction_pairs=boom,
+            read_live_version=boom)
         self.assertIs(scope, fsh.NO_HOLD)
         self.assertFalse(scope.active or scope.holds("11"))
 
@@ -645,8 +806,21 @@ class ResolveScopeTests(unittest.TestCase):
         def boom(*_a: Any) -> Any:
             raise RuntimeError("down")
 
+        def ledger(**notes: Any) -> list[dict[str, Any]]:
+            return [{**self.LEDGER[0], "notes": notes}, *self.LEDGER]
+
+        key = fsh.COMPLETE_READS_KEY
         cases: dict[str, dict[str, Any]] = {
-            "one of two changed": {"unchanged_sheet_ids": {1}},
+            "one of two changed": {"read_live_version": {1: 5, 2: 7}.get},
+            "one version unknown": {"read_live_version": {1: 5}.get},
+            "version check raises": {"read_live_version": boom},
+            "one not recorded": {"ledger_rows": ledger(
+                **{key: {"rules": "r1", "versions": {"1": 5}}})},
+            "other rules": {"rules": "r2"},
+            "rules unknown": {"rules": "", "ledger_rows": ledger(
+                **{key: {"rules": "", "versions": {"1": 5, "2": 6}}})},
+            "writes confirmed, reads not": {
+                "ledger_rows": ledger(mem_confirmed=True)},
             "no ledger": {"ledger_rows": None},
             "empty ledger": {"ledger_rows": []},
             "last run failed": {"ledger_rows": [
@@ -661,13 +835,110 @@ class ResolveScopeTests(unittest.TestCase):
                 scope = self.resolve({1, 2}, **kw)
                 self.assertTrue(scope.holds_everything)
                 self.assertTrue(scope.holds("any"))
+                self.assertTrue(scope.reason)
+
+    def test_smartsheet_outage_is_asked_once(self) -> None:
+        read = mock.Mock(return_value=None)
+        self.resolve({1, 2}, read_live_version=read)
+        read.assert_called_once()
 
     def test_only_proven_sheets_keep_their_saved_version(self) -> None:
-        scope = self.resolve({1, 2}, unchanged_sheet_ids={1})
-        versions = fsh.registry_versions(
-            scope, {3: 9},
-            {1: {"last_sheet_version": 5}, 2: {"last_sheet_version": 6}})
-        self.assertEqual(versions, {1: 5, 3: 9})
+        scope = self.resolve({1, 2}, read_live_version={1: 5, 2: 7}.get)
+        self.assertEqual(
+            fsh.registry_versions(scope, {3: 9}), {1: 5, 3: 9})
+
+    def test_failed_sheets_keep_their_saved_read_time(self) -> None:
+        scope = self.resolve({1, 2, 3})
+        times = fsh.registry_read_times(
+            scope, {1: "now", 2: "now", 3: "now", 4: "now"},
+            {1: {"last_read_at": "t2", "last_full_read_at": "t1"},
+             2: {"last_read_at": "t2", "last_full_read_at": None}})
+        self.assertEqual(times, {1: "t1", 2: "t2", 3: None, 4: "now"})
+
+    def test_same_wr_token_as_the_writer_and_the_file_names(self) -> None:
+        for raw in (90101.0, "90101", "WR 9/1", "é-9_1", "x" * 60, None, ""):
+            with self.subTest(raw):
+                self.assertEqual(
+                    fsh.sanitized_wr(raw),
+                    mem_writer._sanitized_wr({"Work Request #": raw}))
+                if raw:
+                    self.assertEqual(
+                        fsh.sanitized_wr(raw),
+                        config._RE_SANITIZE_HELPER_NAME.sub(
+                            "_", str(raw).split(".")[0])[:50])
+
+
+class RulesFingerprintTests(unittest.TestCase):
+    def test_stable_and_sensitive_to_each_input(self) -> None:
+        base = fsh.rules_fingerprint()
+        self.assertTrue(base)
+        self.assertEqual(fsh.rules_fingerprint(), base)
+        with tempfile.TemporaryDirectory() as tmp:
+            rates = Path(tmp) / "rates.csv"
+            rates.write_text("CU,price\nZZ-1,1\n", encoding="utf-8")
+            code = Path(tmp) / "repo"
+            for name in ("pipeline", "pipeline_memory"):
+                (code / name).mkdir(parents=True)
+            (code / "generate_weekly_pdfs.py").write_text("x = 1\n")
+            changes = [
+                (gwp, "RATE_CUTOFF_DATE", "2031-01-01"),
+                (pricing, "RATE_RECALC_WEEKLY_FALLBACK",
+                 not pricing.RATE_RECALC_WEEKLY_FALLBACK),
+                (gwp, "SUBCONTRACTOR_RATE_RECALC_PREACCEPTANCE_ENABLED",
+                 not gwp.SUBCONTRACTOR_RATE_RECALC_PREACCEPTANCE_ENABLED),
+                (gwp, "SUBCONTRACTOR_SHEET_IDS", {SHEET_B}),
+                (pricing, "OLD_RATES_CSV", str(rates)),
+                (pricing, "NEW_RATES_CSV", str(rates)),
+                (pricing, "SUBCONTRACTOR_RATES_CSV", str(rates)),
+                (fsh, "_REPO_ROOT", code),
+            ]
+            for module, name, value in changes:
+                with self.subTest(name), mock.patch.object(
+                    module, name, value,
+                ):
+                    self.assertNotEqual(fsh.rules_fingerprint(), base)
+
+    def test_failure_is_empty_not_an_error(self) -> None:
+        with mock.patch.object(fsh, "_REPO_ROOT", Path("/nonexistent")):
+            self.assertEqual(fsh.rules_fingerprint(), "")
+
+
+class SentryAlertTests(unittest.TestCase):
+    def test_alert_carries_no_source_rows(self) -> None:
+        # Greptile, PR #468: Foreman Notes mapping is off, so only the
+        # event's own tag can remove the caller's local variables.
+        events: list[Any] = []
+        client = sentry_sdk.Client(
+            dsn="https://key@example.invalid/1",
+            transport=lambda event: None,
+            before_send=lambda event, _hint: events.append(
+                observability._scrub_sheet_drop_frame_vars(event)),
+            attach_stacktrace=True, include_local_variables=True,
+            integrations=[LoggingIntegration(
+                level=logging.INFO, event_level=logging.ERROR)],
+        )
+        scope = fsh.HoldScope(fsh.MODE_ALL, frozenset({SHEET_B}))
+
+        def caller() -> None:
+            all_rows = [{"Foreman": "Private Person"}]
+            fsh.report_run_end(
+                scope, [(WR_B, "072626", "primary")], github_actions=False)
+            fsh.report_no_rows({SHEET_B}, github_actions=False)
+            self.assertTrue(all_rows)
+
+        with mock.patch.object(
+            fn, "mapping_enabled", return_value=False,
+        ), mock.patch.object(
+            observability, "SENTRY_DSN", "https://key@example.invalid/1",
+        ), sentry_sdk.isolation_scope() as iso:
+            iso.set_client(client)
+            caller()
+        self.assertEqual(len(events), 2)
+        sent = repr(events)
+        self.assertIn(str(SHEET_B), sent)
+        self.assertIn("1 billing file(s) held", sent)
+        self.assertIn("'function': 'caller'", sent)
+        self.assertNotIn("Private Person", sent)
 
 
 class RecordedWrReaderTests(unittest.TestCase):

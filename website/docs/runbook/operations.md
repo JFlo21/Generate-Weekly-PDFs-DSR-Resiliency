@@ -82,8 +82,9 @@ files are generated.
   `held (source sheet failed)` for the list. Sentry gets one error with
   the sheet ID and counts, and the cron monitor shows a failed check-in.
 - **Only that sheet's work requests are held** when the pipeline can
-  prove which ones they are: the sheet has not changed since the last
-  run, and that run saved every sheet's rows.
+  prove which ones they are: the last run read the whole sheet and
+  saved its rows, the sheet has not changed since, and the rates,
+  settings and pipeline code are the same.
 - **Every file that would have been generated is held** when it cannot
   (`cannot prove which billing files they feed`, with the reason). The
   sheet-wide attachment cleanup is skipped too.
@@ -96,7 +97,10 @@ files are generated.
   up later. Run the reset or forced run again.
 
 A sheet that fails during discovery, or a sheet over the cell limit that
-cannot be read in pages, still stops the whole run.
+cannot be read in pages, still stops the whole run. So does a run that
+cannot read a single billing row (`No valid data rows found`); its run
+page names the sheets that failed. No attachment changes in any of these
+cases.
 
 ## Source sheet at Smartsheet's cell limit
 

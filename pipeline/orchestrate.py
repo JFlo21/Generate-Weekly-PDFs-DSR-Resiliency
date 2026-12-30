@@ -3609,6 +3609,8 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
     # Hoisted for the finally-block cron check-in, like the above.
     _src_hold = _fsh.NO_HOLD
     _src_held_groups = {}
+    # Sheets this run read and saved completely (run_ledger.notes).
+    _src_complete_reads = {}
 
     # Sentry cron check-in: signal "in_progress" at session start
     _cron_monitor_slug = os.getenv("SENTRY_CRON_MONITOR_SLUG", "weekly-excel-generation")
@@ -3995,6 +3997,12 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                 span.set_data("rows_fetched", len(all_rows) if all_rows else 0)
         
         if not all_rows and not _incremental_empty_affected_run:
+            # Nothing was read at all: say which sheets failed, then stop.
+            # No attachment has been touched yet.
+            _fsh.report_no_rows(
+                _fetch.get_last_full_read_failed_sheet_ids(),
+                github_actions=GITHUB_ACTIONS_MODE,
+            )
             raise Exception("No valid data rows found")
         
         _phase_elapsed = (datetime.datetime.now() - _phase_start).total_seconds()
@@ -4033,13 +4041,17 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
 
         # Decide which billing files a failed source sheet feeds. Before
         # the memory write, so the saved rows are still the last run's.
+        _src_rules = "" if TEST_MODE else _fsh.rules_fingerprint()
         if not TEST_MODE:
             _src_hold = _fsh.resolve_hold_scope(
                 _fetch.get_last_full_read_failed_sheet_ids(),
-                unchanged_sheet_ids=_discovery.get_last_discovery_skip_sids(),
                 ledger_rows=_mem_ledger_rows,
+                rules=_src_rules,
                 rows=all_rows,
                 correction_pairs=_rc.active_pairs,
+                read_live_version=(
+                    lambda sid: _fetch.get_live_sheet_version(client, sid)
+                ),
                 read_recorded_wrs=_mem_reader.get_row_state_wrs,
             )
             _fsh.log_scope(_src_hold)
@@ -4089,6 +4101,18 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             # advanced row_state without its pairs reaching _mem_affected.
             if _memory_write_may_have_advanced_unseen(_mem_result):
                 _mem_regen_unknown = True
+
+        # What the next run may trust if one of these sheets fails then.
+        _src_complete_reads = _fsh.complete_reads(
+            ledger_rows=_mem_ledger_rows,
+            rules=_src_rules,
+            versions=_fetch.get_last_sheet_versions(),
+            source_sheet_ids=[s.get('id') for s in source_sheets],
+            failed_sheet_ids=_src_hold.failed_sheet_ids,
+            rows_saved=(
+                _resolved_mode == 'full' and _mem_memory_confirmed
+            ),
+        )
 
         # Phase 11 Plan 12 (G-11-37 mechanism B): the D-04 candidate is
         # affected | carried regeneration debt, and the pending pairs are
@@ -4149,9 +4173,10 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         if RUN_MEMORY_INCREMENTAL_ENABLED
                         else _fsh.registry_versions(
                             _src_hold, _fetch.get_last_sheet_versions(),
-                            _watermarks,
                         ),
-                        capture_times=_registry_capture_times,
+                        capture_times=_fsh.registry_read_times(
+                            _src_hold, _registry_capture_times, _watermarks,
+                        ),
                         full_read_sheets=_registry_full_read_ids,
                         column_mapping_sheets=_registry_mapping_sheets,
                         watermarks=_watermarks,
@@ -7178,6 +7203,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         regen_debt_pairs=[], regen_debt_overflow=False,
                         regen_debt_unknown=True,
                     )
+                _finish_kwargs[_fsh.COMPLETE_READS_KEY] = _src_complete_reads
                 # Phase 11 Plan 05 (INC-04, D-07/D-08): only present when
                 # the shadow parity block actually ran this run (None
                 # default means "never a fabricated verdict" -- see the
