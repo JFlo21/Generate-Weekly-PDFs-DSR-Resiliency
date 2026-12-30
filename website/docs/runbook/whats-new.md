@@ -5,25 +5,36 @@ title: What's New
 
 # What's New
 
-_Last updated: December 29, 2026 (updated automatically)_
+_Last updated: December 30, 2026 (updated automatically)_
 
 This page explains what each of our tools does and its recent updates, in everyday language.
+
+<!-- runbook-repo: JFlo21/Generate-Weekly-PDFs-DSR-Resiliency -->
+## Weekly Billing Reports (DSR Resiliency)
+
+> ℹ️ **What this system does:** Production billing engine that turns Smartsheet field data into polished, audit-ready weekly Excel reports — automatically.
+
+### 📋 Changelog — December 30, 2026
+
+- 📄 Help guides updated: automated plain-language update from Notion Worker
+
+<!-- /runbook-repo -->
 
 <!-- runbook-repo: JFlo21/linetec-inspector-manifest-generator -->
 ## linetec-inspector-manifest-generator
 
 > ℹ️ **What this system does:** Generates inspector-facing manifest Excel workbooks of ProMax claimed units for the AEP Texas Resiliency / LineTec program — one Work Request (WR) at a time — plus the review-loop variants (GF Review, priced GF, billers/DIF) that grew out of it.
 
-### 📋 Changelog — December 29, 2026
+### 📋 Changelog — December 30, 2026
 
+- ✅ Problem fixed: let an inspector return cut off by a deploy be sent again (BUG-334)
+- 🔒 Security improvement: Add a verify skill and a draft security document
 - ✅ Problem fixed: accept the GF's copy on the version minted for the inspector (BUG-329)
-- ✅ Problem fixed: let a GF add the same unit more than once at a point (BUG-326)
-- ✅ Problem fixed: the approval relay refuses a Register row that names another week (BUG-315; starts from PR 's branch)
+- ✅ Problem fixed: check for a newer GF workbook before a carried approval assigns the inspector (BUG-332)
+- ✅ Problem fixed: refuse an inspector return on a copy the GF has replaced (BUG-327)
 - • Use the GF quantity for matching ProMax claims across returns and refreshes
-- ✅ Problem fixed: ignore routine Decision Sync Attention texts (BUG-143)
-- ✅ Problem fixed: hold an inspector decision when no unlock record can be read ()
-- ✅ Problem fixed: refuse an added unit whose Work Type has no price (BUG-284)
-- ✨ New capability: Sentry errors name their run, and Smartsheet API errors are split by status and code
+- ✅ Problem fixed: stop using up a version number when nothing is delivered (BUG-320)
+- 📄 Help guides updated: load the Graphify guide and the frontend lane only when needed
 
 <!-- /runbook-repo -->
 
@@ -36,23 +47,12 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 <!-- /runbook-repo -->
 
-<!-- runbook-repo: JFlo21/Generate-Weekly-PDFs-DSR-Resiliency -->
-## Weekly Billing Reports (DSR Resiliency)
-
-> ℹ️ **What this system does:** Production billing engine that turns Smartsheet field data into polished, audit-ready weekly Excel reports — automatically.
-
-### 📋 Changelog — December 29, 2026
-
-- 📄 Help guides updated: automated plain-language update from Notion Worker
-
-<!-- /runbook-repo -->
-
 <!-- runbook-repo: JFlo21/smartsheet-auditor -->
 ## AI powered repository that will look back and check on my smartsheet to analyze for duplications of work requests line items
 
 > ℹ️ **What this system does:** Automated read-only auditor for Smartsheet data that detects duplicate rows, learns patterns over time using machine learning, and publishes a professional audit dashboard to GitHub Pages every week.
 
-### 📋 Changelog — December 29, 2026
+### 📋 Changelog — December 30, 2026
 
 - • 📊 Audit: 2026-12-28T06:51:50Z
 
@@ -468,7 +468,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Internal Docusaurus 3.x runbook + changelog for the Linetec Resiliency platform.
 
-### 📋 Changelog — December 29, 2026
+### 📋 Changelog — December 30, 2026
 
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
 
