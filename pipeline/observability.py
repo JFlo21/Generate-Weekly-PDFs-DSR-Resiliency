@@ -287,8 +287,8 @@ def sentry_capture_failed_sheet_hold(message: str) -> None:
     ``main()`` holds every source row when this fires, and
     ``attach_stacktrace`` would serialize its locals. The
     ``error_location`` tag makes ``before_send_filter`` strip them, plus
-    the run's breadcrumbs and audit results. ``message`` must hold sheet ids and
-    counts only.
+    the run's breadcrumbs and audit results. ``message`` must hold sheet
+    ids and counts only.
     """
     if not SENTRY_DSN:
         return
