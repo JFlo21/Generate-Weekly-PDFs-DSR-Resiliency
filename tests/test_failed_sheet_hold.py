@@ -557,6 +557,32 @@ class EndToEndHoldTests(unittest.TestCase):
         self.assertIn("_fetch_and_process_sheet", repr(sent))
         self.assertNotIn("Pat Example", repr(sent))
 
+    def test_authorization_summary_never_carries_rows_to_sentry(self) -> None:
+        # Greptile, PR #468: the summary is logged where the rows of every
+        # sheet that did read are still in the frame.
+        self._baseline()
+        real, events, tries = self.world.get_sheet, [], []
+
+        def refused_once(sheet_id: int, **kw: Any) -> NS:
+            if sheet_id == SHEET_B:
+                tries.append(sheet_id)
+                raise RuntimeError(
+                    '"statusCode": 403' if len(tries) == 1 else "timeout")
+            return real(sheet_id, **kw)
+
+        with mock.patch.object(
+            fn, "mapping_enabled", return_value=False,
+        ), mock.patch.object(
+            self.world, "get_sheet", refused_once,
+        ), sentry_sdk.isolation_scope() as iso:
+            iso.set_client(_sentry_client(events))
+            self.run_once()
+        sent = [e for e in events if "failed with 401/403" in repr(
+            e.get("logentry"))]
+        self.assertEqual(len(sent), 1)
+        self.assertIn("get_all_source_rows", repr(sent))
+        self.assertNotIn("Pat Example", repr(sent))
+
     def test_new_folder_sheet_makes_a_record_untrusted(self) -> None:
         # Finding 2. Sheet B is in the static subcontractor list all along
         # and only the folder listing changes.

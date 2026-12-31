@@ -1711,10 +1711,11 @@ def get_all_source_rows(client, source_sheets):
                 f"the token secret (GitHub Actions → SMARTSHEET_API_TOKEN) "
                 f"or restore sharing, then re-run."
             )
-        logging.error(
-            f"🔐 {distinct_auth_failures} of {distinct_source_count} source "
-            f"sheets failed with 401/403 (authorization) — check token "
-            f"scopes / sheet sharing for those sheets."
-        )
+        with sheet_error_scope():  # this frame holds every row read
+            logging.error(
+                f"🔐 {distinct_auth_failures} of {distinct_source_count} "
+                f"source sheets failed with 401/403 (authorization) — check "
+                f"token scopes / sheet sharing for those sheets."
+            )
 
     return merged_rows
