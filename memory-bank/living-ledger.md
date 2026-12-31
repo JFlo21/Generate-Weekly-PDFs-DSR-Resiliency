@@ -10364,7 +10364,8 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
 - RULE - rate files load inside `observability.rate_loading_scope()`. In incremental mode the fetch
   runs twice, so a loader's plain `logging.error` could carry the first read's rows to Sentry.
 - RULE - an over-limit sheet still unread after the second try stops the run, whichever error the
-  second try raised.
+  second try raised. A 401/403 on the first try is kept the same way, so the authorization message is
+  not replaced by "No valid data rows found".
 - RULE - new code that generates, replaces or deletes an attachment must respect `_src_hold`.
 - Known limits: a folder-listing failure in discovery still drops sheets silently (not covered
   here); a forced run must

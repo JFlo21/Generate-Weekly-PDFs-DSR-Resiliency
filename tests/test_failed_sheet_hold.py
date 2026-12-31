@@ -789,6 +789,63 @@ class EndToEndHoldTests(unittest.TestCase):
         self.assertEqual(
             {wr: self.world.names(wr) for wr in ALL_WRS}, before)
 
+    def test_reset_with_incremental_on_checks_every_file_first(self) -> None:
+        # Graphify, PR #468: WR_C did not change, so an incremental group
+        # list would leave it out of the notes-token check and the purge
+        # would delete a file the run then holds. A reset reads in full.
+        from pipeline import orchestrate as orch
+
+        self._baseline()
+        self.world.add_row(SHEET_A, WR_A)
+        purge = mock.MagicMock()
+
+        def held(groups: Any) -> set[str]:
+            return {WR_C} & {
+                orch.derive_group_wr(rows) for rows in groups.values()}
+
+        run = self.run_once(
+            incremental=True, RESET_WR_LIST={WR_A, WR_C},
+            _notes_token_held_wrs=held, purge_existing_hashed_outputs=purge)
+        self.assertIn("trigger5_operator_flag", run.text)
+        self.assertEqual(
+            [c.args[2] for c in purge.call_args_list], [{WR_A}])
+
+    def test_edit_between_two_partial_tries_holds_every_file(self) -> None:
+        # Graphify, PR #468: the first try keeps two rows, then the sheet
+        # is edited and the second try keeps one newer row. Whichever is
+        # used, no file may be built from it.
+        self._baseline()
+        self._change_all()
+        before = {wr: self.world.names(wr) for wr in ALL_WRS}
+        self.world.add_row(SHEET_B, WR_B)
+        rows = self.world.sheets[SHEET_B]
+        good = [row["Units Total Price"] for row in rows]
+        rows[2]["Units Total Price"] = "bad"
+        real = fetch.parse_price
+
+        def parse(value: Any) -> float:
+            if value == "bad":
+                rows[0]["Units Total Price"] = "$999.00"
+                rows[1]["Units Total Price"] = "bad"
+                self.world.live_version[SHEET_B] += 1
+                raise ValueError("bad row")
+            return real(value)
+
+        for incremental in (False, True):
+            with self.subTest(incremental=incremental), mock.patch.object(
+                fetch, "parse_price", parse,
+            ):
+                run = self.run_once(incremental=incremental)
+                self.assertEqual(run.uploaded, [])
+                self.assertEqual(run.built, [])
+                self.assertEqual(
+                    {wr: self.world.names(wr) for wr in ALL_WRS}, before)
+        rows[1]["Units Total Price"], rows[2]["Units Total Price"] = good[1:]
+        self.world.live_version[SHEET_B] += 1
+        after = self.run_once()
+        self.assertEqual(after.uploaded, ALL_WRS)
+        self.assertEqual(after.row_counts[WR_B], 2)
+
     def test_missing_attachment_is_not_rebuilt_from_part_of_the_rows(
         self,
     ) -> None:

@@ -1578,6 +1578,7 @@ def get_all_source_rows(client, source_sheets):
         )
         _first_results = {id(source): result for source, result in _unclean}
         _first_over_limit = set(over_limit_failed_sheet_ids)
+        _first_auth_errors = set(auth_error_sheet_ids)
         failed_sheet_ids.clear()
         auth_error_sheet_ids.clear()
         over_limit_failed_sheet_ids.clear()
@@ -1589,6 +1590,12 @@ def get_all_source_rows(client, source_sheets):
         over_limit_failed_sheet_ids.extend(
             source.get('id') for source, _ in _still_unclean
             if source.get('id') in _first_over_limit
+        )
+        # Same for a 401/403: a sheet still unread keeps that diagnosis
+        # even if its second try failed with a different error.
+        auth_error_sheet_ids.extend(
+            source.get('id') for source, _ in _still_unclean
+            if source.get('id') in _first_auth_errors
         )
         for source, result in _still_unclean:
             # Partial rows are still merged (legacy contract; the hold in
