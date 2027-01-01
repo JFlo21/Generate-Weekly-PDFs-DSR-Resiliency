@@ -5,36 +5,25 @@ title: What's New
 
 # What's New
 
-_Last updated: December 31, 2026 (updated automatically)_
+_Last updated: January 1, 2027 (updated automatically)_
 
 This page explains what each of our tools does and its recent updates, in everyday language.
-
-<!-- runbook-repo: JFlo21/Generate-Weekly-PDFs-DSR-Resiliency -->
-## Weekly Billing Reports (DSR Resiliency)
-
-> ℹ️ **What this system does:** Production billing engine that turns Smartsheet field data into polished, audit-ready weekly Excel reports — automatically.
-
-### 📋 Changelog — December 31, 2026
-
-- 📄 Help guides updated: automated plain-language update from Notion Worker
-
-<!-- /runbook-repo -->
 
 <!-- runbook-repo: JFlo21/linetec-inspector-manifest-generator -->
 ## linetec-inspector-manifest-generator
 
 > ℹ️ **What this system does:** Generates inspector-facing manifest Excel workbooks of ProMax claimed units for the AEP Texas Resiliency / LineTec program — one Work Request (WR) at a time — plus the review-loop variants (GF Review, priced GF, billers/DIF) that grew out of it.
 
-### 📋 Changelog — December 31, 2026
+### 📋 Changelog — January 1, 2027
 
+- ✅ Problem fixed: bill 0 for an untouched unfinished line (RES-649)
+- ⚡ The system now runs faster (cut scheduled workflow time with lighter Smartsheet reads and once-a-day notices (RES-660))
+- 🔧 Behind-the-scenes maintenance to keep things running smoothly
 - ✅ Problem fixed: bill every copy of a repeated ProMax unit (RES-656)
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
 - ✅ Problem fixed: another week's GF workbook no longer blocks the submit (BUG-333)
 - ✅ Problem fixed: accept GF returns of older workbooks with repeated hand digs (BUG-331)
 - ✅ Problem fixed: keep source text out of formulas and know every server key (RES-654, RES-356)
-- 🔧 Behind-the-scenes maintenance to keep things running smoothly
-- ✅ Problem fixed: let an inspector return cut off by a deploy be sent again (BUG-334)
-- 🔒 Security improvement: Add a verify skill and a draft security document
 
 <!-- /runbook-repo -->
 
@@ -47,12 +36,23 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 <!-- /runbook-repo -->
 
+<!-- runbook-repo: JFlo21/Generate-Weekly-PDFs-DSR-Resiliency -->
+## Weekly Billing Reports (DSR Resiliency)
+
+> ℹ️ **What this system does:** Production billing engine that turns Smartsheet field data into polished, audit-ready weekly Excel reports — automatically.
+
+### 📋 Changelog — January 1, 2027
+
+- 📄 Help guides updated: automated plain-language update from Notion Worker
+
+<!-- /runbook-repo -->
+
 <!-- runbook-repo: JFlo21/smartsheet-auditor -->
 ## AI powered repository that will look back and check on my smartsheet to analyze for duplications of work requests line items
 
 > ℹ️ **What this system does:** Automated read-only auditor for Smartsheet data that detects duplicate rows, learns patterns over time using machine learning, and publishes a professional audit dashboard to GitHub Pages every week.
 
-### 📋 Changelog — December 31, 2026
+### 📋 Changelog — January 1, 2027
 
 - • 📊 Audit: 2026-12-28T06:51:50Z
 
@@ -468,7 +468,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Internal Docusaurus 3.x runbook + changelog for the Linetec Resiliency platform.
 
-### 📋 Changelog — December 31, 2026
+### 📋 Changelog — January 1, 2027
 
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
 
