@@ -43,6 +43,25 @@ Design contract
       misses them, since neither name contains a network tag; the name-based
       ``is_transient_network_error`` remains only as a fallback for a raw
       requests/urllib3/ssl error that escapes the SDK's wrapping.)
+    - ``json.JSONDecodeError`` — the SDK's response logger calls
+      ``json.loads`` on any body labelled ``application/json`` before it
+      looks at the HTTP status, so a 503 with an empty or HTML body under
+      that content type escapes as this raw error instead of the code-0
+      ``ApiError`` above (Sentry PYTHON-6X, PR #128). The status is read
+      back from the logger's frame (``json_error_http_status``) and the
+      error is handled as that status would be: a 429 gets the rate-limit
+      backoff, a 2xx or transient 5xx the exponential one, and any other
+      status (e.g. a permanent 403) is re-raised at once. An error with no
+      recoverable status keeps the exponential retry.
+    - ``MalformedResponseError`` — a 2xx whose body is not JSON. The SDK
+      RETURNS an ``OperationErrorResult`` for it instead of raising, even
+      with ``errors_as_exceptions(True)``, so it would otherwise count as
+      a success. ``raise_if_malformed`` converts it; the helper applies it
+      to whatever ``func`` returns.
+* Every backoff is jittered (up to ``_BACKOFF_JITTER_SECONDS``) so parallel
+  workers that fail together do not all retry together. A rate-limit
+  backoff is jittered DOWNWARD: 15+30+45 already equals the default
+  ``max_total_sleep``, so adding to it would drop the last retry.
 * NEVER retry a non-transient error (e.g. a programming ``ValueError``): it is
   re-raised immediately so real bugs surface fast.
 * Total sleep across all attempts is bounded by ``max_total_sleep`` so a
@@ -54,20 +73,26 @@ Design contract
   to a SANITIZED Sentry capture (frame locals stripped) so a dropped source
   sheet is loud — without exfiltrating sampled row PII.
 
-This module imports only the stdlib and ``smartsheet.exceptions`` — no
+This module imports only the stdlib and the ``smartsheet`` SDK — no
 ``pipeline`` siblings — so it is safe to import anywhere with zero risk of an
 import cycle.
 """
 from __future__ import annotations
 
+import json
 import logging
+import random
 import time
 from typing import Any, Callable
 
 import smartsheet.exceptions as ss_exc
+from smartsheet.smartsheet import OperationErrorResult
 
 __all__ = [
     "smartsheet_call_with_retry",
+    "raise_if_malformed",
+    "MalformedResponseError",
+    "json_error_http_status",
     "is_transient_network_error",
     "is_cell_limit_error",
     "get_sheet_paged",
@@ -99,7 +124,23 @@ _ROW_FILTER_KWARGS: frozenset[str] = frozenset(
     {"row_ids", "row_numbers", "rows_modified_since", "filter_id"}
 )
 
-# Typed exceptions that get an exponential backoff. Two groups:
+# Width (seconds) of the random spread applied to every backoff.
+_BACKOFF_JITTER_SECONDS: float = 1.0
+
+
+class MalformedResponseError(Exception):
+    """Smartsheet answered with a success status but a non-JSON body.
+
+    ``status_code`` is the HTTP status of that reply, or None if unknown.
+    """
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+# Typed exceptions that get an exponential backoff. Three groups (a
+# ``json.JSONDecodeError`` has its own status-aware branch in the helper):
 #   (1) Smartsheet API codes the SDK marks should_retry=True — it retries them
 #       inside its own ~15s window; we add a bounded secondary backoff.
 #   (2) The SDK's transport-layer wrappers. This is the load-bearing fix: real
@@ -109,12 +150,15 @@ _ROW_FILTER_KWARGS: frozenset[str] = frozenset(
 #       failures that the old class-name list silently missed. ``HttpError``
 #       also covers ``InternalServerError`` (HTTP 500, an ``HttpError`` subclass
 #       whose own constructor is broken in SDK 3.9.0, so it is rarely raised).
+#   (3) ``MalformedResponseError``: a 2xx the SDK could not parse and handed
+#       back as a return value instead of raising.
 _TRANSIENT_EXC: tuple[type[BaseException], ...] = (
     ss_exc.UnexpectedErrorShouldRetryError,  # API 4004
     ss_exc.ServerTimeoutExceededError,       # API 4002
     ss_exc.SystemMaintenanceError,           # API 4001
     ss_exc.UnexpectedRequestError,           # SDK wrapper: requests.RequestException
     ss_exc.HttpError,                        # SDK wrapper: SSLError; base of 500
+    MalformedResponseError,                  # 2xx with a non-JSON body
 )
 
 # Generic ``ApiError`` *result codes* that are transient but which the SDK
@@ -186,6 +230,54 @@ def _http_status_code(exc: BaseException) -> int | None:
         return None
 
 
+def json_error_http_status(exc: BaseException) -> int | None:
+    """Return the HTTP status of the reply whose body raised ``exc``.
+
+    The pinned SDK's ``Smartsheet._log_request`` runs ``json.loads`` on a
+    body labelled ``application/json`` before it reads the status, so the
+    ``JSONDecodeError`` it raises says nothing about the status. The
+    traceback still holds that frame, whose ``response`` local carries it.
+    Only the integer status is read, never the body. Returns None when the
+    error did not come from that SDK frame.
+    """
+    status: int | None = None
+    tb = exc.__traceback__
+    while tb is not None:
+        frame = tb.tb_frame
+        if (
+            frame.f_code.co_name == "_log_request"
+            and frame.f_globals.get("__name__") == "smartsheet.smartsheet"
+        ):
+            code = getattr(frame.f_locals.get("response"), "status_code", None)
+            if isinstance(code, int) and not isinstance(code, bool):
+                status = code
+        tb = tb.tb_next
+    return status
+
+
+def _jitter() -> float:
+    """Return a random spread in ``[0, _BACKOFF_JITTER_SECONDS]``."""
+    return random.uniform(0.0, _BACKOFF_JITTER_SECONDS)
+
+
+def raise_if_malformed(result: Any) -> Any:
+    """Return ``result``, or raise if the SDK could not parse the response.
+
+    Call this directly on an SDK result that a wrapped function consumes
+    itself instead of returning (the upload worker), because the retry
+    helper only sees the wrapped function's own return value. The message
+    carries the HTTP status only: the body is untrusted and the Actions
+    logs are public.
+    """
+    if isinstance(result, OperationErrorResult):
+        status = getattr(result.resp, "status_code", None)
+        raise MalformedResponseError(
+            f"Smartsheet returned HTTP {status} with a non-JSON body",
+            status if isinstance(status, int) else None,
+        )
+    return result
+
+
 def smartsheet_call_with_retry(
     func: Callable[..., Any],
     *args: Any,
@@ -216,14 +308,34 @@ def smartsheet_call_with_retry(
     last_exc: BaseException | None = None
     for attempt in range(1, max_attempts + 1):
         try:
-            return func(*args, **kwargs)
+            return raise_if_malformed(func(*args, **kwargs))
         except ss_exc.RateLimitExceededError as exc:
             last_exc = exc
-            backoff = 15.0 * attempt  # 15s, 30s, 45s — do not hammer a 429.
+            # Up to 15s, 30s, 45s — do not hammer a 429.
+            backoff = 15.0 * attempt - _jitter()
             kind = "rate limit"
+        except json.JSONDecodeError as exc:
+            # Greptile review (PR #128): the SDK raises this for ANY
+            # status whose application/json body is empty or not JSON,
+            # before its own 429 retry runs, so handle it by status.
+            status = json_error_http_status(exc)
+            if status == 429:
+                last_exc = exc
+                backoff = 15.0 * attempt - _jitter()
+                kind = "rate limit (HTTP 429, non-JSON body)"
+            elif (
+                status is None
+                or 200 <= status <= 299
+                or status in _RETRYABLE_HTTP_STATUS
+            ):
+                last_exc = exc
+                backoff = float(2 ** (attempt - 1)) + _jitter()
+                kind = f"JSONDecodeError http={status}"
+            else:
+                raise  # Permanent status (e.g. 403): fail fast.
         except _TRANSIENT_EXC as exc:
             last_exc = exc
-            backoff = float(2 ** (attempt - 1)) + 0.5  # 1.5, 2.5, 4.5, ...
+            backoff = float(2 ** (attempt - 1)) + _jitter()  # 1-2, 2-3, 4-5
             kind = type(exc).__name__
         except ss_exc.ApiError as exc:
             # Generic API error: retry the transient codes (4000) OR a
@@ -238,13 +350,13 @@ def smartsheet_call_with_retry(
             ):
                 raise
             last_exc = exc
-            backoff = float(2 ** (attempt - 1)) + 0.5
+            backoff = float(2 ** (attempt - 1)) + _jitter()
             kind = f"ApiError code={code} http={status}"
         except Exception as exc:  # noqa: BLE001 — narrowed by the guard below.
             if not is_transient_network_error(exc):
                 raise  # Non-transient (e.g. a real bug) — surface immediately.
             last_exc = exc
-            backoff = float(2 ** (attempt - 1)) + 0.5
+            backoff = float(2 ** (attempt - 1)) + _jitter()
             kind = type(exc).__name__
 
         # We only reach here via one of the except branches above, each of

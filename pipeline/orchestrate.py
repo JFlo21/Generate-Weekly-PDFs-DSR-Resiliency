@@ -58,7 +58,11 @@ from pipeline import upload as _upload
 from pipeline import attribution as _attr
 from pipeline import foreman_notes as _fn
 from pipeline import reporting_corrections as _rc
-from pipeline.retry import smartsheet_call_with_retry
+from pipeline.retry import (
+    MalformedResponseError,
+    raise_if_malformed,
+    smartsheet_call_with_retry,
+)
 # Phase 10 (MEM-01/MEM-03): independent run-memory shadow-write package --
 # NOT a ``pipeline`` submodule (deliberately outside the D-04 import-cycle
 # rule's scope; see pipeline_memory/__init__.py). Off by default via
@@ -6387,6 +6391,10 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                     # age) changes the delete→upload ordering guardrail and is
                     # deferred to a dedicated PR. Do NOT re-introduce a retry
                     # special-case here without that ordering change.
+                    # Exception (PR #128 review): a 2xx reply with a
+                    # non-JSON body is confirmed by one row listing after
+                    # the upload, below, so a committed file is neither
+                    # deleted nor duplicated by the retry.
                     deleted_count, skipped = delete_old_excel_attachments(
                         client, task['target_sheet_id'], target_row, task['wr_num'],
                         task['week_raw'], task['data_hash'],
@@ -6402,12 +6410,53 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         return 'skipped'
 
                     if not SKIP_UPLOAD:
-                        with open(task['excel_path'], 'rb') as file:
-                            _attach_result = client.Attachments.attach_file_to_row(
-                                task['target_sheet_id'],
-                                target_row.id,
-                                (task['filename'], file, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+                        _upload_started = datetime.datetime.now(
+                            datetime.timezone.utc)
+                        try:
+                            with open(task['excel_path'], 'rb') as file:
+                                _attach_result = client.Attachments.attach_file_to_row(
+                                    task['target_sheet_id'],
+                                    target_row.id,
+                                    (task['filename'], file, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+                                )
+                            # The retry helper sees only this function's
+                            # string result, so check the SDK result here:
+                            # an unparseable reply is not a confirmed upload.
+                            raise_if_malformed(_attach_result)
+                        except (MalformedResponseError, json.JSONDecodeError) as _ambiguous:
+                            # Greptile + Copilot review (PR #128): a 2xx
+                            # with a non-JSON body may already be
+                            # attached. Retrying blind would delete it (a
+                            # cache miss lists the row live and finds the
+                            # new, same-named file) or attach a duplicate
+                            # (the cached listing never shows it). Re-read
+                            # the row once: the file is there -> done; it
+                            # is not -> nothing committed, retry as
+                            # before; the row cannot be read ->
+                            # UploadUnconfirmedError (not retried; the
+                            # next run replaces the attachment).
+                            if not _upload.upload_may_have_committed(_ambiguous):
+                                raise
+                            _committed = _upload.find_committed_upload(
+                                client, task['target_sheet_id'],
+                                target_row.id, task['filename'],
+                                started_at=_upload_started,
+                                known_ids=[
+                                    getattr(_known, 'id', None)
+                                    for _known in (
+                                        attachment_cache.get(target_row.id)
+                                        or []
+                                    )
+                                ],
                             )
+                            if _committed is None:
+                                raise
+                            logging.warning(
+                                f"⚠️ Upload reply for {task['filename']} "
+                                f"was unreadable; the attachment is on "
+                                f"the row, so it is counted as uploaded"
+                            )
+                            _attach_result = _committed
                         # Phase 10 (MEM-01/MEM-03): capture the created
                         # attachment's id/name into the side channel for
                         # group_state's post-upload flush. A read-only

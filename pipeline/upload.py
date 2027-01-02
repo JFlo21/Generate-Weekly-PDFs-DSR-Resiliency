@@ -32,12 +32,20 @@ step), upload_deadline_passed.
 from __future__ import annotations
 
 import datetime
+import json
 import logging
+from types import SimpleNamespace
+from typing import Any, Iterable
 
 import sentry_sdk
 
 from pipeline.config import _RE_SANITIZE_HELPER_NAME
 from pipeline.observability import _redact_exception_message
+from pipeline.retry import (
+    MalformedResponseError,
+    json_error_http_status,
+    smartsheet_call_with_retry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +85,13 @@ def _build_target_sheet_map(client, sheet_id):
     """
     try:
         with sentry_sdk.start_span(op="smartsheet.api", name="Fetch target sheet for WR mapping") as span:
-            target_sheet = client.Sheets.get_sheet(sheet_id)
+            # A failed read here empties the map, and an empty map means
+            # no upload to this sheet for the whole run.
+            target_sheet = smartsheet_call_with_retry(
+                client.Sheets.get_sheet,
+                sheet_id,
+                label=f"target sheet {sheet_id} WR map",
+            )
             span.set_data("target_sheet_id", sheet_id)
             span.set_data("row_count", len(target_sheet.rows) if target_sheet.rows else 0)
         target_map: dict = {}
@@ -516,3 +530,104 @@ def upload_deadline_passed(
 ) -> bool:
     """True when *deadline* is set and *now* is at or past it."""
     return deadline is not None and now >= deadline
+
+
+# ── Ambiguous upload replies (Greptile + Copilot review, PR #128) ─────
+# An upload answered with a 2xx whose body is not JSON may already be
+# attached. Retrying the whole delete+upload then either deletes it (a
+# row with no cached attachments is listed live, and the new file has
+# the same clean name) or attaches a duplicate (the cached listing never
+# shows it). The worker re-reads the row once instead and treats the
+# upload as done when the file is there.
+
+
+class UploadUnconfirmedError(RuntimeError):
+    """An upload got an unreadable 2xx and the row could not confirm it.
+
+    Not a transient error, so the retry helper does not retry it: the
+    upload is reported as an error, its hash is not saved, and the next
+    run replaces whatever is on the row.
+    """
+
+
+def upload_may_have_committed(exc: BaseException) -> bool:
+    """True when *exc* came from a reply whose upload may have succeeded.
+
+    That is a 2xx with a non-JSON body (``MalformedResponseError``, or the
+    SDK's ``json.JSONDecodeError`` for one labelled application/json), or
+    such an error whose status is unknown. A non-2xx (e.g. an empty 503)
+    attached nothing, so it is retried as before.
+    """
+    if isinstance(exc, MalformedResponseError):
+        status = exc.status_code
+    elif isinstance(exc, json.JSONDecodeError):
+        status = json_error_http_status(exc)
+    else:
+        return False
+    return status is None or 200 <= status <= 299
+
+
+def find_committed_upload(
+    client: Any,
+    sheet_id: int,
+    row_id: int,
+    filename: str,
+    *,
+    started_at: datetime.datetime,
+    known_ids: Iterable[Any] = (),
+) -> Any | None:
+    """Look for the attachment an ambiguous upload may have created.
+
+    Lists the row's attachments once (with the shared retry) and returns
+    an object shaped like the SDK's attach result (``.data`` is the
+    attachment) for the newest attachment named *filename* that is not in
+    *known_ids* and was created at or after *started_at*. Returns None
+    when the row has no other attachment with that name, so the upload
+    did not commit and is safe to retry.
+
+    Raises:
+        UploadUnconfirmedError: the listing failed, or such an attachment
+            has no creation time or one before *started_at*. That is an
+            older copy whose delete failed, or this upload if the clocks
+            disagree or it finished within the second it started in
+            (Smartsheet's times are whole seconds). It must not count as
+            uploaded, and a retry could delete it.
+    """
+    try:
+        listing = smartsheet_call_with_retry(
+            client.Attachments.list_row_attachments,
+            sheet_id,
+            row_id,
+            include_all=True,
+            label=f"confirm upload on row {row_id}",
+        )
+        attachments = list(getattr(listing, "data", None) or [])
+    except Exception as exc:  # noqa: BLE001 -- any failure is "unconfirmed"
+        raise UploadUnconfirmedError(
+            f"could not re-read row {row_id} to confirm an upload whose "
+            f"reply was unreadable: {_redact_exception_message(exc)}"
+        ) from None
+    known = {str(i) for i in known_ids if i is not None}
+    committed: list[tuple[datetime.datetime, Any]] = []
+    unsure = False
+    for attachment in attachments:
+        if getattr(attachment, "name", None) != filename:
+            continue
+        if str(getattr(attachment, "id", None)) in known:
+            continue
+        created = getattr(attachment, "created_at", None)
+        if not isinstance(created, datetime.datetime) or created.tzinfo is None:
+            unsure = True
+        elif created >= started_at:
+            committed.append((created, attachment))
+        else:
+            unsure = True
+    if committed:
+        newest = max(committed, key=lambda pair: pair[0])[1]
+        return SimpleNamespace(data=newest)
+    if unsure:
+        raise UploadUnconfirmedError(
+            f"row {row_id} has an attachment with the uploaded name that "
+            f"may be an older copy, so the upload cannot be confirmed"
+        )
+    return None
