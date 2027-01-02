@@ -31,9 +31,14 @@ Symbols relocated from ``generate_weekly_pdfs.py`` (W5):
 from __future__ import annotations
 
 import collections
+import datetime
 import logging
 import os
+from typing import Any
 
+from smartsheet.exceptions import RateLimitExceededError
+
+from pipeline.attachment_listing import _preseed_live_attachment_listings
 from pipeline.change_detection import (
     build_group_identity,
     extract_data_hash_from_filename,
@@ -195,6 +200,18 @@ def _is_real_name_identifier(identifier: str | None) -> bool:
     return not _is_sentinel_identifier(token)
 
 
+def _log_sheet_stopped(sheet_id: Any) -> None:
+    """Say why the rest of a sheet's old attachments stay this run.
+
+    A lookup or delete still rate limited after its waits took about two
+    minutes, and each further one could take as long.
+    """
+    logging.warning(
+        f"🚦 Stopped removing attachments on sheet {sheet_id}: still rate "
+        "limited (429). The rest is left for a later run."
+    )
+
+
 def cleanup_untracked_sheet_attachments(
     client,
     target_sheet_id: int,
@@ -354,6 +371,9 @@ def cleanup_untracked_sheet_attachments(
                 attachments = attachment_cache[row.id]
             else:
                 attachments = client.Attachments.list_row_attachments(target_sheet_id, row.id).data
+        except RateLimitExceededError:
+            _log_sheet_stopped(target_sheet_id)
+            return
         except Exception:
             continue
         identity_groups = collections.defaultdict(list)
@@ -656,6 +676,9 @@ def cleanup_untracked_sheet_attachments(
                     f"🗑️ Removed off-contract variant on sheet "
                     f"{target_sheet_id}: {att.name}"
                 )
+            except RateLimitExceededError:
+                _log_sheet_stopped(target_sheet_id)
+                return
             except Exception as e:
                 logging.warning(
                     f"⚠️ Could not delete off-contract variant "
@@ -669,7 +692,16 @@ def cleanup_untracked_sheet_attachments(
             # keep_historical sees byte-identical behaviour here.
             if ident not in valid_wr_weeks and _effective_keep_historical:
                 continue
-            # Sort attachments newest first based on timestamp token
+            # Sort attachments newest first based on timestamp token.
+            # Clean filenames carry no token, so same-named duplicates tie
+            # on it; the upload date decides which one is newest instead of
+            # the order the listing happened to return them in.
+            def _uploaded_at(a: Any) -> float:
+                """Return the upload time in seconds, or 0.0 if unknown."""
+                created = getattr(a, 'created_at', None)
+                if isinstance(created, datetime.datetime):
+                    return created.timestamp()
+                return 0.0
             def _ts(a):
                 parts = a.name.split('_')
                 # Find timestamp (should be after WeekEnding_{week})
@@ -679,13 +711,18 @@ def cleanup_untracked_sheet_attachments(
                         if ts_candidate.isdigit() and len(ts_candidate) == 6:
                             return ts_candidate
                 return '000000'
-            atts_sorted = sorted(atts, key=_ts, reverse=True)
+            atts_sorted = sorted(
+                atts, key=lambda a: (_ts(a), _uploaded_at(a)), reverse=True,
+            )
             # Keep newest; remove others
             for old in atts_sorted[1:]:
                 try:
                     client.Attachments.delete_attachment(target_sheet_id, old.id)
                     removed_variants += 1
                     logging.info(f"🗑️ Removed older variant: {old.name}")
+                except RateLimitExceededError:
+                    _log_sheet_stopped(target_sheet_id)
+                    return
                 except Exception as e:
                     logging.warning(f"⚠️ Could not delete variant {old.name}: {e}")
     logging.info(
@@ -875,9 +912,37 @@ def purge_existing_hashed_outputs(
         return
     purged = 0
     scanned = 0
+    # One bulk listing for the sheet instead of one call per row; a row it
+    # did not seed (the bulk listing failed) is looked up on its own. A
+    # listing still rate limited after its waits skips the sheet instead:
+    # each per-row call could wait out the same limit again. The reset
+    # regenerates its groups either way, and each upload deletes the prior
+    # file of its own identity.
+    listings: dict = {}
+    try:
+        _preseed_live_attachment_listings(
+            client, target_sheet_id, {row.id for row in sheet.rows},
+            listings, raise_on_rate_limit=True,
+        )
+    except RateLimitExceededError:
+        logging.warning(
+            f"🚦 Remote hash reset skipped for sheet {target_sheet_id}: its "
+            "attachment listing is still rate limited (429). Nothing was "
+            "purged there; files are still regenerated and each upload "
+            "replaces its own older file, but old files matching no current "
+            "group may remain"
+        )
+        return
     for row in sheet.rows:
         try:
-            attachments = client.Attachments.list_row_attachments(target_sheet_id, row.id).data
+            attachments = listings[row.id] if row.id in listings else (
+                client.Attachments.list_row_attachments(
+                    target_sheet_id, row.id,
+                ).data
+            )
+        except RateLimitExceededError:
+            _log_sheet_stopped(target_sheet_id)
+            return
         except Exception:
             continue
         for att in attachments:
@@ -894,6 +959,9 @@ def purge_existing_hashed_outputs(
                 client.Attachments.delete_attachment(target_sheet_id, att.id)
                 purged += 1
                 logging.info(f"🗑️ Purged attachment: {name}")
+            except RateLimitExceededError:
+                _log_sheet_stopped(target_sheet_id)
+                return
             except Exception as e:
                 logging.warning(f"⚠️ Failed to purge attachment {name}: {e}")
     logging.info(f"🔥 Remote hash reset complete: purged {purged} / scanned {scanned} matching attachment(s)")

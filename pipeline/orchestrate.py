@@ -35,7 +35,8 @@ from concurrent.futures import (
 from typing import Any
 
 from dateutil import parser
-import smartsheet
+import smartsheet  # noqa: F401  (tests patch orchestrate.smartsheet)
+from smartsheet.exceptions import RateLimitExceededError
 import sentry_sdk
 from sentry_sdk.crons import capture_checkin
 from sentry_sdk.crons.consts import MonitorStatus
@@ -58,8 +59,17 @@ from pipeline import upload as _upload
 from pipeline import attribution as _attr
 from pipeline import foreman_notes as _fn
 from pipeline import reporting_corrections as _rc
+from pipeline.attachment_listing import (
+    _BULK_ATTACHMENT_LISTING_MAX_TOTAL,  # noqa: F401  (re-export)
+    _BULK_ATTACHMENT_LISTING_MAX_TOTAL_DEFAULT,  # noqa: F401  (re-export)
+    _is_row_attachment,  # noqa: F401  (re-export)
+    _parse_bulk_listing_ceiling,  # noqa: F401  (re-export)
+    _preseed_live_attachment_listings,
+)
 from pipeline.retry import (
     MalformedResponseError,
+    RateLimitAwareBackoff,
+    build_smartsheet_client,
     raise_if_malformed,
     smartsheet_call_with_retry,
 )
@@ -1295,209 +1305,6 @@ def _live_row_attachments(
     if memo is not None:
         memo[row_id] = listing
     return listing
-
-
-# Phase 11.1 (D-11.1-02): private ceiling for the bulk attachment-listing
-# pre-seed below -- NOT a time budget, and deliberately unlike the retired
-# ATTACHMENT_PREFETCH_MAX_MINUTES / ATTACHMENT_PREFETCH_FUTURE_TIMEOUT_SEC
-# sub-budgets (D-11.1-03). Order of magnitude above the ~1,900-row
-# skip-candidate scope (11.1-RESEARCH.md "Unresolved sizing risk"); at or
-# above this probed total a sheet's bulk listing is skipped and today's
-# shipped lazy per-row _live_row_attachments path is used instead
-# (D-11.1-05 accepted residual risk).
-_BULK_ATTACHMENT_LISTING_MAX_TOTAL_DEFAULT = 25000
-
-
-def _parse_bulk_listing_ceiling(raw: Any) -> int:
-    """Never-raising parse of ``BULK_ATTACHMENT_LISTING_MAX_TOTAL``.
-
-    Evaluated at module import (directly below), i.e. BEFORE the pre-seed's
-    own containment layers exist -- so a malformed operator value such as
-    ``25k`` or ``25,000`` must degrade to the default with a WARNING, never
-    raise and abort the scheduled billing run (PR #374 review; mirrors
-    ``pipeline.snapshot_drift._int_env``). Well-formed integers, including
-    ``0``, are honoured unchanged.
-    """
-    if raw is None:
-        return _BULK_ATTACHMENT_LISTING_MAX_TOTAL_DEFAULT
-    text = str(raw).strip()
-    if not text:
-        return _BULK_ATTACHMENT_LISTING_MAX_TOTAL_DEFAULT
-    try:
-        return int(text)
-    except (TypeError, ValueError):
-        logging.warning(
-            f"⚠️ BULK_ATTACHMENT_LISTING_MAX_TOTAL={raw!r} is not an "
-            f"integer -- using the default "
-            f"{_BULK_ATTACHMENT_LISTING_MAX_TOTAL_DEFAULT} (D-11.1-05)."
-        )
-        return _BULK_ATTACHMENT_LISTING_MAX_TOTAL_DEFAULT
-
-
-_BULK_ATTACHMENT_LISTING_MAX_TOTAL = _parse_bulk_listing_ceiling(
-    os.getenv('BULK_ATTACHMENT_LISTING_MAX_TOTAL')
-)
-
-
-_ATTACHMENT_PARENT_TYPE_FALLBACK_WARNED = False
-
-
-def _warn_attachment_parent_type_fallback() -> None:
-    """Log ONCE when ``AttachmentParentType`` cannot be imported.
-
-    Review fix (Phase 12 plan 02): the string-comparison fallback in
-    ``_is_row_attachment`` is fail-safe (an enum that is not a ``str``
-    subclass buckets every attachment as non-row, so attachment-identity
-    seeding quietly stops) but it must never be silent -- the SDK
-    breakage used to fail loudly at module import.
-    """
-    global _ATTACHMENT_PARENT_TYPE_FALLBACK_WARNED
-    if _ATTACHMENT_PARENT_TYPE_FALLBACK_WARNED:
-        return
-    _ATTACHMENT_PARENT_TYPE_FALLBACK_WARNED = True
-    logging.warning(
-        "⚠️ smartsheet.models.enums AttachmentParentType import failed; "
-        "_is_row_attachment is falling back to plain-string comparison "
-        "(attachment-identity seeding may stop for enum parent types)"
-    )
-
-
-def _is_row_attachment(att: Any) -> bool:
-    """Return True only for a ROW-parent attachment (Phase 11.1, D-11.1-02).
-
-    ``Attachment.parent_type`` is wrapped in the SDK's ``EnumeratedValue``
-    (11.1-RESEARCH.md Pitfall 4), not a bare Python ``Enum`` -- comparing it
-    against the real ``AttachmentParentType.ROW`` member is the
-    verified-correct form against the installed smartsheet-python-sdk
-    4.3.0. Also accepts the plain string spelling, so a future SDK
-    representation change degrades to "not a row attachment" (fail-safe:
-    no seeding) rather than risk mis-bucketing a SHEET- or COMMENT-parent
-    attachment onto a row id. Pure, no I/O, never raises.
-
-    WR-01 (Phase 12 plan 02): the deep ``smartsheet.models.enums``
-    import lives here, function-local, mirroring
-    ``pipeline/discovery.py``'s guarded function-local
-    ``smartsheet.models.*`` import pattern, instead of the module
-    preamble -- an SDK relocation now degrades this one helper (falls
-    back to the plain string comparison) instead of breaking the
-    production entry module's import.
-    """
-    parent_type = getattr(att, 'parent_type', None)
-    if parent_type is None:
-        return False
-    try:
-        from smartsheet.models.enums.attachment_parent_type import (  # noqa: PLC0415
-            AttachmentParentType,
-        )
-    except Exception:  # defensive: SDK path unavailable
-        _warn_attachment_parent_type_fallback()
-        return parent_type == 'ROW'
-    return parent_type == AttachmentParentType.ROW or parent_type == 'ROW'
-
-
-def _preseed_live_attachment_listings(
-    client: Any, sheet_id: Any, row_ids: 'set[Any] | frozenset[Any]',
-    memo: dict,
-) -> tuple[int, int]:
-    """Pre-seed the ``_live_row_attachments`` ``memo`` for every id in
-    ``row_ids`` from two bulk sheet-level attachment listings, instead of
-    paying one serial ``list_row_attachments`` call per skip-candidate row
-    inside the group loop (Phase 11.1, D-11.1-02 -- run 33512477875 spent
-    4425.8s at ~2.26 s/group after PR #373's per-row live existence
-    confirmation added a serial call to the loop; the existence semantics
-    stay correct here, only the call pattern changes).
-
-    NEVER raises. NEVER seeds a partial or unverified result for a sheet:
-    on any probe failure, listing failure, or a probed total above
-    ``_BULK_ATTACHMENT_LISTING_MAX_TOTAL``, nothing is seeded and every row
-    on that sheet falls through to today's shipped lazy per-row
-    ``_live_row_attachments`` path -- the fail-open-to-regenerate posture
-    is unchanged (D-11.1-05).
-
-    Returns ``(seeded_with_attachments, seeded_empty)`` -- the number of
-    ids in ``row_ids`` freshly seeded with at least one attachment and the
-    number freshly seeded with an empty list (for the per-sheet log line).
-    """
-    if not row_ids:
-        return 0, 0
-
-    with sentry_sdk.start_span(
-        op="smartsheet.bulk_attachment_listing",
-        name=f"Pre-seed live attachment listings: sheet {sheet_id}",
-    ) as _span:
-        try:
-            _probe = smartsheet_call_with_retry(
-                client.Attachments.list_all_attachments,
-                sheet_id, page_size=1,
-                label=f"attachment total_count probe sheet {sheet_id}",
-            )
-            _total = getattr(_probe, 'total_count', None)
-        except Exception as e:
-            logging.warning(
-                f"⚠️ Attachment total_count probe failed for sheet "
-                f"{sheet_id} (Phase 11.1, non-fatal, seeding nothing): {e}"
-            )
-            _span.set_data("preseed_outcome", "probe_failed")
-            return 0, 0
-
-        logging.info(
-            f"📎 Attachment total_count probe: sheet {sheet_id} = {_total}"
-        )
-        _span.set_data("total_count", _total)
-
-        if (
-            _total is not None
-            and _total > _BULK_ATTACHMENT_LISTING_MAX_TOTAL
-        ):
-            logging.error(
-                f"⚠️ Bulk attachment listing skipped for sheet {sheet_id}: "
-                f"total_count {_total} exceeds the "
-                f"{_BULK_ATTACHMENT_LISTING_MAX_TOTAL} ceiling (Phase "
-                f"11.1, D-11.1-05). Remedy: the bounded per-skip-candidate "
-                f"prefetch (option (b)) documented in 11.1-RESEARCH.md. "
-                f"Falling back to today's lazy per-row path for this "
-                f"sheet."
-            )
-            _span.set_data("preseed_outcome", "over_ceiling")
-            return 0, 0
-
-        try:
-            _listing_result = smartsheet_call_with_retry(
-                client.Attachments.list_all_attachments,
-                sheet_id, include_all=True,
-                label=f"bulk attachment listing sheet {sheet_id}",
-            )
-        except Exception as e:
-            logging.warning(
-                f"⚠️ Bulk attachment listing failed for sheet {sheet_id} "
-                f"(Phase 11.1, non-fatal, seeding nothing): {e}"
-            )
-            _span.set_data("preseed_outcome", "listing_failed")
-            return 0, 0
-
-        _by_row: dict = {}
-        for _att in (getattr(_listing_result, 'data', None) or []):
-            if _is_row_attachment(_att) and _att.parent_id in row_ids:
-                _by_row.setdefault(_att.parent_id, []).append(_att)
-
-        seeded_with = 0
-        seeded_empty = 0
-        for _row_id in row_ids:
-            _bucket = _by_row.get(_row_id, [])
-            # setdefault is deliberate: an entry a live lookup already
-            # placed in the memo must win over a bulk-derived one.
-            _existing = memo.setdefault(_row_id, _bucket)
-            if _existing is _bucket:
-                if _bucket:
-                    seeded_with += 1
-                else:
-                    seeded_empty += 1
-
-        _span.set_data("seeded_with_attachments", seeded_with)
-        _span.set_data("seeded_empty", seeded_empty)
-        _span.set_data("preseed_outcome", "seeded")
-
-    return seeded_with, seeded_empty
 
 
 def _extract_attachment_id_name(attach_result: Any) -> tuple[Any, Any]:
@@ -3625,8 +3432,8 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             _run_synthetic_test_mode(session_start)
             return
         
-        client = smartsheet.Smartsheet(API_TOKEN)
-        client.errors_as_exceptions(True)
+        _rate_limit_backoff = RateLimitAwareBackoff()
+        client = build_smartsheet_client(API_TOKEN, _rate_limit_backoff)
 
         # ── Phase 2 Plan 03: isolated garbage-attachment remediation mode ──
         # REMEDIATE_CLAIMERS defaults OFF ('0') — never fires on scheduled cron.
@@ -4534,7 +4341,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
         # wrote), so cleanup_untracked_sheet_attachments -- which prunes
         # off-contract / duplicate / legacy attachments group_state was
         # never told about -- deliberately never reads this cache; see
-        # the `_cleanup_cache = None` assignment below.
+        # the `_target_cleanup_cache` assignment below.
         #
         # Existence is different from identity (PR #373 review): the
         # unchanged-group skip gate (_has_existing_week_attachment) never
@@ -4543,10 +4350,15 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
         # with its billing report missing. That gate confirms against
         # _live_row_attachments (one memoized live listing per row).
         # ──────────────────────────────────────────────────────────
-        attachment_cache = {}  # row_id -> list of attachment-like objects
-        # row_id -> LIVE list_row_attachments listing (skip-gate
-        # confirmation; populated lazily by _live_row_attachments)
-        _live_attachment_listings: dict = {}
+        #
+        # Both caches are split by sheet ID first. A row ID alone could
+        # match a row on the other sheet, and what these return decides
+        # whether a file is skipped and which old file is deleted.
+        # sheet_id -> row_id -> list of attachment-like objects
+        attachment_cache: dict = collections.defaultdict(dict)
+        # sheet_id -> row_id -> LIVE list_row_attachments listing
+        # (skip-gate confirmation; filled lazily by _live_row_attachments)
+        _live_attachment_listings: dict = collections.defaultdict(dict)
         # ──────────────────────────────────────────────────────────
         # Phase 11.1 (D-11.1-02): pre-seed the memo just declared above
         # from two bulk sheet-level attachment listings, instead of
@@ -4586,7 +4398,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                             _preseed_live_attachment_listings(
                                 client, _preseed_sheet_id,
                                 _preseed_row_ids,
-                                _live_attachment_listings,
+                                _live_attachment_listings[_preseed_sheet_id],
                             )
                         )
                         logging.info(
@@ -4645,7 +4457,9 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                                     _stub_row_id = _stub_row.id
                             if _stub_row_id is None:
                                 continue
-                            attachment_cache.setdefault(_stub_row_id, []).append(
+                            attachment_cache[
+                                _entry['target_sheet_id']
+                            ].setdefault(_stub_row_id, []).append(
                                 _GroupStateAttachmentStub(
                                     _entry['attachment_id'],
                                     _entry['attachment_name'],
@@ -5657,7 +5471,9 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                                     cached_attachments=_live_row_attachments(
                                         client, TARGET_SHEET_ID,
                                         target_row.id,
-                                        _live_attachment_listings,
+                                        _live_attachment_listings[
+                                            TARGET_SHEET_ID
+                                        ],
                                     ),
                                 )
                                 if not has_attachment:
@@ -5702,7 +5518,9 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                                                 client,
                                                 SUBCONTRACTOR_PPP_SHEET_ID,
                                                 _ppp_skip_row.id,
-                                                _live_attachment_listings,
+                                                _live_attachment_listings[
+                                                    SUBCONTRACTOR_PPP_SHEET_ID
+                                                ],
                                             )
                                         ),
                                     )
@@ -6329,6 +6147,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
         # This is the primary runtime optimization — reduces upload time by ~Nx with N workers.
         if _upload_tasks:
             _upload_start = datetime.datetime.now()
+            _upload_429_before = _rate_limit_backoff.rate_limit_hits
             logging.info(f"\n{'='*60}")
             logging.info(f"📤 PARALLEL UPLOAD PHASE: {len(_upload_tasks)} files with {PARALLEL_WORKERS} workers")
             logging.info(f"{'='*60}")
@@ -6400,7 +6219,9 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         task['week_raw'], task['data_hash'],
                         variant=task['variant'], identifier=task['file_identifier'],
                         force_generation=force_this,
-                        cached_attachments=attachment_cache.get(target_row.id),
+                        cached_attachments=attachment_cache[
+                            task['target_sheet_id']
+                        ].get(target_row.id),
                         dry_run=SKIP_UPLOAD
                     )
                     if force_this and skipped:
@@ -6444,7 +6265,9 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                                 known_ids=[
                                     getattr(_known, 'id', None)
                                     for _known in (
-                                        attachment_cache.get(target_row.id)
+                                        attachment_cache[
+                                            task['target_sheet_id']
+                                        ].get(target_row.id)
                                         or []
                                     )
                                 ],
@@ -6545,6 +6368,13 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
 
             _upload_elapsed = (datetime.datetime.now() - _upload_start).total_seconds()
             logging.info(f"⚡ Upload phase complete: {_groups_uploaded} uploaded, {_upload_errors} errors in {_upload_elapsed:.1f}s (parallel w/{PARALLEL_WORKERS} workers)")
+            _upload_429 = (
+                _rate_limit_backoff.rate_limit_hits - _upload_429_before
+            )
+            logging.info(
+                f"🚦 Smartsheet rate limits (429) during uploads: "
+                f"{_upload_429}"
+            )
             # Upload deadline (2026-12-21): 'deferred' is neither an
             # upload nor an error. ONE counts-only summary (no file /
             # WR / foreman names -- logs can carry PII). The flag holds
@@ -6768,7 +6598,8 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
         if not TEST_MODE and not _mem_groups_truncated:
             try:
                 _remove_empty_displaced_attachments(
-                    client, groups, target_map, attachment_cache,
+                    client, groups, target_map,
+                    attachment_cache[TARGET_SHEET_ID],
                     _identity_switches,
                     target_sheet_id=TARGET_SHEET_ID,
                     skip_upload=SKIP_UPLOAD,
@@ -6778,7 +6609,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                     },
                     settled_group_keys=_corr_settled,
                     time_budget_exceeded=_time_budget_exceeded,
-                    live_listings=_live_attachment_listings,
+                    live_listings=_live_attachment_listings[TARGET_SHEET_ID],
                 )
             except Exception as _corr_del_exc:
                 _corr_pass_failed = True
@@ -6840,12 +6671,49 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             # carries no OTHER (off-contract / duplicate / legacy)
             # attachment, which is exactly what
             # cleanup_untracked_sheet_attachments exists to find. This
-            # consumer therefore always resolves via its per-row
-            # on-demand `list_row_attachments` fallback (T-11-41) rather
-            # than ever reading the group_state-seeded cache -- strictly
-            # safer than the retired bulk-Smartsheet-prefetch cache it
-            # used to (conditionally) receive.
-            _cleanup_cache = None
+            # consumer therefore never reads the group_state-seeded cache.
+            # It gets its own LIVE listing, read here, after the uploads:
+            # one bulk listing per sheet instead of one
+            # `list_row_attachments` call per row (~2,100 calls and 4-6
+            # minutes on every run). A sheet whose bulk listing fails is
+            # not seeded and falls back to the per-row lookup (T-11-41),
+            # unless it is still rate limited after its waits: then that
+            # sheet's cleanup is skipped this run, because every per-row
+            # call could wait as well. The next full run redoes it.
+            #
+            # One cache per sheet: the keys are row IDs alone, so a shared
+            # cache could hand one sheet's attachments to the other
+            # sheet's cleanup, which deletes what it is given.
+            _target_cleanup_cache: dict = {}
+            _ppp_cleanup_cache: dict = {}
+            if not SKIP_UPLOAD:  # a dry run prunes nothing
+                for _cleanup_sheet_id, _cleanup_sheet, _cleanup_cache in (
+                    (TARGET_SHEET_ID, _target_sheet_obj,
+                     _target_cleanup_cache),
+                    (SUBCONTRACTOR_PPP_SHEET_ID, _target_sheet_ppp_obj,
+                     _ppp_cleanup_cache),
+                ):
+                    _cleanup_row_ids = {
+                        _cleanup_row.id for _cleanup_row in
+                        (getattr(_cleanup_sheet, 'rows', None) or [])
+                    }
+                    try:
+                        _preseed_live_attachment_listings(
+                            client, _cleanup_sheet_id, _cleanup_row_ids,
+                            _cleanup_cache, raise_on_rate_limit=True,
+                        )
+                    except RateLimitExceededError:
+                        # An empty entry per row gives the cleanup below
+                        # nothing to look up and nothing to delete.
+                        _cleanup_cache.update(
+                            dict.fromkeys(_cleanup_row_ids, ()))
+                        logging.warning(
+                            "🚦 Attachment cleanup skipped for sheet "
+                            f"{_cleanup_sheet_id}: its attachment listing "
+                            "was still rate limited (429). "
+                            "Nothing is deleted there this run; the next "
+                            "full run checks it again."
+                        )
             # Phase 1.1 Bug B2 (D-09): TARGET_SHEET_ID cleanup is UNCHANGED —
             # accepts every variant currently routed to it (primary, helper,
             # vac_crew, aep_billable, reduced_sub, aep_billable_helper,
@@ -6914,7 +6782,8 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             with sentry_sdk.start_span(op="smartsheet.cleanup", name="Cleanup untracked sheet attachments"):
                 cleanup_untracked_sheet_attachments(
                     client, TARGET_SHEET_ID, valid_wr_weeks, TEST_MODE,
-                    attachment_cache=_cleanup_cache, target_sheet=_target_sheet_obj,
+                    attachment_cache=_target_cleanup_cache,
+                    target_sheet=_target_sheet_obj,
                     sub_wr_scope=_sub_scope,
                     # Empty set means the SUB-09 helper cleanup is off; coerce
                     # to None so the off-contract gate no-ops (the gate keys on
@@ -6957,15 +6826,13 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
             # included so live attachments are not pruned.
             #
             # Cache semantics (Phase 11 Plan 08, INC-05 retirement):
-            # ``_cleanup_cache`` is set ABOVE, unconditionally, to
-            # ``None`` for BOTH passes -- ``cleanup_untracked_sheet_
-            # attachments`` always resolves via its per-row on-demand
-            # `list_row_attachments` fallback rather than the
+            # ``_ppp_cleanup_cache`` is seeded ABOVE from a live bulk
+            # listing of the PPP sheet only, never from the
             # group_state-seeded ``attachment_cache`` the identity-check
             # consumers above use, since group_state cannot prove a row
             # carries no OTHER (off-contract / legacy) attachment. See
-            # the ``_cleanup_cache = None`` assignment's comment above
-            # for the full rationale.
+            # the ``_target_cleanup_cache`` comment above for the
+            # full rationale.
             #
             # Gates (in order, short-circuit on first False):
             #   1. SUBCONTRACTOR_RATE_VARIANTS_ENABLED (kill switch)
@@ -7004,7 +6871,7 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         SUBCONTRACTOR_PPP_SHEET_ID,
                         valid_wr_weeks,
                         TEST_MODE,
-                        attachment_cache=_cleanup_cache,
+                        attachment_cache=_ppp_cleanup_cache,
                         target_sheet=_target_sheet_ppp_obj,
                         variant_whitelist={'reduced_sub', 'reduced_sub_helper'},
                         sub_wr_scope=_sub_scope,
@@ -7024,6 +6891,13 @@ def main():  # pyright: ignore[reportGeneralTypeIssues]
                         dry_run=SKIP_UPLOAD,
                         held_wr_weeks=_fn_held_wr_weeks,
                     )
+
+        # Logged here, not in the session summary above: the attachment
+        # cleanups are the run's last Smartsheet calls.
+        logging.info(
+            f"🚦 Smartsheet rate limits (429) this run: "
+            f"{_rate_limit_backoff.rate_limit_hits}"
+        )
 
         # Cleanup legacy / stale Excel files so only current system outputs remain
         try:

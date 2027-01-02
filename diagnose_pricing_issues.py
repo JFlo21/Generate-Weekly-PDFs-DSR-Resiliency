@@ -9,13 +9,13 @@ might not appear in the generated reports, focusing on pricing-related exclusion
 import os
 import json
 import logging
-import smartsheet
 from datetime import datetime
 from collections import defaultdict, Counter
 from generate_weekly_pdfs import (
     discover_source_sheets, get_all_source_rows, 
     parse_price, is_checked, excel_serial_to_date
 )
+from pipeline.retry import build_smartsheet_client
 
 # Enable comprehensive diagnostics
 os.environ['TEST_MODE'] = 'true'
@@ -41,8 +41,7 @@ def analyze_pricing_issues():
             analyze_filtering_logic()
             return
         
-        client = smartsheet.Smartsheet(API_TOKEN)
-        client.errors_as_exceptions(True)
+        client = build_smartsheet_client(API_TOKEN)
         
         source_sheets = discover_source_sheets(client)
         

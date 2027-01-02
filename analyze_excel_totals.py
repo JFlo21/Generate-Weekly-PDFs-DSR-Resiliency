@@ -12,7 +12,7 @@ from generate_weekly_pdfs import (
     discover_source_sheets, get_all_source_rows, group_source_rows,
     parse_price, is_checked, excel_serial_to_date
 )
-import smartsheet
+from pipeline.retry import build_smartsheet_client
 
 # Enable diagnostics
 os.environ['TEST_MODE'] = 'true'
@@ -36,8 +36,7 @@ def analyze_total_calculation(expected_total=7094.58):
             analyze_synthetic_totals(expected_total)
             return
         
-        client = smartsheet.Smartsheet(API_TOKEN)
-        client.errors_as_exceptions(True)
+        client = build_smartsheet_client(API_TOKEN)
         
         # Get all data
         source_sheets = discover_source_sheets(client)

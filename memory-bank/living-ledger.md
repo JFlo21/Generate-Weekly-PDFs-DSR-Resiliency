@@ -10354,3 +10354,89 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   site. The SDK already retries 4001-4004 itself, so each extra layer multiplies requests.
 - Tests: `tests/test_smartsheet_retry.py` (includes the real SDK with a stubbed HTTP session),
   `tests/test_upload_malformed_response.py` (real `main()` driver).
+
+## [2026-12-29 21:20] One 60 s wait per 429, every 429 logged, cleanup lists attachments in bulk.
+
+- Gap: a 429 was retried in two layers, the SDK's (about 15 s) inside the helper's (15/30/45 s), so
+  one call could send 16 requests while the token was already over its limit. The 429s the SDK
+  recovered from by itself were invisible, because the facade silences the SDK's logger.
+- Change: `main()` builds the client with `pipeline.retry.RateLimitAwareBackoff`. It waits 60-61 s per
+  429, at most twice per request, logs a `🚦` WARNING each time and counts every 429. The run logs the
+  count for the upload phase and for the session. Codes 4001/4002/4004 keep the SDK's default backoff.
+- RULE - this replaces the "rate-limit jitter is SUBTRACTED" rule in `[2026-12-29 15:53]`:
+  `smartsheet_call_with_retry` no longer retries `RateLimitExceededError`. A new Smartsheet client that
+  relies on the helper must be built with `max_retry_time=RateLimitAwareBackoff()`, or it gets only the
+  SDK's default (30 s limit, so it gives up after about 15-19 s of waiting).
+- Follow-up, same PR (Greptile) - `backfill_attribution_snapshot.py`, `diagnose_pricing_issues.py` and
+  `analyze_excel_totals.py` reach the helper through discovery and fetch, so they need the setting too.
+  `tests/test_smartsheet_client_backoff.py` enforces the rule for every module that imports the pipeline.
+  `validate_system_health.py` and `backfill_cell_history_attribution.py` call the SDK directly, never the
+  helper, so their 429 handling did not change and they keep the SDK default.
+- No upload limiter was added. Smartsheet documents 30 file uploads per minute, but five runs on
+  2026-12-28/29 uploaded 10,018 files at 104-161 per minute with 0 upload errors. A strict cap would
+  add 42-65 minutes to each of them. Use the new counts before revisiting this.
+- Gap: the end-of-run cleanup made one `list_row_attachments` call per target-sheet row (956 + 1,166)
+  on every run: 3.7-5.8 minutes across eight runs. The reset purge did the same for 956 rows.
+- Change: both use `_preseed_live_attachment_listings` (one count probe and one bulk listing per
+  sheet). The cleanup listing is read after the uploads. If it fails, or the sheet is over
+  `BULK_ATTACHMENT_LISTING_MAX_TOTAL`, every row falls back to the per-row call (except after a 429, see below).
+- Follow-up, same PR - if a sheet's cleanup listing is still rate limited after its waits, that sheet's
+  end-of-run cleanup is skipped with a `🚦` WARNING: the per-row fallback could send up to 2,122 calls
+  that may each wait about 2 minutes. Nothing records the skip. A full run rebuilds `valid_wr_weeks`
+  from every group, so the next one cleans the sheet. The skip check keeps the per-row fallback.
+- Follow-up, same PR (owner decision 2026-12-30) - the reset purge skips its remote deletes the same way,
+  with its own `🚦` WARNING. The reset still regenerates its groups: the skip gate reads the `RESET_*`
+  settings, not the purge result. Each upload deletes the prior file of its own identity. A single old
+  file that matches no current group and no cleanup rule stays until another reset or a manual delete.
+  With `SUPABASE_HASH_STORE_AUTHORITATIVE` off (production has it on), an old file whose name carries the
+  same data hash is kept instead of being uploaded again.
+- Follow-up, same PR - checked with the real SDK against a local HTTPS server. A persistent 4003 sends 3
+  requests in about 120 s and raises `RateLimitExceededError`. Gap: a 429 without the 4003 code (HTML, or
+  JSON with no `errorCode`) arrived as a plain `ApiError`, so cleanup and reset made one call per row (956
+  in the test). Change: `as_rate_limit_error` also checks the HTTP status, so both skip the sheet. Such a
+  429 is not waited out or counted. One labelled `application/json` with an unparsable body still falls
+  back per row, because the SDK raises `JSONDecodeError` and drops the status.
+- The SDK's HTTPS adapter (urllib3 `Retry(total=1)`) obeys `Retry-After` before `RateLimitAwareBackoff` sees
+  the 429: up to 6 requests per call, unlogged, and a wait as long as the header asks (6 h cap). The SDK
+  also sets no request timeout. Smartsheet's error-code page documents only 429/4003, with no header.
+- RULE - if incremental runs are ever enabled, a skipped cleanup waits for the next FULL run: an
+  incremental run only prunes duplicates of the groups it processed.
+- Follow-up, same PR - the TARGET and PPP cleanups shared one cache keyed by row ID alone. A row ID on
+  both sheets would have let one sheet's cleanup act on the other's files, and hidden a failed listing.
+  Smartsheet does not document how far a row ID is unique, and no overlap was seen in production logs.
+  Each sheet now has its own cache. The same applies to the two older group-loop caches, the skip
+  check's live listings and the upload delete step's `group_state` stubs: both are now keyed by sheet
+  ID, then row ID.
+- Follow-up, same PR - `_is_row_attachment` without the SDK's enum import compares the parent type's
+  name. A bare enum member never equals `'ROW'`, so every row would have been recorded as empty.
+- RULE - an attachment cache keyed by row ID holds ONE sheet. A cache for several sheets needs the sheet
+  ID in its key.
+- Follow-up, same PR - the bulk listing helpers moved from `orchestrate.py` to
+  `pipeline/attachment_listing.py`, because `cleanup.py` had to import `orchestrate` inside a function.
+  `cleanup.py` and `attachment_listing.py` must never import `orchestrate`.
+- Follow-up, same PR - the run's 429 total is logged after the attachment cleanups, not in the session
+  summary, which is written before them and would miss their 429s.
+- RULE - cleanup must never depend on listing order. Clean filenames carry no timestamp token, so
+  same-named duplicates tied and the first one listed was kept. The upload date now breaks the tie.
+- Tests: `tests/test_bulk_cleanup_listing.py`, `tests/test_smartsheet_retry.py` (real SDK, stubbed HTTP).
+
+## [2026-12-30 17:00] One policy for every 429, and an upload counts only when it is on the row.
+
+- Supersedes, in `[2026-12-29 21:20]`: the client rule, `as_rate_limit_error` (removed), the 429s that were
+  "not waited out or counted", and the `Retry-After` note.
+- Gap: PR #128 made an unreadable 429 wait 15/30/45 s and PR #466 waited 60 s for code 4003 only, so
+  combined they had three policies. An unparsable 429 still caused one call per row in cleanup and reset.
+- Change: `pipeline.retry.build_smartsheet_client` builds every client. A response hook gives each 429 the
+  documented 4003 body, so the SDK treats HTML, empty, no-code and mislabelled ones alike: 60-61 s, at most
+  twice, then `RateLimitExceededError`, for wrapped and direct calls. urllib3 no longer resends a 429 that
+  has `Retry-After`; it still does for 413 and 503.
+- RULE - a module that imports the pipeline builds its client with `build_smartsheet_client`, never with
+  `smartsheet.Smartsheet(...)`. `tests/test_smartsheet_client_backoff.py` enforces it.
+- `max_total_sleep` now counts the 429 waits (per thread). It decides whether a new attempt starts; it
+  does not cut short the attempt that is running, which can add about two minutes.
+- A delete or per-row lookup still rate limited after its waits ends the cleanup or the purge on that sheet.
+- Upload replies that cannot be read (PR #128): the row is listed once. A same-named file counts as this
+  upload only if it was created at or after the upload started. Any other unknown copy is reported as an
+  error and never retried over: it is an old file whose delete failed, or this upload if the clocks disagree
+  or it finished within the second it started in. The next run uploads again.
+- Tests stub the network at the transport adapter, not at `session.send`, which would bypass the hook.

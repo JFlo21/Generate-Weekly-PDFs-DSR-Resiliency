@@ -2820,22 +2820,18 @@ class TestPppCleanupUntrackedAttachments(unittest.TestCase):
             "target_sheet=_target_sheet_ppp_obj."
         )
 
-    def test_ppp_invocation_passes_shared_cleanup_cache(self):
+    def test_each_cleanup_invocation_passes_its_own_cache(self):
         src = self._read_source()
-        # Both invocations pass attachment_cache=_cleanup_cache —
-        # consistent cache semantics across both passes (the
-        # variable's value depends on the _upload_tasks branch:
-        # None when uploads ran, the prefetch dict when no
-        # uploads ran).
-        # Count ``attachment_cache=_cleanup_cache`` — must appear
-        # at least twice (TARGET + PPP).
-        self.assertGreaterEqual(
-            src.count('attachment_cache=_cleanup_cache'),
-            2,
-            "Both TARGET and PPP cleanup invocations must pass "
-            "attachment_cache=_cleanup_cache for consistent cache "
-            "semantics."
-        )
+        # The caches are keyed by row ID alone, so each sheet's cleanup
+        # reads its own (one live bulk listing per sheet, read after
+        # the uploads). Behaviour is covered in
+        # test_bulk_cleanup_listing.PerSheetCleanupCacheTests.
+        for cache in ('_target_cleanup_cache', '_ppp_cleanup_cache'):
+            self.assertEqual(
+                src.count(f'attachment_cache={cache},'), 1,
+                f"exactly one cleanup invocation must pass {cache}",
+            )
+        self.assertNotIn('attachment_cache=_cleanup_cache', src)
 
     def test_ppp_invocation_sequenced_after_target(self):
         src = self._read_source()

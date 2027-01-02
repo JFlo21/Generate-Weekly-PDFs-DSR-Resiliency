@@ -81,7 +81,10 @@ if str(_REPO_ROOT) not in sys.path:
 # The repository's shared Smartsheet retry helper (read_first). Wraps
 # every SDK call below with the same transient-failure backoff the
 # production pipeline uses -- never a bespoke retry loop.
-from pipeline.retry import smartsheet_call_with_retry  # noqa: E402
+from pipeline.retry import (  # noqa: E402
+    build_smartsheet_client,
+    smartsheet_call_with_retry,
+)
 
 _DEFAULT_CASSETTE_PATH = _REPO_ROOT / "tests" / "fixtures" / "mem04" / "mem04_cassette.json"
 
@@ -188,10 +191,7 @@ def _build_client() -> Any:
         )
         sys.exit(1)
 
-    import smartsheet
-
-    client = smartsheet.Smartsheet(token)
-    client.errors_as_exceptions(True)
+    client = build_smartsheet_client(token)
     return client
 
 

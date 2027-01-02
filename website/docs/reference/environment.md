@@ -686,7 +686,9 @@ sheet: a stale reduced-sub PPP identity on `SUBCONTRACTOR_PPP_SHEET_ID`
 (for example a `_ReducedSub_User_Unknown_Foreman` file) is not purged by
 the reset — the every-run sentinel-superseded cleanup above handles it on
 the PPP sheet once the real-name reduced-sub identity is live, otherwise
-delete it by hand.
+delete it by hand. If the target sheet's attachment listing is still rate
+limited after its waits, the purge deletes nothing on the sheet and logs
+`Remote hash reset skipped for sheet …`; regeneration is unaffected.
 
 ### `REMEDIATION_DRY_RUN`
 

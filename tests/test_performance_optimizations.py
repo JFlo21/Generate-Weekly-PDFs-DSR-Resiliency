@@ -187,21 +187,45 @@ class TestAttachmentPrefetchRetirement(unittest.TestCase):
         src = inspect.getsource(pipeline.orchestrate)
         self.assertIn('get_group_state_attachments_by_wr', src)
         self.assertIn('_GroupStateAttachmentStub', src)
-        # Both identity-check consumers still key the shared cache by
-        # target_row.id, unchanged since before the retirement.
-        self.assertIn(
-            'cached_attachments=attachment_cache.get(target_row.id)', src,
-        )
+        # That the upload delete step reads the stubs of its own sheet only
+        # is run through main() in tests/test_bulk_cleanup_listing.py
+        # (test_upload_delete_reads_each_sheets_own_files).
 
     def test_cleanup_untracked_never_reads_group_state_cache(self):
-        # cleanup_untracked_sheet_attachments must always resolve via its
-        # own per-row on-demand fallback — group_state only knows what
-        # THIS pipeline wrote, never an off-contract / legacy attachment
-        # it needs to prune.
+        # cleanup_untracked_sheet_attachments must only read a live
+        # listing (bulk, or its per-row fallback) — group_state only knows
+        # what THIS pipeline wrote, never an off-contract / legacy
+        # attachment it needs to prune.
+        # Reads the syntax tree, so formatting does not matter.
+        import ast
         import inspect
         import pipeline.orchestrate
-        src = inspect.getsource(pipeline.orchestrate)
-        self.assertIn('_cleanup_cache = None', src)
+        tree = ast.parse(inspect.getsource(pipeline.orchestrate))
+        given = [
+            keyword.value for call in ast.walk(tree)
+            if isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == 'cleanup_untracked_sheet_attachments'
+            for keyword in call.keywords
+            if keyword.arg == 'attachment_cache'
+        ]
+        self.assertEqual(
+            sorted(ast.unparse(value) for value in given),
+            ['_ppp_cleanup_cache', '_target_cleanup_cache'])
+        # Each of the two starts empty and is never rebound, so only the
+        # live listing fills it.
+        for name in ('_ppp_cleanup_cache', '_target_cleanup_cache'):
+            bound = [
+                node for node in ast.walk(tree)
+                if isinstance(node, (ast.Assign, ast.AnnAssign))
+                and any(
+                    isinstance(target, ast.Name) and target.id == name
+                    for target in (
+                        node.targets if isinstance(node, ast.Assign)
+                        else [node.target]))
+            ]
+            self.assertEqual(
+                [ast.unparse(node.value) for node in bound], ['{}'], name)
 
     def test_has_existing_week_attachment_falls_back_on_no_cache(self):
         # Acceptance criterion: the cleanup consumers still resolve

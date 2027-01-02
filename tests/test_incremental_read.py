@@ -4458,12 +4458,17 @@ class SkipGateLiveConfirmationWiringTests(unittest.TestCase):
         for i in sites:
             window = src[i:i + 800]
             self.assertIn("_live_row_attachments(", window)
-            self.assertNotIn("attachment_cache.get", window)
+            # Not as a keyword, a positional argument or ``.get``. The name
+            # inside ``_live_attachment_listings`` does not match.
+            self.assertNotRegex(window, r"\battachment_cache\b")
 
     def test_delete_path_still_reads_group_state_stub_identity(self):
         src = self._src("pipeline/orchestrate.py")
         i = src.index("deleted_count, skipped = delete_old_excel_attachments(")
-        self.assertIn("attachment_cache.get", src[i:i + 600])
+        self.assertRegex(
+            src[i:i + 600],
+            r"attachment_cache\[\s*task\['target_sheet_id'\]\s*\]\.get\(",
+        )
 
     def test_discovery_fails_closed_on_validation_exception(self):
         import re
@@ -4773,7 +4778,9 @@ class AttachmentPreseedWiringTests(unittest.TestCase):
         # Behaviors 1-3: the call site sits after the memo is declared
         # and before the first live-confirmation call site it feeds.
         src = self._src()
-        memo_decl = src.index("_live_attachment_listings: dict = {}")
+        memo_decl = src.index(
+            "_live_attachment_listings: dict = collections.defaultdict(dict)"
+        )
         first_existence_check = src.index("_has_existing_week_attachment(")
         preseed_call = src.index(
             "_preseed_live_attachment_listings(", memo_decl,

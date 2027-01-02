@@ -169,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
             excel_serial_to_date,
             is_checked,
         )
-        import smartsheet  # type: ignore
+        from pipeline.retry import build_smartsheet_client
     except Exception as exc:
         logging.error(
             f"❌ Could not import pipeline helpers: "
@@ -182,8 +182,7 @@ def main(argv: list[str] | None = None) -> int:
         logging.error("❌ SMARTSHEET_API_TOKEN is not set.")
         return 4
 
-    ss_client = smartsheet.Smartsheet(token)
-    ss_client.errors_as_exceptions(True)
+    ss_client = build_smartsheet_client(token)
 
     logging.info("🔎 Discovering source sheets …")
     sheets = discover_source_sheets(ss_client)
