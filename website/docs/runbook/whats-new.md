@@ -5,7 +5,7 @@ title: What's New
 
 # What's New
 
-_Last updated: January 1, 2027 (updated automatically)_
+_Last updated: January 2, 2027 (updated automatically)_
 
 This page explains what each of our tools does and its recent updates, in everyday language.
 
@@ -14,8 +14,9 @@ This page explains what each of our tools does and its recent updates, in everyd
 
 > ℹ️ **What this system does:** Generates inspector-facing manifest Excel workbooks of ProMax claimed units for the AEP Texas Resiliency / LineTec program — one Work Request (WR) at a time — plus the review-loop variants (GF Review, priced GF, billers/DIF) that grew out of it.
 
-### 📋 Changelog — January 1, 2027
+### 📋 Changelog — January 2, 2027
 
+- ✅ Problem fixed: undo an auto-accept whose later step failed, so the next run repeats it (BUG-335)
 - ✅ Problem fixed: bill 0 for an untouched unfinished line (RES-649)
 - ⚡ The system now runs faster (cut scheduled workflow time with lighter Smartsheet reads and once-a-day notices (RES-660))
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
@@ -23,7 +24,6 @@ This page explains what each of our tools does and its recent updates, in everyd
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
 - ✅ Problem fixed: another week's GF workbook no longer blocks the submit (BUG-333)
 - ✅ Problem fixed: accept GF returns of older workbooks with repeated hand digs (BUG-331)
-- ✅ Problem fixed: keep source text out of formulas and know every server key (RES-654, RES-356)
 
 <!-- /runbook-repo -->
 
@@ -41,7 +41,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Production billing engine that turns Smartsheet field data into polished, audit-ready weekly Excel reports — automatically.
 
-### 📋 Changelog — January 1, 2027
+### 📋 Changelog — January 2, 2027
 
 - 📄 Help guides updated: automated plain-language update from Notion Worker
 
@@ -52,7 +52,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Automated read-only auditor for Smartsheet data that detects duplicate rows, learns patterns over time using machine learning, and publishes a professional audit dashboard to GitHub Pages every week.
 
-### 📋 Changelog — January 1, 2027
+### 📋 Changelog — January 2, 2027
 
 - • 📊 Audit: 2026-12-28T06:51:50Z
 
@@ -468,7 +468,7 @@ _Running steadily — no meaningful changes were detected in this period._ ✅
 
 > ℹ️ **What this system does:** Internal Docusaurus 3.x runbook + changelog for the Linetec Resiliency platform.
 
-### 📋 Changelog — January 1, 2027
+### 📋 Changelog — January 2, 2027
 
 - 🔧 Behind-the-scenes maintenance to keep things running smoothly
 
