@@ -1506,6 +1506,60 @@ class IncrementalScopeTests(unittest.TestCase):
             {s["id"] for s in narrowed_call_sheets}, {111222, 333444},
         )
 
+    def test_first_read_failure_survives_the_second_read(self):
+        import pipeline.orchestrate as orch
+
+        source_a = _delta_source(sheet_id=111222, name="Sheet A")
+        source_b = _delta_source(sheet_id=333444, name="Sheet B")
+        fetch = orch._fetch
+
+        def _read(_client, sheets):
+            # Sheet A only fails the first call, as a real fetch resets
+            # its failure list each time.
+            fetch._LAST_FULL_READ_FAILED_SHEET_IDS.clear()
+            if source_a in sheets:
+                fetch._LAST_FULL_READ_FAILED_SHEET_IDS.add(111222)
+            return []
+
+        with mock.patch.object(
+            fetch, "_LAST_FULL_READ_FAILED_SHEET_IDS", set(),
+        ), mock.patch.object(
+            fetch, "fetch_sheet_delta",
+            return_value={
+                "escalate": False, "sheet": None, "version": 9, "calls": 1,
+            },
+        ), mock.patch.object(
+            orch, "_run_memory_write_phase",
+            return_value={
+                "sheets_written": 1, "sheets_errored": 0,
+                "rows_sent": 1, "rows_changed": 1,
+                "affected": {("90001", "2026-08-30")},
+                "memory_confirmed": True,
+            },
+        ), mock.patch.object(
+            orch._mem_reader, "map_affected_to_sheets",
+            return_value={333444},
+        ), mock.patch.object(
+            orch, "get_all_source_rows", side_effect=_read,
+        ) as mock_full:
+            result = orch._run_phase2_incremental(
+                client=mock.Mock(),
+                source_sheets=[source_a, source_b],
+                watermarks={
+                    333444: {
+                        "last_sheet_version": 8,
+                        "last_read_at": "2026-08-26T18:00:00+00:00",
+                    },
+                },
+                per_sheet_reasons={111222: "trigger1_no_watermark"},
+                mem_run_id="run-1",
+                session_start=datetime.datetime.now(),
+            )
+            self.assertTrue(result["ok"])
+            self.assertEqual(mock_full.call_count, 2)
+            self.assertEqual(
+                fetch.get_last_full_read_failed_sheet_ids(), {111222})
+
     def test_filter_groups_restricts_to_affected_pairs(self):
         import pipeline.orchestrate as orch
 

@@ -10327,3 +10327,61 @@ Run 41013512543 (manual, after #435 merged) uploaded 8 / generated 8 groups, aga
   otherwise hit the job ceiling. Not exercised on a live run at the time of writing.
 - Tests: `tests/test_publish_time_limit.py` (arithmetic, `main()`, workflow wiring).
 
+
+## [2026-12-29 21:30] A failed source sheet holds only the billing files it feeds.
+
+- Gap: `get_all_source_rows` logged a failed sheet and returned the other sheets' rows. A group
+  shared with a healthy sheet was then regenerated short and replaced the good attachment, and the
+  run ended green. Only discovery failures and over-limit sheets stopped the run.
+- Second try: discovery and the row fetch each retry their failed sheets once, after all other
+  sheets are done. Failure lists, ERROR lines and Sentry events come from the second try only. A
+  partial first read is replaced, never added to. No extra Smartsheet call on a clean run.
+- Hold: `pipeline/failed_sheet_hold.py::resolve_hold_scope`. Scope is the failed sheet's recorded
+  WRs (`row_state.wr`, deleted rows included) only when the newest `run_ledger` row is `success` and
+  its `notes.complete_sheet_reads` lists the sheet at the version Smartsheet reports AFTER the failed
+  tries, under the same rules fingerprint, and the rows can be read. Anything else holds every group
+  that would be generated. WR level on purpose: a missing row can move other rows of the same WR to
+  another variant.
+- Why not `mem_confirmed` plus discovery's unchanged set (first version, review findings on #468):
+  `mem_confirmed` covers submitted rows, so a sheet that broke half way, or was left out of a
+  `LIMITED_SHEET_IDS` run, still looked saved; and discovery's version check is older than the
+  failure. `row_state` also holds accepted rows only, so a new rate or setting can make a row
+  billable with no edit: `rules_fingerprint` covers source code, rate tables, the fetch settings and
+  sheet classification. The first run after a deploy therefore cannot narrow a hold.
+- Reports: the end-of-run line is a WARNING plus a tagged Sentry message
+  (`error_location=failed_sheet_hold`, frames scrubbed). RULE - no `logging.error` from `main()`'s
+  call tree for this: the logging integration would attach `all_rows` as frame locals.
+- A run with zero rows still raises "No valid data rows found" (red), after naming the sheets. The
+  exception for an incremental run with no change does not apply when a sheet failed every read.
+- A held group gets no freeze, workbook, upload, hash or skip confirmation, so it stays
+  regeneration debt. A group of a held WR whose hash is unchanged is skipped as usual but gets no
+  audit snapshot either: the week's totals would come from the rows that are left. `RESET_*` purge and the displaced-correction pass are skipped; sheet-wide
+  cleanup leaves held WRs alone (`held_wrs`), or is skipped when the scope is everything.
+- RULE - a finally failed sheet must not save this run's `Sheet.version`: a partial read would look
+  unchanged next run. A sheet proven current keeps its recorded version so a repeat failure stays
+  scoped (`registry_versions`; not under `RUN_MEMORY_INCREMENTAL_ENABLED`, where a NULL version is
+  what forces the full re-read). Its stored read times are written back too (`registry_read_times`).
+- RULE - rate files load inside `observability.rate_loading_scope()`. In incremental mode the fetch
+  runs twice, so a loader's plain `logging.error` could carry the first read's rows to Sentry.
+- RULE - an over-limit sheet still unread after the second try stops the run, whichever error the
+  second try raised. A 401/403 on the first try is kept the same way, so the authorization message is
+  not replaced by "No valid data rows found".
+- RULE - new code that generates, replaces or deletes an attachment must respect `_src_hold`.
+- Known limits: a folder-listing failure in discovery still drops sheets silently (not covered
+  here); a forced run must
+  be repeated for held groups whose data did not change.
+- Tests: `tests/test_failed_sheet_hold.py` (real `main()` over several runs, in-memory services).
+- 2026-12-30, found by running the real entry point several times against a local HTTP Smartsheet and
+  PostgREST with the repo schemas:
+  - `cleanup_untracked_sheet_attachments` ranked same-identity attachments by the timestamp in the
+    file name. Production names have none, so with two copies on a row it kept the first one listed
+    and could delete the fresh upload while its hash was saved. Two copies appear when the
+    `group_state` write failed on the previous run (outdated attachment id) or the old file could
+    not be deleted. RULE - age comes from Smartsheet's `created_at`. Only if a copy has none does the
+    file name decide, as before, and then a copy with the same name is kept.
+  - The `failed_sheet_hold` Sentry event also inherited `audit_results` and Supabase URL
+    breadcrumbs (WRs, foremen). `before_send_filter` now drops both from that event.
+  - A sheet that broke half way logged a plain `logging.error` whose frames held the rows read so far
+    (also before this PR). RULE - log a failed source sheet inside `observability.sheet_error_scope()`.
+
+PR: #468

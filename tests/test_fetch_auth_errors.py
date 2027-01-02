@@ -12,6 +12,7 @@ Covers:
 import sys
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 # Ledger rule [2026-06-30 19:48]: test modules importing pipeline.*
@@ -140,6 +141,56 @@ class TestGetAllSourceRowsAuthFailure(unittest.TestCase):
                 for line in logs.output),
             f"aggregate auth summary missing from: {logs.output}",
         )
+
+    def _first_403_then(
+        self, auth_sheets: set[int], second: Exception | None,
+    ) -> tuple[Any, str]:
+        """``auth_sheets`` answer 403, then ``second``; rest are empty."""
+        seen: set[int] = set()
+
+        def _per_sheet(_fn: Any, sheet_id: int, **_kwargs: Any) -> Any:
+            if sheet_id in auth_sheets:
+                if sheet_id not in seen:
+                    seen.add(sheet_id)
+                    raise RuntimeError(_SERIALIZED_403)
+                if second is not None:
+                    raise second
+            return mock.Mock(version=7, rows=[])
+
+        outcome: Any = None
+        with mock.patch.object(
+            fetch, 'smartsheet_call_with_retry', side_effect=_per_sheet,
+        ), self.assertLogs(level='INFO') as logs:
+            try:
+                outcome = fetch.get_all_source_rows(
+                    mock.Mock(), self.SOURCES)
+            except Exception as exc:  # noqa: BLE001
+                outcome = exc
+        return outcome, '\n'.join(logs.output)
+
+    def test_all_sheets_403_then_another_error_keeps_the_diagnosis(
+        self,
+    ) -> None:
+        # Graphify, PR #468: the second try rebuilds the failure lists, so
+        # a different error there must not hide the authorization failure.
+        outcome, _ = self._first_403_then(
+            {111, 222}, RuntimeError('server exploded'))
+        self.assertIsInstance(outcome, Exception)
+        self.assertIn('Smartsheet authorization failure', str(outcome))
+        self.assertIn('all 2', str(outcome))
+
+    def test_one_sheet_403_then_another_error_is_in_the_summary(
+        self,
+    ) -> None:
+        outcome, text = self._first_403_then(
+            {111}, RuntimeError('server exploded'))
+        self.assertEqual(outcome, [])
+        self.assertIn('1 of 2 source sheets failed with 401/403', text)
+
+    def test_sheet_that_recovers_from_403_is_not_reported(self) -> None:
+        outcome, text = self._first_403_then({111, 222}, None)
+        self.assertEqual(outcome, [])
+        self.assertNotIn('source sheets failed with 401/403', text)
 
 
 class _RowsThatRaiseMidway:

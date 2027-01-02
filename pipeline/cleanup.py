@@ -31,6 +31,7 @@ Symbols relocated from ``generate_weekly_pdfs.py`` (W5):
 from __future__ import annotations
 
 import collections
+import datetime
 import logging
 import os
 
@@ -211,6 +212,7 @@ def cleanup_untracked_sheet_attachments(
     dry_run: bool = False,
     keep_historical: bool | None = None,
     held_wr_weeks: set[tuple[str, str]] | None = None,
+    held_wrs: frozenset[str] | None = None,
 ):
     """Prune only older variants for identities processed this run (VARIANT-AWARE).
 
@@ -317,6 +319,11 @@ def cleanup_untracked_sheet_attachments(
         The per-sheet ``variant_whitelist`` gate still applies. None or
         empty (every run without a hold) is byte-identical.
 
+    held_wrs: Work Requests fed by a source sheet that failed this run
+        (``pipeline.failed_sheet_hold``). Their attachments are not
+        touched at all, older duplicates included. None or empty (every
+        run whose sheets all read cleanly) is byte-identical.
+
     CRITICAL: Identity includes variant dimension to prevent primary/helper cross-deletion.
               Each (wr, week, variant, identifier) is treated as independent.
     """
@@ -378,6 +385,8 @@ def cleanup_untracked_sheet_attachments(
                 ident = build_group_identity(name)
                 if ident:
                     wr, week, variant, _identifier = ident
+                    if held_wrs and wr in held_wrs:
+                        continue
                     # Quick 261030-suf F7: a held (wr, week) keeps its
                     # files until its replacement is actually uploaded.
                     # Checked before every prune rule, including the
@@ -681,7 +690,7 @@ def cleanup_untracked_sheet_attachments(
                 return '000000'
             atts_sorted = sorted(atts, key=_ts, reverse=True)
             # Keep newest; remove others
-            for old in atts_sorted[1:]:
+            for old in _older_copies(atts_sorted):
                 try:
                     client.Attachments.delete_attachment(target_sheet_id, old.id)
                     removed_variants += 1
@@ -692,6 +701,24 @@ def cleanup_untracked_sheet_attachments(
         f"🧹 Variant pruning done: removed_variants={removed_variants}, "
         f"removed_off_contract={removed_off_contract}"
     )
+
+
+def _older_copies(by_name: list) -> list:
+    """Same-identity attachments older than the newest one.
+
+    ``by_name`` is newest first by the time token in the file name.
+    Production names carry no token, so two copies of one billing file
+    have the SAME name and that order is only Smartsheet's listing order:
+    it could delete the file this run had just uploaded. Smartsheet's own
+    upload time (``created_at``) therefore decides whenever every copy has
+    one. Without it, a copy with the newest one's exact name is kept.
+    """
+    created = [getattr(a, 'created_at', None) for a in by_name]
+    if all(isinstance(c, datetime.datetime) for c in created):
+        times = [c.timestamp() for c in created]
+        return [a for a, t in zip(by_name, times) if t < max(times)]
+    return [a for a in by_name[1:] if a.name != by_name[0].name]
+
 
 def delete_old_excel_attachments(client, target_sheet_id, target_row, wr_num, week_raw, current_data_hash, variant='primary', identifier=None, force_generation=False, cached_attachments: list | None = None, dry_run: bool = False):
     """Delete prior Excel attachment(s) ONLY for the specific (WR, week, variant, identifier) identity.

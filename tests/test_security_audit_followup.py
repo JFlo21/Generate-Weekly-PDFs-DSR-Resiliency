@@ -2926,6 +2926,9 @@ class TestPppCleanupUntrackedAttachments(unittest.TestCase):
         # kwarg: held_wr_weeks (set | None, default None) — (wr, week)
         # pairs held after a Foreman Notes GF lookup failure keep their
         # files. None preserves byte-identical legacy behavior.
+        # The failed-source-sheet hold (2026-12-29) appends one more
+        # trailing kwarg: held_wrs (frozenset | None, default None) —
+        # Work Requests a failed sheet feeds keep every attachment.
         # IN-PLACE UPDATE per [2026-05-20 00:26] rule 2 — the assertion
         # follows the v8 signature contract.
         self.assertEqual(
@@ -2935,9 +2938,9 @@ class TestPppCleanupUntrackedAttachments(unittest.TestCase):
              'variant_whitelist', 'sub_wr_scope', 'sub_offcontract_variants',
              'sub_legacy_primary_variants', 'vac_legacy_wr_scope',
              'primary_wr_scope', 'dry_run', 'keep_historical',
-             'held_wr_weeks'],
-            "Quick 261030-suf appends a trailing kwarg after "
-            "'keep_historical': 'held_wr_weeks'. "
+             'held_wr_weeks', 'held_wrs'],
+            "The failed-source-sheet hold appends a trailing kwarg after "
+            "'held_wr_weeks': 'held_wrs'. "
             "Any further drift must be reviewed against D-09 (TARGET "
             "legacy behavior) and D-06 (incremental preservation). "
             f"Got: {params}"
@@ -2946,6 +2949,11 @@ class TestPppCleanupUntrackedAttachments(unittest.TestCase):
             sig.parameters['held_wr_weeks'].default, None,
             'held_wr_weeks must default to None so every run without a '
             'Foreman Notes hold is unchanged.'
+        )
+        self.assertIs(
+            sig.parameters['held_wrs'].default, None,
+            'held_wrs must default to None so every run whose source '
+            'sheets all read cleanly is unchanged.'
         )
         self.assertIs(
             sig.parameters['dry_run'].default, False,

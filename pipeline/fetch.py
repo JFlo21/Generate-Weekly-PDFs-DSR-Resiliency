@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import collections
 import datetime
+import hashlib
+import json
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -40,6 +42,7 @@ from pipeline.config import (
     PER_CELL_DEBUG_ENABLED,
 )
 from pipeline import foreman_notes as _fn
+from pipeline import pricing
 from pipeline import reporting_corrections as _rc
 from pipeline.types import normalize_helper_value
 from pipeline.retry import (
@@ -65,9 +68,11 @@ from pipeline.utils import (
 )
 from pipeline.observability import (
     _redact_exception_message,
+    rate_loading_scope,
     sentry_add_breadcrumb,
     sentry_capture_sheet_over_cell_limit,
     sentry_capture_with_context,
+    sheet_error_scope,
 )
 
 logger = logging.getLogger(__name__)
@@ -75,6 +80,35 @@ logger = logging.getLogger(__name__)
 # ── Live-proxy global (D-01) — served to the facade via __getattr__ ──────────
 # GUARD: do NOT statically re-export this from the facade (see module docstring).
 _RATES_FINGERPRINT: str = ''   # rebound inside get_all_source_rows via `global`
+
+# Fingerprint of the parsed rate tables the most recent
+# ``get_all_source_rows()`` call priced rows with ('' = unknown). Taken
+# right after ``rate_loading_scope()`` closes. It needs no scope of its
+# own: a failure is caught here and logged as a WARNING with the exception
+# type only, and Sentry makes events from ERROR logs.
+_LAST_RATE_TABLES_FP: str = ''
+
+
+def _record_rate_tables(*tables: Any) -> None:
+    global _LAST_RATE_TABLES_FP
+    try:
+        payload = json.dumps(
+            [*tables, pricing._SUBCONTRACTOR_RATES],
+            sort_keys=True, default=str,
+        )
+        _LAST_RATE_TABLES_FP = hashlib.sha256(
+            payload.encode('utf-8')).hexdigest()
+    except Exception as exc:  # noqa: BLE001 - never break a fetch
+        _LAST_RATE_TABLES_FP = ''
+        logging.warning(
+            f"⚠️ Rate tables fingerprint unavailable ({type(exc).__name__})"
+        )
+
+
+def get_last_rate_tables_fingerprint() -> str:
+    """See ``_LAST_RATE_TABLES_FP``."""
+    return _LAST_RATE_TABLES_FP
+
 
 # Phase 10 (MEM-01): per-sheet Sheet.version watermark, captured inside the
 # fetch loop below (the only place a Sheet object is in scope this run).
@@ -94,6 +128,28 @@ _RATES_FINGERPRINT: str = ''   # rebound inside get_all_source_rows via `global`
 # real behavior the loose annotation had been hiding.
 _LAST_SHEET_VERSIONS: dict[int, int | None] = {}
 _LAST_SHEET_VERSIONS_LOCK = threading.Lock()
+
+
+def get_live_sheet_version(client: Any, sheet_id: Any) -> int | None:
+    """The sheet's version on Smartsheet right now, or None if unknown.
+
+    One light call per failed sheet (``pipeline.failed_sheet_hold``); a
+    run whose sheets all read cleanly never calls it.
+    """
+    try:
+        result = smartsheet_call_with_retry(
+            client.Sheets.get_sheet_version,
+            sheet_id,
+            label=f"version of failed sheet {sheet_id}",
+        )
+    except Exception as exc:  # noqa: BLE001 - unknown, never a guess
+        logging.warning(
+            f"⚠️ Version of failed sheet {sheet_id} could not be read "
+            f"({type(exc).__name__})"
+        )
+        return None
+    version = getattr(result, "version", None)
+    return version if isinstance(version, int) else None
 
 
 def get_last_sheet_versions() -> dict[int, int | None]:
@@ -131,6 +187,22 @@ def get_last_full_read_failed_sheet_ids() -> set:
     """
     with _LAST_FULL_READ_FAILED_LOCK:
         return set(_LAST_FULL_READ_FAILED_SHEET_IDS)
+
+
+def keep_full_read_failures(sheet_ids: Any) -> None:
+    """Add sheets that failed an EARLIER ``get_all_source_rows()`` call.
+
+    An incremental run calls it twice and each call resets the failure
+    list. A sheet that failed the first call stays failed, even if the
+    second read it: the rows the first call missed never reached run
+    memory, so its version is dropped too and the next run reads it all.
+    """
+    failed = set(sheet_ids)
+    with _LAST_FULL_READ_FAILED_LOCK:
+        _LAST_FULL_READ_FAILED_SHEET_IDS.update(failed)
+    with _LAST_SHEET_VERSIONS_LOCK:
+        for sheet_id in failed:
+            _LAST_SHEET_VERSIONS.pop(sheet_id, None)
 
 
 def _is_auth_api_error(exc: Exception) -> bool:
@@ -493,14 +565,20 @@ def get_all_source_rows(client, source_sheets):
     with _LAST_FULL_READ_FAILED_LOCK:
         _LAST_FULL_READ_FAILED_SHEET_IDS.clear()
     global_row_counter = 0
-    original_rates = load_contract_rates(OLD_RATES_CSV)
     # Load new rate versions if rate cutoff is configured
     global _RATES_FINGERPRINT
     _rate_cu_to_group = {}
     _rate_new_primary = {}
     _rate_new_arrowhead = {}
-    if RATE_CUTOFF_DATE:
-        _rate_cu_to_group, _rate_new_primary, _rate_new_arrowhead, _RATES_FINGERPRINT = load_rate_versions()
+    with rate_loading_scope():
+        original_rates = load_contract_rates(OLD_RATES_CSV)
+        if RATE_CUTOFF_DATE:
+            (
+                _rate_cu_to_group, _rate_new_primary,
+                _rate_new_arrowhead, _RATES_FINGERPRINT,
+            ) = load_rate_versions()
+    _record_rate_tables(
+        original_rates, _rate_cu_to_group, _rate_new_primary)
     exclusion_counts = {
         'missing_work_request': 0,
         'missing_weekly_reference_logged_date': 0,
@@ -522,8 +600,15 @@ def get_all_source_rows(client, source_sheets):
         logging.error("🚫 Reporting corrections unavailable; feature off")
         _corr_sheet_ids = set()
 
-    def _fetch_and_process_sheet(source):
-        """Fetch and process a single source sheet. Returns (rows, sheet_exclusion_counts, sheet_foreman_counts, sheet_wr_exclusion_reasons, row_count)."""
+    def _fetch_and_process_sheet(source, final_attempt=True):
+        """Fetch and process a single source sheet.
+
+        Returns (rows, sheet_exclusion_counts, sheet_foreman_counts,
+        sheet_wr_exclusion_reasons, row_count).
+
+        ``final_attempt=False`` is the first pass: a failure is recorded
+        for the second try but only logged as a WARNING (no Sentry event).
+        """
         sheet_rows = []
         sheet_exclusion_counts = {
             'missing_work_request': 0,
@@ -1369,8 +1454,15 @@ def get_all_source_rows(client, source_sheets):
                 if _is_auth_api_error(e):
                     auth_error_sheet_ids.append(source.get('id'))
                     logging.warning(f"Error processing sheet {source['id']}: {e}")
+                elif not final_attempt:
+                    logging.warning(
+                        f"Error processing sheet {source['id']} "
+                        f"(will be tried once more): {e}"
+                    )
                 else:
-                    logging.error(f"Error processing sheet {source['id']}: {e}")
+                    with sheet_error_scope():
+                        logging.error(
+                            f"Error processing sheet {source['id']}: {e}")
                     sentry_capture_with_context(
                         exception=e,
                         context_name="sheet_processing_error",
@@ -1390,8 +1482,16 @@ def get_all_source_rows(client, source_sheets):
             if _is_auth_api_error(e):
                 auth_error_sheet_ids.append(source.get('id'))
                 logging.warning(f"Could not process Sheet ID {source.get('id', 'N/A')}: {e}")
+            elif not final_attempt:
+                logging.warning(
+                    f"Could not process Sheet ID {source.get('id', 'N/A')} "
+                    f"(will be tried once more): {e}"
+                )
             else:
-                logging.error(f"Could not process Sheet ID {source.get('id', 'N/A')}: {e}")
+                with sheet_error_scope():
+                    logging.error(
+                        "Could not process Sheet ID "
+                        f"{source.get('id', 'N/A')}: {e}")
                 sentry_capture_with_context(
                     exception=e,
                     context_name="sheet_access_error",
@@ -1410,28 +1510,115 @@ def get_all_source_rows(client, source_sheets):
     # Parallel sheet fetching: submit all sources to ThreadPoolExecutor
     logging.info(f"🚀 Starting parallel data fetch with {PARALLEL_WORKERS} workers for {len(source_sheets)} sheets...")
     _fetch_start = datetime.datetime.now()
-    with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS) as executor:
-        futures = {executor.submit(_fetch_and_process_sheet, source): source for source in source_sheets}
-        for i, future in enumerate(as_completed(futures), 1):
-            source = futures[future]
-            try:
-                sheet_rows, sheet_exc, sheet_fc, sheet_wr_exc, sheet_rc = future.result()
-                # Merge rows
-                merged_rows.extend(sheet_rows)
-                # Merge exclusion counts
-                for k in exclusion_counts:
-                    exclusion_counts[k] += sheet_exc[k]
-                # Merge foreman raw counts
-                for wr_key, ctr in sheet_fc.items():
-                    foreman_raw_counts[wr_key] += ctr
-                # Merge WR exclusion reasons
-                for wr_key, ctr in sheet_wr_exc.items():
-                    wr_exclusion_reasons[wr_key] += ctr
-                global_row_counter += sheet_rc
-                logging.info(f"   📋 [{i}/{len(futures)}] Fetched {sheet_exc['accepted']} rows from {source.get('name', 'unknown')} ({sheet_rc} total processed)")
-            except Exception as e:
-                failed_sheet_ids.append(source.get('id'))
-                logging.error(f"   ⚠️ [{i}/{len(futures)}] Sheet worker failed for {source.get('name', 'unknown')}: {e}")
+    def _merge_sheet_result(result):
+        """Merge one sheet's rows and counters into this call's totals."""
+        nonlocal global_row_counter
+        sheet_rows, sheet_exc, sheet_fc, sheet_wr_exc, sheet_rc = result
+        merged_rows.extend(sheet_rows)
+        for k in exclusion_counts:
+            exclusion_counts[k] += sheet_exc[k]
+        for wr_key, ctr in sheet_fc.items():
+            foreman_raw_counts[wr_key] += ctr
+        for wr_key, ctr in sheet_wr_exc.items():
+            wr_exclusion_reasons[wr_key] += ctr
+        global_row_counter += sheet_rc
+
+    def _run_fetch_pass(sources, final_attempt):
+        """Read *sources* in parallel; merge clean reads, return the rest.
+
+        Returns ``[(source, result | None), ...]`` for every source whose
+        read did not complete cleanly. Their rows are NOT merged here, so a
+        partial first read can never be counted twice.
+        """
+        unclean = []
+        with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS) as executor:
+            futures = {
+                executor.submit(
+                    _fetch_and_process_sheet, source, final_attempt
+                ): source
+                for source in sources
+            }
+            for i, future in enumerate(as_completed(futures), 1):
+                source = futures[future]
+                name = source.get('name', 'unknown')
+                try:
+                    result = future.result()
+                except Exception as e:
+                    failed_sheet_ids.append(source.get('id'))
+                    unclean.append((source, None))
+                    with sheet_error_scope():
+                        logging.log(
+                            logging.ERROR if final_attempt
+                            else logging.WARNING,
+                            f"   ⚠️ [{i}/{len(futures)}] Sheet worker "
+                            f"failed for {name}: {e}",
+                        )
+                    continue
+                if source.get('id') in failed_sheet_ids:
+                    unclean.append((source, result))
+                else:
+                    _merge_sheet_result(result)
+                logging.info(
+                    f"   📋 [{i}/{len(futures)}] Fetched "
+                    f"{result[1]['accepted']} rows from {name} "
+                    f"({result[4]} total processed)"
+                )
+        return unclean
+
+    _unclean = _run_fetch_pass(source_sheets, final_attempt=False)
+    if _unclean:
+        # Second try, once every other sheet is done: a sheet that failed
+        # during a short Smartsheet problem usually reads cleanly by now.
+        # The failure lists are rebuilt from this pass alone, so only a
+        # sheet that failed BOTH tries is reported as failed. Costs no
+        # Smartsheet call when every sheet read cleanly.
+        logging.warning(
+            f"🔁 {len(_unclean)} source sheet(s) did not read cleanly; "
+            "trying them once more before continuing..."
+        )
+        _first_results = {id(source): result for source, result in _unclean}
+        _first_over_limit = set(over_limit_failed_sheet_ids)
+        _first_auth_errors = set(auth_error_sheet_ids)
+        failed_sheet_ids.clear()
+        auth_error_sheet_ids.clear()
+        over_limit_failed_sheet_ids.clear()
+        _still_unclean = _run_fetch_pass(
+            [source for source, _ in _unclean], final_attempt=True
+        )
+        # An over-limit sheet still unread must stop the run (raise below)
+        # even if its second try failed with a different error.
+        over_limit_failed_sheet_ids.extend(
+            source.get('id') for source, _ in _still_unclean
+            if source.get('id') in _first_over_limit
+        )
+        # Same for a 401/403: a sheet still unread keeps that diagnosis
+        # even if its second try failed with a different error.
+        auth_error_sheet_ids.extend(
+            source.get('id') for source, _ in _still_unclean
+            if source.get('id') in _first_auth_errors
+        )
+        for source, result in _still_unclean:
+            # Partial rows are still merged (legacy contract; the hold in
+            # pipeline.failed_sheet_hold keeps them out of billing files).
+            # Only one of the two tries is kept, never both.
+            kept = max(
+                (
+                    r for r in (_first_results[id(source)], result)
+                    if r is not None
+                ),
+                key=lambda r: len(r[0]),
+                default=None,
+            )
+            if kept is not None:
+                _merge_sheet_result(kept)
+            # Its version must not mark this sheet as "read" for the next
+            # run (sheet_registry.last_sheet_version).
+            with _LAST_SHEET_VERSIONS_LOCK:
+                _LAST_SHEET_VERSIONS.pop(source.get('id'), None)
+        logging.warning(
+            f"🔁 Second try: {len(_unclean) - len(_still_unclean)} of "
+            f"{len(_unclean)} source sheet(s) recovered"
+        )
     # Greptile P1 (PR #353): publish the not-fully-read sheet set for this
     # call (consumed by the deep-run deletion reconciliation via
     # get_last_full_read_failed_sheet_ids()).
@@ -1524,10 +1711,11 @@ def get_all_source_rows(client, source_sheets):
                 f"the token secret (GitHub Actions → SMARTSHEET_API_TOKEN) "
                 f"or restore sharing, then re-run."
             )
-        logging.error(
-            f"🔐 {distinct_auth_failures} of {distinct_source_count} source "
-            f"sheets failed with 401/403 (authorization) — check token "
-            f"scopes / sheet sharing for those sheets."
-        )
+        with sheet_error_scope():  # this frame holds every row read
+            logging.error(
+                f"🔐 {distinct_auth_failures} of {distinct_source_count} "
+                f"source sheets failed with 401/403 (authorization) — check "
+                f"token scopes / sheet sharing for those sheets."
+            )
 
     return merged_rows
